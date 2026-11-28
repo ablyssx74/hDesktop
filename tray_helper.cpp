@@ -71,6 +71,13 @@ public:
 
 	virtual void MessageReceived(BMessage* message)
 	{
+		if (message->what == kTrayHelperWheel) {
+			const char* item;
+			int32 notches = 0;
+			if (message->FindString("name", &item) == B_OK && message->FindInt32("notches", &notches) == B_OK)
+				_Wheel(item, notches);
+			return;
+		}
 		if (message->what != kTrayHelperCapture) {
 			BView::MessageReceived(message);
 			return;
@@ -111,6 +118,30 @@ private:
 			}
 		}
 		return view;
+	}
+
+	// Turns the wheel over the item of that name, one notch a message, as the mouse does.
+	void _Wheel(const char* name, int32 notches)
+	{
+		BView* view = _Item(name);
+		if (view == NULL || notches == 0)
+			return;
+		BToolTip* tip = view->ToolTip();
+		if (tip != NULL) {
+			tip->AcquireReference();
+			view->SetToolTip((BToolTip*)NULL);
+		}
+		const int32 count = notches > 0 ? notches : -notches;
+		for (int32 i = 0; i < count && i < 20; i++) {
+			BMessage turn(B_MOUSE_WHEEL_CHANGED);
+			turn.AddFloat("be:wheel_delta_x", 0);
+			turn.AddFloat("be:wheel_delta_y", notches > 0 ? -1.0f : 1.0f);
+			view->MessageReceived(&turn);
+		}
+		if (tip != NULL) {
+			view->SetToolTip(tip);
+			tip->ReleaseReference();
+		}
 	}
 
 	// The text of the tool tip the item shows at its middle: that of a view of its own there, else the item's.

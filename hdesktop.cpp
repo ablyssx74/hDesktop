@@ -22,6 +22,12 @@
 #include <csetjmp> // sigsetjmp/siglongjmp -- SetupDirectCaptureIfNeeded()'s SIGSEGV/SIGBUS safety net
 #include <cstdint> // uintptr_t -- FastFramebufferCopy()'s own alignment check
 #include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <image.h>
+#include <FilePanel.h>
+#include <set>
+extern char** environ;
 #include <cstdlib>
 #include <cstdarg>
 #include <cstring>
@@ -124,6 +130,7 @@ static inline uint32 hdTransparentPopupFlag() { return gCompositor ? (uint32)B_T
 #include <Window.h>
 #include <NavMenu.h>
 #include <WindowInfo.h>
+#include <InterfacePrivate.h>
 
 // The version comes from the VERSION file: the Makefile passes it in (-DAPP_LOCAL_VERSION="v1.0.62").
 #ifndef APP_LOCAL_VERSION
@@ -147,9 +154,10 @@ static void DebugLog(const char* fmt, ...) {
     fflush(stderr);
 }
 
-bool autoHideEnabled;
-bool showSystemTray;
-bool dockAlwaysOnTop;
+bool autoHideEnabled = false;
+bool showSystemTray = true;
+bool dockAlwaysOnTop = false;      // (a first start on a composited desktop turns it on, see main())
+bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
 // Title overlays: Haiku mode (the popup window list -- see
 // TitleListPreviewWindow's own comment for what it replaced and why) is the
 // only mode offered now, and can still be switched off from the Config
@@ -171,15 +179,59 @@ bool fShowEyeballs = false;
 enum EyeballsPlace { kEyeballsInTray = 0, kEyeballsBesideClock = 1 };
 int32 gEyeballsPlace = kEyeballsInTray;
 bool gEyeballsOverOther = false;
+int32 gTrayIconPercent = 100;   // Config > Widgets: the size of the tray's items, 100 (as in the Deskbar) to 200
+static const int32 kTrayIconPercentMin = 100, kTrayIconPercentMax = 200;
 static const char* const kEyeballsItemName = "hDesktopEyeballs";   // its item in the dock's tray
 static bool EyeballsBesideClock() { return fShowEyeballs && (gEyeballsPlace == kEyeballsBesideClock || !showSystemTray); }
 
 // The CPU monitor that "Show CPU Graph" shows: hdesktop's own graph, or ProcessController's item in the dock's tray.
 enum CpuMonitorStyle { kCpuMonitorGraph = 0, kCpuMonitorProcessController = 1 };
-int32 gCpuMonitorStyle = kCpuMonitorGraph;
+int32 gCpuMonitorStyle = kCpuMonitorProcessController;
+
+// The workspace switcher that "Show Workspace Switcher" shows: hdesktop's own, or the system's in the dock's tray. The
+// system's is not a picture that could be taken from the Deskbar: app_server draws it, live, into any view that asks for
+// it, so it is shown in a small window of its own laid over its place in the tray.
+enum WorkspaceStyle { kWorkspaceStyleOwn = 0, kWorkspaceStyleSystem = 1 };
+int32 gWorkspaceStyle = kWorkspaceStyleSystem;
+static const char* const kSystemWorkspacesItemName = "hDesktopSystemWorkspaces";   // its item in the dock's tray
+static bool SystemWorkspacesWanted() { return fShowWorkspaceSwitcher && gWorkspaceStyle == kWorkspaceStyleSystem && showSystemTray; }
+// (hdesktop's own shows when it is chosen, and while the system tray is off)
+static bool WorkspaceSwitcherShown() { return fShowWorkspaceSwitcher && !SystemWorkspacesWanted(); }
+
+// Config > Widgets > Clock: hDesktop's own, or the Deskbar's clock in the dock's tray, with its tool tip and its menu.
+enum ClockStyle { kClockStyleOwn = 0, kClockStyleDeskbar = 1 };
+int32 gClockStyle = kClockStyleDeskbar;
+const char* const kDeskbarClockViewName = "_deskbar_tv_";
+const int32 kDeskbarClockItemId = -2;
+static bool DeskbarClockWanted() { return fShowClock && gClockStyle == kClockStyleDeskbar && showSystemTray; }
+static bool ClockWidgetShown() { return fShowClock && !DeskbarClockWanted(); }
+
+// Config > Widgets > Volume: hDesktop's slider, or the system's volume item in the dock's tray; never both.
+enum VolumeStyle { kVolumeStyleOwn = 0, kVolumeStyleSystem = 1 };
+int32 gVolumeStyle = kVolumeStyleSystem;
+bool gSystemVolumeMissing = false;     // chosen, but not in the Deskbar: the slider stands in
+const char* const kSystemVolumeItemName = "MediaReplicant";
+static bool SystemVolumeChosen() { return fShowVolume && gVolumeStyle == kVolumeStyleSystem; }
+static bool VolumeSliderShown() { return fShowVolume && !(SystemVolumeChosen() && showSystemTray && !gSystemVolumeMissing); }
+
+// The separators between the dock's parts, set with a right click in the space between two of them: the two the dock
+// has of its own ("launchers", "trash") can be taken away, and one can be put after anything else.
+static std::set<std::string> gSeparatorsOff, gSeparatorsAdded;
+
+bool fShowAppCpu = true;   // Config > Widgets > App CPU Overlays: how busy each app is, beside its icon
 
 static bool IsProcessControllerItem(const std::string& name) {
     return name == "ProcessController" || name == "ProcessControllerView";
+}
+// hdesktop has a ProcessController of its own in the tray, made by that app's code, whether the Deskbar has one or not.
+static const char* const kOwnProcessControllerItemName = "hDesktopProcessController";
+static bool gProcessControllerMissing = false;   // it could not be loaded: the graph shows
+static bool ProcessControllerWanted() {
+    return fShowCpuGraph && gCpuMonitorStyle == kCpuMonitorProcessController && showSystemTray && !gProcessControllerMissing;
+}
+// (items that are windows of their own laid over the tray: the dock draws only their place, and gets no clicks there)
+static bool IsHostedTrayItem(const std::string& name) {
+    return name == kSystemWorkspacesItemName || name == kOwnProcessControllerItemName;
 }
 static BMessenger gConfigViewMessenger;   // the open settings view, told when the answer changes the check box
 
@@ -380,7 +432,14 @@ enum {
     MSG_EYEBALLS_CHANGED = 'eych',
     MSG_CPUMONITOR_GRAPH = 'cmgr',
     MSG_CPUMONITOR_PROCESSCONTROLLER = 'cmpc',
-    MSG_CPUMONITOR_CHANGED = 'cmch',
+    MSG_WSSTYLE_OWN = 'wsow',
+    MSG_WSSTYLE_SYSTEM = 'wssy',
+    MSG_CLOCKSTYLE_OWN = 'ckow',
+    MSG_CLOCKSTYLE_DESKBAR = 'ckdb',
+    MSG_APPCPU_TOGGLED = 'acpu',
+    MSG_MAXCLEAR_TOGGLED = 'mxcl',
+    MSG_VOLSTYLE_OWN = 'vlow',
+    MSG_VOLSTYLE_SYSTEM = 'vlsy',
     MSG_DOCKLOCATION_BOTTOM_TOGGLED = 'dlbt',
     MSG_DOCKLOCATION_TOP_TOGGLED = 'dltp',
     MSG_LAUNCH_CONFIG_WINDOW = 'lcfg',
@@ -389,6 +448,7 @@ enum {
     MSG_ALPHA_SLIDER_CHANGED = 'alsc',
     MSG_ICON_SIZE_CHANGED = 'isic',
     MSG_ICON_ZOOM_CHANGED = 'izsc',
+    MSG_TRAY_SIZE_CHANGED = 'tisc',
     MSG_EFFECT_OPEN_NONE_TOGGLED = 'efon',
     MSG_EFFECT_BOUNCE_TOGGLED = 'efbn',
     MSG_EFFECT_SPIN_TOGGLED = 'efsp',
@@ -554,6 +614,11 @@ struct TaskbarItem {
     // (0: there is none, the icon is Wine's)
     time_t savedIconTime = 0;
 
+    // Docked to hDesktop: the DockedApp this entry stands for (empty: none); notRunning: only its dimmed icon is there
+    // (teamId is then a negative number of its own, no team's)
+    std::string dockKey;
+    bool notRunning = false;
+
     bool HasTeam(team_id team) const {
         if (team == teamId) return true;
         for (size_t i = 0; i < groupTeams.size(); ++i) {
@@ -578,9 +643,251 @@ static bool IsGroupedAppSignature(const std::string& signature) {
 // same dock icon -- by team, or by signature for a grouped app whose
 // representative team changed because its oldest window closed.
 static bool IsSameDockEntry(const TaskbarItem& a, const TaskbarItem& b) {
+    if (!a.dockKey.empty() && a.dockKey == b.dockKey) return true;
     if (a.teamId == b.teamId) return true;
     return a.isGroup && b.isGroup && a.signature == b.signature;
 }
+
+// =========================================================================
+// APPS DOCKED TO HDESKTOP
+// =========================================================================
+// An app the user docked keeps its icon in the dock while it is not running, dimmed, and a click on it starts it again, the
+// way it was started when it was docked.
+static std::string LowerCase(std::string text) {
+    for (size_t i = 0; i < text.size(); ++i) text[i] = static_cast<char>(tolower(static_cast<unsigned char>(text[i])));
+    return text;
+}
+
+struct DockedApp {
+    std::string name;                  // in the menu, and the icon's title
+    std::string path;                  // a native program's file; for a Windows program, the Wine that ran it
+    std::string signature;             // native programs only
+    std::vector<std::string> args;     // the arguments after the program
+    bool wine = false;
+    std::string winePrefix;            // WINEPREFIX (empty: the default one)
+    std::string wineImage;             // the program, as Windows names it
+    std::string wineCwd;               // its folder, as Windows names it
+    std::string wineIcon;              // our copy of its icon
+    team_id placeholderId = -1;        // (not saved) the id of its entry while it is not running
+
+    std::string Key() const {
+        if (wine) return "wine:" + winePrefix + "|" + LowerCase(wineImage);
+        return signature.empty() ? "path:" + path : "sig:" + signature;
+    }
+};
+
+static std::vector<DockedApp> gDockedApps;
+static BLocker gDockedLock("hDesktop docked apps");
+
+static void AddDockedApp(DockedApp app) {
+    static int32 sSerial = 0;
+    BAutolock lock(gDockedLock);
+    for (size_t i = 0; i < gDockedApps.size(); ++i)
+        if (gDockedApps[i].Key() == app.Key()) return;
+    app.placeholderId = static_cast<team_id>(-(100 + sSerial++));
+    gDockedApps.push_back(app);
+}
+
+static void SaveDockedApps(BMessage& settings) {
+    BAutolock lock(gDockedLock);
+    for (size_t i = 0; i < gDockedApps.size(); ++i) {
+        const DockedApp& app = gDockedApps[i];
+        BMessage entry;
+        entry.AddString("name", app.name.c_str());
+        entry.AddString("path", app.path.c_str());
+        entry.AddString("signature", app.signature.c_str());
+        for (size_t a = 0; a < app.args.size(); ++a) entry.AddString("arg", app.args[a].c_str());
+        entry.AddBool("wine", app.wine);
+        entry.AddString("wine_prefix", app.winePrefix.c_str());
+        entry.AddString("wine_image", app.wineImage.c_str());
+        entry.AddString("wine_cwd", app.wineCwd.c_str());
+        entry.AddString("wine_icon", app.wineIcon.c_str());
+        settings.AddMessage("docked_app", &entry);
+    }
+}
+
+static void LoadDockedApps(const BMessage& settings) {
+    {
+        BAutolock lock(gDockedLock);
+        gDockedApps.clear();
+    }
+    BMessage entry;
+    for (int32 i = 0; settings.FindMessage("docked_app", i, &entry) == B_OK; ++i) {
+        DockedApp app;
+        auto text = [&entry](const char* field) {
+            const char* value = nullptr;
+            return std::string(entry.FindString(field, &value) == B_OK ? value : "");
+        };
+        app.name = text("name");
+        app.path = text("path");
+        app.signature = text("signature");
+        const char* arg = nullptr;
+        for (int32 a = 0; entry.FindString("arg", a, &arg) == B_OK; ++a) app.args.push_back(arg);
+        if (entry.FindBool("wine", &app.wine) != B_OK) app.wine = false;
+        app.winePrefix = text("wine_prefix");
+        app.wineImage = text("wine_image");
+        app.wineCwd = text("wine_cwd");
+        app.wineIcon = text("wine_icon");
+        if (!app.name.empty() && !app.path.empty()) AddDockedApp(app);
+    }
+}
+
+// The path of a program that stays the same when its package is updated: a team can be known by the place inside the mounted
+// package (/packages/<name>-<version>/.self/..., as when a program in a folder of its own, LMMS for one, is started through
+// a link in bin), which names the version.
+static std::string StableAppPath(const std::string& path) {
+    const size_t self = path.find("/.self/");
+    if (self == std::string::npos) return path;
+    const std::string rest = path.substr(self + 7);
+    const char* const bases[2] = { "/boot/system/", "/boot/home/config/" };
+    const int first = path.compare(0, 11, "/boot/home/") == 0 ? 1 : 0;
+    for (int i = 0; i < 2; ++i) {
+        const std::string candidate = bases[(first + i) % 2] + rest;
+        if (BEntry(candidate.c_str()).Exists()) return candidate;
+    }
+    return path;
+}
+
+// What a Windows program's team runs: Wine (winewayland) writes it as ~/config/cache/wine-icons/<team>.launch, since the
+// command line the system keeps for a team is cut off long before it says which program that is.
+static bool ReadWineLaunch(team_id team, DockedApp& app) {
+    BPath path;
+    if (find_directory(B_USER_CACHE_DIRECTORY, &path) != B_OK) return false;
+    char name[64];
+    snprintf(name, sizeof(name), "wine-icons/%d.launch", static_cast<int>(team));
+    if (path.Append(name) != B_OK) return false;
+    struct stat written;
+    team_info info;
+    if (stat(path.Path(), &written) != 0 || get_team_info(team, &info) != B_OK) return false;
+    // (one left by an earlier team that had this number does not count)
+    const time_t booted = real_time_clock() - static_cast<time_t>(system_time() / 1000000);
+    if (written.st_mtime + 2 < booted + static_cast<time_t>(info.start_time / 1000000)) return false;
+    std::ifstream in(path.Path());
+    std::string line, image, prefix, cwd, command;
+    while (std::getline(in, line)) {
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string key = line.substr(0, tab), value = line.substr(tab + 1);
+        if (key == "image") image = value;
+        else if (key == "prefix") prefix = value;
+        else if (key == "cwd") cwd = value;
+        else if (key == "command") command = value;
+    }
+    if (image.empty()) return false;
+
+    // the arguments: the command line without its first word, split by Windows' rules
+    std::vector<std::string> words;
+    std::string word;
+    bool quoted = false, started = false;
+    for (size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '\\') {
+            size_t slashes = 1;
+            while (i + slashes < command.size() && command[i + slashes] == '\\') slashes++;
+            if (i + slashes < command.size() && command[i + slashes] == '"') {
+                word.append(slashes / 2, '\\');
+                if (slashes % 2 != 0) { word += '"'; i += slashes; }
+                else i += slashes - 1;
+            } else {
+                word.append(slashes, '\\');
+                i += slashes - 1;
+            }
+            started = true;
+        } else if (c == '"') {
+            quoted = !quoted;
+            started = true;
+        } else if ((c == ' ' || c == '\t') && !quoted) {
+            if (started) words.push_back(word);
+            word.clear();
+            started = false;
+        } else {
+            word += c;
+            started = true;
+        }
+    }
+    if (started) words.push_back(word);
+    if (!words.empty()) words.erase(words.begin());
+
+    // Steam's windows belong to its web helper: it is Steam that is started
+    const std::string lower = LowerCase(image);
+    const size_t helper = lower.rfind("\\steamwebhelper.exe");
+    const size_t cef = lower.find("\\bin\\cef\\");
+    if (helper != std::string::npos && cef != std::string::npos) {
+        cwd = image.substr(0, cef);
+        image = cwd + "\\steam.exe";
+        words.clear();
+    }
+
+    app.wine = true;
+    app.wineImage = image;
+    app.winePrefix = prefix;
+    app.wineCwd = cwd;
+    app.args = words;
+    const size_t slash = image.find_last_of("\\/");
+    app.name = slash == std::string::npos ? image : image.substr(slash + 1);
+    if (app.name.size() > 4 && LowerCase(app.name.substr(app.name.size() - 4)) == ".exe")
+        app.name.resize(app.name.size() - 4);
+    if (!app.name.empty() && app.name == LowerCase(app.name))
+        app.name[0] = static_cast<char>(toupper(static_cast<unsigned char>(app.name[0])));
+    return true;
+}
+
+// Starts a docked app the way it was docked.
+static void LaunchDockedApp(const DockedApp& app) {
+    status_t result = B_ENTRY_NOT_FOUND;
+    if (app.wine) {
+        // the Wine that ran it, if it is still there
+        const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string("/boot/system/bin/wine");
+        std::vector<std::string> words;
+        words.push_back(loader);
+        words.push_back("start");
+        if (!app.wineCwd.empty()) {
+            words.push_back("/d");
+            words.push_back(app.wineCwd);
+        }
+        words.push_back(app.wineImage);
+        words.insert(words.end(), app.args.begin(), app.args.end());
+        std::vector<std::string> variables;
+        for (char** variable = environ; *variable != nullptr; ++variable)
+            if (strncmp(*variable, "WINEPREFIX=", 11) != 0) variables.push_back(*variable);
+        if (!app.winePrefix.empty()) variables.push_back("WINEPREFIX=" + app.winePrefix);
+        std::vector<const char*> argv, envp;
+        for (size_t i = 0; i < words.size(); ++i) argv.push_back(words[i].c_str());
+        argv.push_back(nullptr);
+        for (size_t i = 0; i < variables.size(); ++i) envp.push_back(variables[i].c_str());
+        envp.push_back(nullptr);
+        const thread_id thread = load_image(static_cast<int32>(words.size()), argv.data(), envp.data());
+        result = thread >= 0 ? resume_thread(thread) : static_cast<status_t>(thread);
+    } else {
+        std::vector<const char*> argv;
+        for (size_t i = 0; i < app.args.size(); ++i) argv.push_back(app.args[i].c_str());
+        entry_ref ref;
+        BEntry entry(app.path.c_str(), true);
+        if (entry.Exists() && entry.GetRef(&ref) == B_OK) {
+            result = argv.empty() ? be_roster->Launch(&ref)
+                : be_roster->Launch(&ref, static_cast<int>(argv.size()), argv.data());
+        } else if (!app.signature.empty()) {
+            // (moved since it was docked: the system may know where it is now)
+            result = argv.empty() ? be_roster->Launch(app.signature.c_str())
+                : be_roster->Launch(app.signature.c_str(), static_cast<int>(argv.size()), argv.data());
+        }
+        if (result == B_ALREADY_RUNNING) result = B_OK;
+    }
+    if (result != B_OK) {
+        BString text;
+        text.SetToFormat("\"%s\" could not be started: %s", app.name.c_str(), strerror(result));
+        BAlert* alert = new BAlert("hDesktop", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+        alert->Go(nullptr);
+    }
+}
+
+// What a dock icon's right-click menu asks the main loop to do (the list and the textures are its own).
+struct DockRequest {
+    bool add = false;
+    DockedApp app;       // add
+    std::string key;     // remove
+    std::string separator;   // a separator to put in or take away (see gSeparatorsOff)
+};
 
 struct DesktopIconItem {
     std::string name;
@@ -938,6 +1245,10 @@ static void AppendMinimizedWindowsOfTeam(team_id team, std::vector<TrackedWindow
 // Window list for a whole taskbar entry -- every team of a grouped app.
 void GetTrackedWindowsForItem(const TaskbarItem& item, std::vector<TrackedWindowInfo>& outList) {
     outList.clear();
+    if (item.notRunning) {      // a docked app that is not running: its name
+        outList.push_back(TrackedWindowInfo(item.title.c_str(), BRect()));
+        return;
+    }
     std::vector<team_id> teams = item.Teams();
     std::vector<TrackedWindowInfo> fallbacks;
     for (size_t t = 0; t < teams.size(); ++t) {
@@ -2660,8 +2971,15 @@ static bool FindDeskbarTrayView(const BMessenger& deskbar, int32 itemCount, std:
                 BMessage reply;
                 BRect frame;
                 if (!DeskbarGet(deskbar, "Frame", child, reply) || reply.FindRect("result", &frame) != B_OK
-                    || frame.Width() > 80 || frame.Height() > 40)
+                    || frame.Height() > 40)
                     small = false;
+                else if (frame.Width() > 80) {
+                    // (the clock grows far past an item with seconds, the day and the time zone)
+                    BMessage nameReply;
+                    const char* viewName = nullptr;
+                    small = DeskbarGet(deskbar, "InternalName", child, nameReply)
+                        && nameReply.FindString("result", &viewName) == B_OK && strcmp(viewName, "_deskbar_tv_") == 0;
+                }
             }
             if (small) { childCount = kids; return true; }
         }
@@ -2673,28 +2991,46 @@ static bool FindDeskbarTrayView(const BMessenger& deskbar, int32 itemCount, std:
 
 // Sends the click to the tray item of the Deskbar item `itemId`, so that the item shows its own menu at the screen point.
 // `button`: 1 primary, 2 secondary, 4 tertiary (B_MOUSE_DOWN buttons).
-static status_t ForwardClickToTrayItem(int32 itemId, int32 buttons, float screenX, float screenY) {
+static status_t ForwardClickToTrayItem(int32 itemId, int32 buttons, float screenX, float screenY, int32 wheel = 0) {
     BMessenger deskbar("application/x-vnd.be-tskb");
     if (!deskbar.IsValid()) return B_ERROR;
 
     std::vector<std::pair<int32, std::string> > items = AllDeskbarItems();
     int32 rank = -1;
     for (size_t i = 0; i < items.size(); ++i) if (items[i].first == itemId) rank = (int32)i;
-    if (rank < 0) return B_ENTRY_NOT_FOUND;
+    const bool clock = itemId == kDeskbarClockItemId;   // not an item of the Deskbar's list, but a view of its tray
+    if (rank < 0 && !clock) return B_ENTRY_NOT_FOUND;
 
     std::vector<int32> trayPath;
     int32 trayChildren = 0;
     if (!FindDeskbarTrayView(deskbar, (int32)items.size(), trayPath, trayChildren)) return B_ENTRY_NOT_FOUND;
     std::vector<int32> itemPath(trayPath);
     // the item's view has the item's name (the order of the views need not be the order of the ids); failing that, by order
-    int32 child = trayChildren - (int32)items.size() + rank;   // a clock in front of the items takes the first child
+    int32 child = clock ? -1 : trayChildren - (int32)items.size() + rank;   // a clock in front of the items takes the first child
+    const std::string wanted = clock ? std::string(kDeskbarClockViewName) : items[rank].second;
     for (int32 k = 0; k < trayChildren; ++k) {
         std::vector<int32> candidate(trayPath);
         candidate.push_back(k);
         BMessage nameReply;
         const char* viewName = nullptr;
         if (DeskbarGet(deskbar, "InternalName", candidate, nameReply) && nameReply.FindString("result", &viewName) == B_OK
-            && items[rank].second == viewName) { child = k; break; }
+            && wanted == viewName) { child = k; break; }
+    }
+    if (child < 0) return B_ENTRY_NOT_FOUND;
+    // The wheel goes by way of the tray helper, which keeps the item's own tool tip from popping up beside the dock's.
+    if (buttons == 0) {
+        BMessage find(B_GET_PROPERTY), found;
+        find.AddSpecifier("Messenger");
+        find.AddSpecifier("View", HDESKTOP_TRAY_HELPER_NAME);
+        DeskbarSpecifiers(find, nullptr, trayPath);
+        BMessenger helper;
+        if (deskbar.SendMessage(&find, &found, 1000000, 1000000) == B_OK && found.FindMessenger("result", &helper) == B_OK
+            && helper.IsValid()) {
+            BMessage turn(kTrayHelperWheel);
+            turn.AddString("name", wanted.c_str());
+            turn.AddInt32("notches", wheel);
+            return helper.SendMessage(&turn);
+        }
     }
     itemPath.push_back(child);
 
@@ -2724,6 +3060,20 @@ static status_t ForwardClickToTrayItem(int32 itemId, int32 buttons, float screen
     BPoint inView(screenX - origin.x, screenY - origin.y);
     BPoint inWindow(screenX - windowFrame.left, screenY - windowFrame.top);
 
+    // The wheel (buttons 0, "wheel" notches, positive away from the user): one message a notch, as the mouse sends them.
+    if (buttons == 0) {
+        for (int32 i = 0; i < std::min(abs(wheel), static_cast<int32>(20)); ++i) {
+            BMessage turn(B_MOUSE_WHEEL_CHANGED);
+            turn.AddInt64("when", system_time());
+            turn.AddPoint("where", inWindow);
+            turn.AddPoint("be:view_where", inView);
+            turn.AddFloat("be:wheel_delta_x", 0.0f);
+            turn.AddFloat("be:wheel_delta_y", wheel > 0 ? -1.0f : 1.0f);
+            target.SendMessage(&turn);
+        }
+        return B_OK;
+    }
+
     BMessage down(B_MOUSE_DOWN);
     down.AddInt64("when", system_time());
     down.AddPoint("where", inWindow);
@@ -2744,6 +3094,62 @@ static status_t ForwardClickToTrayItem(int32 itemId, int32 buttons, float screen
     return B_OK;
 }
 
+// The calendar the Deskbar's clock opens shows at the Deskbar; after a click that came from the dock it is brought to the
+// dock, centred on x, its near edge at y.
+static void BringClockCalendar(float x, float y, bigtime_t wait) {
+    static int32 sLatest = 0;
+    const int32 mine = atomic_add(&sLatest, 1) + 1;
+    BMessenger deskbar("application/x-vnd.be-tskb");
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const bigtime_t until = system_time() + wait;
+    while (system_time() < until && atomic_get(&sLatest) == mine) {
+        snooze(100000);
+        BMessage count(B_COUNT_PROPERTIES), counted;
+        count.AddSpecifier("Window");
+        int32 windows = 0;
+        if (deskbar.SendMessage(&count, &counted, 500000, 500000) != B_OK || counted.FindInt32("result", &windows) != B_OK)
+            continue;
+        for (int32 i = windows - 1; i >= 0; --i) {
+            // (the calendar: a window without a title, with the calendar view in it)
+            BMessage ask(B_GET_PROPERTY), answer;
+            ask.AddSpecifier("Title");
+            ask.AddSpecifier("Window", i);
+            const char* title = nullptr;
+            if (deskbar.SendMessage(&ask, &answer, 500000, 500000) != B_OK || answer.FindString("result", &title) != B_OK
+                || title[0] != '\0') continue;
+            BMessage look(B_GET_PROPERTY), looked;
+            look.AddSpecifier("Frame");
+            look.AddSpecifier("Window", i);
+            BRect frame;
+            if (deskbar.SendMessage(&look, &looked, 500000, 500000) != B_OK || looked.FindRect("result", &frame) != B_OK
+                || frame.Width() < 100.0f || frame.Height() < 80.0f || frame.Width() > 600.0f) continue;
+            const float left = std::max(screen.left + 5.0f,
+                std::min(screen.right - frame.Width() - 5.0f, x - frame.Width() / 2.0f));
+            const float top = gDockLocation == kDockLocationTop ? y : y - frame.Height();
+            BMessage move(B_SET_PROPERTY), moved;
+            move.AddSpecifier("Frame");
+            move.AddSpecifier("Window", i);
+            move.AddRect("data", BRect(left, top, left + frame.Width(), top + frame.Height()));
+            deskbar.SendMessage(&move, &moved, 500000, 500000);
+            return;
+        }
+    }
+}
+
+// Wheel turns over a tray item are passed on by one thread at a time, which takes what has gathered meanwhile.
+static int32 gTrayWheelNotches = 0, gTrayWheelBusy = 0, gTrayWheelItem = -1;
+static float gTrayWheelX = 0.0f, gTrayWheelY = 0.0f;
+
+static int32 TrayWheelThread(void*) {
+    for (;;) {
+        const int32 notches = atomic_get_and_set(&gTrayWheelNotches, 0);
+        if (notches == 0) break;
+        ForwardClickToTrayItem(atomic_get(&gTrayWheelItem), 0, gTrayWheelX, gTrayWheelY, notches);
+    }
+    atomic_set(&gTrayWheelBusy, 0);
+    return 0;
+}
+
 struct TrayForwardArgs {
     int32 itemId;
     int32 buttons;
@@ -2753,27 +3159,43 @@ struct TrayForwardArgs {
 
 // An item is drawn when there is something to show for it: one with no picture takes no room, so it leaves no blank space.
 static bool TrayItemIsDrawn(const TrayItem& item) {
-    return item.isEyes || item.liveTextureId != 0 || item.textureId != 0;
+    return item.isEyes || IsHostedTrayItem(item.name) || item.liveTextureId != 0 || item.textureId != 0;
+}
+
+// The system's workspace switcher in the tray: a row high, as wide as its grid of screens makes it.
+static float SystemWorkspacesBaseWidth() {
+    const int count = std::max(1, static_cast<int>(count_workspaces()));
+    const int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<float>(count)))));
+    const int rows = std::max(1, (count + cols - 1) / cols);
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const float aspect = (screen.Width() + 1.0f) / std::max(1.0f, screen.Height() + 1.0f);
+    return std::max(24.0f, std::min(72.0f, 16.0f * aspect * cols / rows));
+}
+
+static float FittedProcessControllerWidth(float width, float height);
+
+// ProcessController's own rule for its width in a tray 16 high: a bar for each processor, and one for the memory.
+static float ProcessControllerBaseWidth() {
+    system_info info;
+    if (get_system_info(&info) != B_OK) return 24.0f;
+    int width = info.cpu_count > 4 ? static_cast<int>(info.cpu_count) : 4;
+    if (info.cpu_count <= 16) width *= 2;
+    return std::max(16.0f, std::min(72.0f, width + 8.0f));
 }
 
 // The width of an item in the unzoomed dock; its height is 16. An item with a live picture is as wide as the picture says
 // (the weather with its temperature), the eyes are wider than high, the others are square icons.
 static float TrayItemBaseWidth(const TrayItem& item) {
     if (item.isEyes) return 24.0f;
+    if (item.name == kSystemWorkspacesItemName) return SystemWorkspacesBaseWidth();
+    if (item.name == kOwnProcessControllerItemName) return ProcessControllerBaseWidth();
     if (item.liveTextureId != 0) return 16.0f * item.liveAspect;
     return 16.0f;
 }
 
 // hdesktop's own graph shows when it is the chosen monitor, and in ProcessController's place while that cannot be shown
-// (the system tray is off, or ProcessController is not in the Deskbar): there is always one while "Show CPU Graph" is on.
-static bool CpuGraphShown() {
-    if (!fShowCpuGraph) return false;
-    if (gCpuMonitorStyle != kCpuMonitorProcessController || !showSystemTray) return true;
-    for (const auto& item : fLiveTrayItems) {
-        if (IsProcessControllerItem(item.name) && TrayItemIsDrawn(item)) return false;
-    }
-    return true;
-}
+// (the system tray is off, or the app could not be loaded): there is always one while "Show CPU Graph" is on.
+static bool CpuGraphShown() { return fShowCpuGraph && !ProcessControllerWanted(); }
 
 // The tray in rows: a row holds the width of six icons (a wide item takes the room of several), the first row is at the
 // bottom and further ones stack on it, four rows at most; with more items than that, all four rows get wider, so none is
@@ -2802,6 +3224,14 @@ static TrayLayout ComputeTrayLayout(float baseSize) {
 
     std::vector<std::vector<size_t> > rows;
     std::vector<float> rowWidths;
+    // Larger items (the user's choice) take fewer rows, as many as stay about the height of the dock's icons; the rows get
+    // wider instead. At the normal size, up to four rows.
+    const float chosen = gTrayIconPercent / 100.0f;
+    size_t maxRows = kTrayMaxRows;
+    if (gTrayIconPercent > 100) {
+        const float fits = (baseSize * 1.4f / chosen + kTrayRowSpacing) / (16.0f + kTrayRowSpacing);
+        maxRows = std::max(static_cast<size_t>(1), std::min(kTrayMaxRows, static_cast<size_t>(std::max(0.0f, fits))));
+    }
     for (float capacity = 6 * 16.0f + 5 * kTraySpacing; ; capacity += 16.0f + kTraySpacing) {
         rows.clear();
         rowWidths.clear();
@@ -2816,13 +3246,14 @@ static TrayLayout ComputeTrayLayout(float baseSize) {
             }
             rows.back().push_back(i);
         }
-        if (rows.size() <= kTrayMaxRows) break;
+        if (rows.size() <= maxRows) break;
     }
     if (rows.empty()) return layout;
 
     // One or two rows have the full size; more are made a little smaller, to stay near the height of the dock's icons.
     const float fullHeight = rows.size() * 16.0f + (rows.size() - 1) * kTrayRowSpacing;
-    const float scale = rows.size() <= 2 ? 1.0f : std::max(0.7f, std::min(1.0f, baseSize * 1.2f / fullHeight));
+    const float scale = chosen
+        * (rows.size() <= 2 ? 1.0f : std::max(0.7f, std::min(1.0f, baseSize * 1.2f / fullHeight)));
     layout.width = *std::max_element(rowWidths.begin(), rowWidths.end()) * scale;
     layout.height = fullHeight * scale;
     layout.itemHeight = 16.0f * scale;
@@ -2927,8 +3358,8 @@ static GLuint SharpTrayIconTexture(const entry_ref& appRef) {
 // =============================================================================
 // hdesktop puts a small item of its own in the Deskbar's tray (tray_helper.cpp). Asked once a second by a thread here,
 // it lets the other items draw into bitmaps and sends those back; the dock shows them in place of the still icons. An item
-// that gives no picture keeps its still icon. The clock is left out (the dock has its own), ProcessController too unless
-// it is the chosen CPU monitor, and so are the eyes (the dock draws its own). HDESKTOP_STILL_TRAY in the environment turns all of this off.
+// that gives no picture keeps its still icon. The clock and ProcessController are left out (the dock has its own), and so
+// are the eyes (the dock draws its own). HDESKTOP_STILL_TRAY in the environment turns all of this off.
 
 struct LiveTrayPicture {
     int32 width;
@@ -2950,10 +3381,8 @@ static bool IsEyesItem(const std::string& name) {
 }
 
 static bool TrayItemIsLeftOut(const std::string& name) {
-    // ProcessController shows when it is chosen in place of hdesktop's CPU graph
-    if (IsProcessControllerItem(name)) return !(fShowCpuGraph && gCpuMonitorStyle == kCpuMonitorProcessController);
-    // (hdesktop has its own workspace switcher; the helper is not something to show)
-    return name == HDESKTOP_TRAY_HELPER_NAME
+    // (hdesktop has its own CPU graph or ProcessController, and its own workspace switcher; the helper is not something to show)
+    return IsProcessControllerItem(name) || name == HDESKTOP_TRAY_HELPER_NAME
         || strcasecmp(name.c_str(), "workspaces") == 0;
 }
 
@@ -3213,6 +3642,8 @@ static bool ReadTrayPicture(const BMessage& answer, int32 i, const char* widthNa
     return true;
 }
 
+static int32 gAskForClock = 0;   // the capture thread: the Deskbar's clock is wanted too
+
 static int32 LiveTrayThread(void*) {
     bigtime_t nextCapture = 0, nextAdd = 0;
     int timeouts = 0;
@@ -3272,6 +3703,8 @@ static int32 LiveTrayThread(void*) {
         for (size_t i = 0; i < items.size(); ++i)
             if (!TrayItemIsLeftOut(items[i].second) && !IsEyesItem(items[i].second))
                 ask.AddString("name", items[i].second.c_str());
+
+        if (atomic_get(&gAskForClock) != 0) ask.AddString("name", kDeskbarClockViewName);
 
         if (!hover.empty()) ask.AddString("tip", hover.c_str());
 
@@ -3464,7 +3897,8 @@ static void UpdateTrayTip(bool allowed, float mouseX, float mouseY, float window
     BRect item;
     for (size_t i = 0; showSystemTray && i < fLiveTrayItems.size(); ++i) {
         const TrayItem& hit = fLiveTrayItems[i];
-        if (!TrayItemIsDrawn(hit) || hit.currentRenderWidth <= 0.0f || hit.name == kEyeballsItemName) continue;
+        if (!TrayItemIsDrawn(hit) || hit.currentRenderWidth <= 0.0f || hit.name == kEyeballsItemName
+            || IsHostedTrayItem(hit.name)) continue;
         if (mouseX >= hit.currentRenderX && mouseX <= hit.currentRenderX + hit.currentRenderWidth
             && mouseY >= hit.currentRenderTop && mouseY <= hit.currentRenderTop + hit.currentRenderHeight) {
             name = hit.name;
@@ -3516,6 +3950,9 @@ static bool ApplyLiveTrayPictures() {
             continue;
         }
         std::vector<uint32> pixels(found->second.pixels);
+        // (the Deskbar's clock writes in its menus' text colour, dark in a light theme: on the dock it is white, as ours)
+        if (item.name == kDeskbarClockViewName)
+            for (size_t k = 0; k < pixels.size(); ++k) pixels[k] |= 0x00ffffff;
         BleedIconEdges(pixels, found->second.width, found->second.height);
         if (item.liveTextureId == 0) glGenTextures(1, &item.liveTextureId);
         glBindTexture(GL_TEXTURE_2D, item.liveTextureId);
@@ -3527,7 +3964,9 @@ static bool ApplyLiveTrayPictures() {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, found->second.width, found->second.height, 0,
             GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels.data());
         glBindTexture(GL_TEXTURE_2D, 0);
-        item.liveAspect = std::max(0.5f, std::min(5.0f, found->second.width / (float)found->second.height));
+        // (the clock is as wide as what it is set to show)
+        const float widest = item.name == kDeskbarClockViewName ? 16.0f : 5.0f;
+        item.liveAspect = std::max(0.5f, std::min(widest, found->second.width / (float)found->second.height));
     }
     return true;
 }
@@ -3639,55 +4078,6 @@ static void CheckForOtherEyes() {
     if (DeskbarHasEyes()) AskWhichEyes();
 }
 
-// ----- ProcessController as the CPU monitor -----
-
-static bool DeskbarHasProcessController() {
-    BDeskbar deskbar;
-    return deskbar.HasItem("ProcessController") || deskbar.HasItem("ProcessControllerView");
-}
-
-static int32 gProcessControllerQuestionOpen = 0;
-
-static int32 ProcessControllerQuestionThread(void*) {
-    BAlert* alert = new BAlert("CPU Monitor",
-        "ProcessController is not in the Deskbar's tray. hDesktop shows the one that is there.\n\n"
-        "Add ProcessController to the Deskbar?",
-        "Cancel", "Add", nullptr, B_WIDTH_AS_USUAL, B_IDEA_ALERT);
-    alert->SetShortcut(0, B_ESCAPE);
-    alert->CenterOnScreen();
-    status_t status = B_CANCELED;
-    if (alert->Go() == 1) {
-        BPath path;
-        entry_ref ref;
-        status = find_directory(B_SYSTEM_APPS_DIRECTORY, &path);
-        if (status == B_OK) status = path.Append("ProcessController");
-        if (status == B_OK) status = get_ref_for_path(path.Path(), &ref);
-        const char* arguments[] = { "-deskbar" };
-        if (status == B_OK) status = be_roster->Launch(&ref, 1, arguments);
-        if (status == B_ALREADY_RUNNING) status = B_OK;
-        if (status != B_OK) {
-            BString text("ProcessController could not be started: ");
-            text << strerror(status);
-            (new BAlert("CPU Monitor", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT))->Go();
-        }
-    }
-    if (status != B_OK) {
-        gCpuMonitorStyle = kCpuMonitorGraph;
-        SaveConfiguration();
-        gConfigViewMessenger.SendMessage(MSG_CPUMONITOR_CHANGED);
-    }
-    atomic_set(&gProcessControllerQuestionOpen, 0);
-    return 0;
-}
-
-// Asks in a thread of its own so that the dock keeps drawing.
-static void AskToAddProcessController() {
-    if (atomic_get_and_set(&gProcessControllerQuestionOpen, 1) != 0) return;
-    const thread_id thread = spawn_thread(ProcessControllerQuestionThread, "hdesktop cpu monitor question",
-        B_NORMAL_PRIORITY, nullptr);
-    if (thread < 0 || resume_thread(thread) != B_OK) atomic_set(&gProcessControllerQuestionOpen, 0);
-}
-
 void SyncDynamicSystrayTextures() {
     bigtime_t currentTime = system_time();
     // Throttle: Only probe Deskbar twice per second (500,000 microseconds)
@@ -3702,6 +4092,7 @@ void SyncDynamicSystrayTextures() {
     // =========================================================================
     // VERIFIED SYSTEM METHOD: CAPTURE RUNNING APPS VIA THE STABLE ROSTER PROBER
     // =========================================================================
+    bool volumeThere = false;
     for (int32 idProber = 0; idProber < 150; ++idProber) {
         const char* foundName = nullptr;
         if (deskbarControl.GetItemInfo(idProber, &foundName) == B_OK) {
@@ -3709,6 +4100,10 @@ void SyncDynamicSystrayTextures() {
                 std::string itemNameStr(foundName);
 
                 if (TrayItemIsLeftOut(itemNameStr)) continue;
+                if (itemNameStr == kSystemVolumeItemName) {
+                    volumeThere = true;
+                    if (!SystemVolumeChosen()) continue;
+                }
                 // (one set of eyes: Eyeballs, when on, takes the place of the Deskbar's)
                 if (fShowEyeballs && gEyeballsOverOther && IsEyesItem(itemNameStr)) continue;
 
@@ -3722,6 +4117,11 @@ void SyncDynamicSystrayTextures() {
         for (const auto& snap : activeSnapshot) otherEyes = otherEyes || IsEyesItem(snap.first);
         if (!otherEyes) activeSnapshot.push_back({kEyeballsItemName, -1});
     }
+    if (SystemWorkspacesWanted()) activeSnapshot.push_back({kSystemWorkspacesItemName, -1});
+    if (ProcessControllerWanted()) activeSnapshot.push_back({kOwnProcessControllerItemName, -1});
+    gSystemVolumeMissing = !volumeThere;
+    atomic_set(&gAskForClock, DeskbarClockWanted() ? 1 : 0);
+    if (DeskbarClockWanted()) activeSnapshot.push_back({kDeskbarClockViewName, kDeskbarClockItemId});
 
     // 2. Diff check: Rebuild GL textures if a structural change occurred
     bool structureChanged = (activeSnapshot.size() != fLiveTrayItems.size());
@@ -3893,10 +4293,138 @@ public:
 
 // The settings window has tabs (as the Linux build's): Dock, Widgets, Look, Effects, Thumbnails. The window is as tall as its tallest
 // tab (Dock), so that it does not change size when the tab changes; each tab's controls are in a pane of their own.
+// =========================================================================
+// THE LEAF MENU'S AND TRACKER'S ICONS, AS CHOSEN IN THE SETTINGS
+// =========================================================================
+enum { kDockIconLeaf = 0, kDockIconTracker = 1 };
+
+static std::string CustomIconPath(int which) {
+    BPath path;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+        || path.Append(which == kDockIconLeaf ? "hdesktop_leaf_icon" : "hdesktop_tracker_icon") != B_OK) return std::string();
+    return path.Path();
+}
+
+// A picture from a file: an HVIF icon (as Icon-O-Matic exports one), or an image the translators know, at size x size.
+static BBitmap* BitmapFromIconFile(const char* path, int size) {
+    BFile file(path, B_READ_ONLY);
+    off_t length = 0;
+    if (file.InitCheck() != B_OK || file.GetSize(&length) != B_OK || length < 4 || length > 8 * 1024 * 1024) return nullptr;
+    std::vector<uint8> data(static_cast<size_t>(length));
+    if (file.Read(data.data(), data.size()) != static_cast<ssize_t>(data.size())) return nullptr;
+    BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+    if (bitmap->InitCheck() != B_OK) {
+        delete bitmap;
+        return nullptr;
+    }
+    if (memcmp(data.data(), "ncif", 4) == 0) {
+        if (BIconUtils::GetVectorIcon(data.data(), data.size(), bitmap) == B_OK) return bitmap;
+        delete bitmap;
+        return nullptr;
+    }
+    BBitmap* image = BTranslationUtils::GetBitmapFile(path);
+    if (image == nullptr || (image->ColorSpace() != B_RGBA32 && image->ColorSpace() != B_RGB32)) {
+        delete image;
+        delete bitmap;
+        return nullptr;
+    }
+    // fitted into the square, each pixel the average of the part of the picture it covers
+    const int width = image->Bounds().IntegerWidth() + 1, height = image->Bounds().IntegerHeight() + 1;
+    const float step = std::max(width, height) / static_cast<float>(size);
+    const float left = (size - width / step) / 2.0f, top = (size - height / step) / 2.0f;
+    const bool opaque = image->ColorSpace() == B_RGB32;
+    for (int y = 0; y < size; ++y) {
+        uint8* out = static_cast<uint8*>(bitmap->Bits()) + y * bitmap->BytesPerRow();
+        for (int x = 0; x < size; ++x, out += 4) {
+            float sum[4] = { 0, 0, 0, 0 };
+            const int samples = std::max(1, std::min(8, static_cast<int>(ceilf(step))));
+            for (int j = 0; j < samples; ++j) {
+                for (int i = 0; i < samples; ++i) {
+                    const float sx = (x + (i + 0.5f) / samples - left) * step, sy = (y + (j + 0.5f) / samples - top) * step;
+                    if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
+                    const uint8* in = static_cast<const uint8*>(image->Bits()) + static_cast<int>(sy) * image->BytesPerRow()
+                        + static_cast<int>(sx) * 4;
+                    const float alpha = opaque ? 255.0f : in[3];
+                    for (int c = 0; c < 3; ++c) sum[c] += in[c] * alpha;
+                    sum[3] += alpha;
+                }
+            }
+            for (int c = 0; c < 3; ++c) out[c] = sum[3] > 0 ? static_cast<uint8>(sum[c] / sum[3]) : 0;
+            out[3] = static_cast<uint8>(sum[3] / (samples * samples));
+        }
+    }
+    delete image;
+    return bitmap;
+}
+
+// The icon as the dock shows it now, for the settings window.
+static BBitmap* DockIconBitmap(int which, int size) {
+    BBitmap* bitmap = BitmapFromIconFile(CustomIconPath(which).c_str(), size);
+    if (bitmap == nullptr && which == kDockIconTracker) {
+        BPath path;
+        if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK && path.Append("snaketracker_tracker_icon.hvif") == B_OK)
+            bitmap = BitmapFromIconFile(path.Path(), size);
+    }
+    if (bitmap != nullptr) return bitmap;
+    entry_ref ref;
+    if (which == kDockIconTracker ? be_roster->FindApp("application/x-vnd.Be-TRAK", &ref) != B_OK
+        : get_ref_for_path("/boot/system/apps/AboutSystem", &ref) != B_OK) return nullptr;
+    bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+    if (BNodeInfo::GetTrackerIcon(&ref, bitmap, static_cast<icon_size>(size)) != B_OK) {
+        delete bitmap;
+        return nullptr;
+    }
+    return bitmap;
+}
+
+// Keeps a copy of the picture of the chosen file: the file itself if it is an icon or an image, else the icon the file has.
+static status_t SetCustomIcon(int which, const entry_ref& ref) {
+    BPath source(&ref);
+    if (source.InitCheck() != B_OK) return source.InitCheck();
+    std::vector<uint8> data;
+    BBitmap* picture = BitmapFromIconFile(source.Path(), 64);
+    if (picture != nullptr) {
+        delete picture;
+        BFile file(source.Path(), B_READ_ONLY);
+        off_t length = 0;
+        if (file.GetSize(&length) != B_OK) return B_IO_ERROR;
+        data.resize(static_cast<size_t>(length));
+        if (file.Read(data.data(), data.size()) != static_cast<ssize_t>(data.size())) return B_IO_ERROR;
+    } else {
+        BFile file(source.Path(), B_READ_ONLY);
+        uint8* icon = nullptr;
+        size_t length = 0;
+        type_code type = 0;
+        BNodeInfo node(&file);
+        bool found = node.GetIcon(&icon, &length, &type) == B_OK && type == B_VECTOR_ICON_TYPE;
+        if (!found) {
+            free(icon);
+            icon = nullptr;
+            BAppFileInfo app(&file);
+            found = app.GetIcon(&icon, &length) == B_OK;
+        }
+        if (found && icon != nullptr) data.assign(icon, icon + length);
+        free(icon);
+        if (data.empty()) return B_BAD_TYPE;
+    }
+    BFile out(CustomIconPath(which).c_str(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+    if (out.InitCheck() != B_OK) return out.InitCheck();
+    return out.Write(data.data(), data.size()) == static_cast<ssize_t>(data.size()) ? B_OK : B_IO_ERROR;
+}
+
+// Tells the dock's main loop that one of the two icons has changed.
+static void AnnounceDockIcon(int which) {
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_EVENT_WALLPAPER_CHANGED;
+    event.user.code = which == kDockIconLeaf ? 6 : 4;
+    SDL_PushEvent(&event);
+}
+
 enum { kConfigTabCount = 5 };
 static const char* const kConfigTabNames[kConfigTabCount] = { "Dock", "Widgets", "Look", "Effects", "Thumbnails" };
 static const float kConfigTabBarTop = 76.0f, kConfigTabBarBottom = 102.0f;
-static const float kConfigPaneTop = 112.0f, kConfigPaneHeight = 250.0f;
+static const float kConfigPaneTop = 112.0f, kConfigPaneHeight = 274.0f;
 static BRect ConfigShutdownRect(float w) { return BRect(25.0f, 44.0f, w / 2.0f - 6.0f, 68.0f); }
 static BRect ConfigAboutRect(float w) { return BRect(w / 2.0f + 6.0f, 44.0f, w - 25.0f, 68.0f); }
 static BRect ConfigTabRect(int tab, float w) {
@@ -4116,6 +4644,11 @@ private:
     BCheckBox* fEyeballsCheckbox;
     BMenuField* fEyeballsPlaceField;
     BMenuField* fCpuMonitorField;
+    BMenuField* fWorkspaceStyleField;
+    BMenuField* fClockStyleField;
+    BCheckBox*  fAppCpuCheckbox;
+    BMenuField* fVolumeStyleField;
+    BCheckBox*  fMaxClearCheckbox;
     BMenuField* fDockLocationMenuField;
     BMenuField* fThumbnailModeField = nullptr;
     BMenuField* fEffectsMenuField;
@@ -4124,6 +4657,10 @@ private:
     BSlider*   fAlphaSlider;
     BSlider*   fIconSizeSlider;
     BSlider*   fIconZoomSlider;
+    BSlider*   fTraySizeSlider;
+    BButton*   fIconChooseButton[2] = { nullptr, nullptr };    // Look: the leaf's and Tracker's icons
+    BButton*   fIconDefaultButton[2] = { nullptr, nullptr };
+    BFilePanel* fIconPanel = nullptr;
     BButton*   fAboutButton;
     BView*     fPane[kConfigTabCount] = { nullptr, nullptr, nullptr, nullptr, nullptr };   // the controls of each tab
     int32      fTab = 0;
@@ -4158,6 +4695,13 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAutoRaiseCheckbox->SetValue(dockAlwaysOnTop ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fAutoRaiseCheckbox);
 
+        fMaxClearCheckbox = new BCheckBox(BRect(290.0f, 560.0f, 310.0f, 576.0f), "max_clear_cb", nullptr,
+            new BMessage(MSG_MAXCLEAR_TOGGLED));
+        fMaxClearCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fMaxClearCheckbox->SetValue(gKeepMaximizedClear ? B_CONTROL_ON : B_CONTROL_OFF);
+        fMaxClearCheckbox->SetToolTip("A maximized window stops at the dock, as it does at the Deskbar (not with Auto-Hide).");
+        AddChild(fMaxClearCheckbox);
+
         // Rows 1-4, right-hand column: dock widget toggles (Clock / Volume /
         // CPU Graph here, Workspace Switcher below). They share rows with the
         // left-hand checkboxes so nothing further down has to be reflowed.
@@ -4184,7 +4728,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
         {
             BPopUpMenu* monitorPopup = new BPopUpMenu("CPU Monitor");
-            BMenuItem* graph = new BMenuItem("hdesktop style", new BMessage(MSG_CPUMONITOR_GRAPH));
+            BMenuItem* graph = new BMenuItem("hDesktop style", new BMessage(MSG_CPUMONITOR_GRAPH));
             graph->SetMarked(gCpuMonitorStyle == kCpuMonitorGraph);
             monitorPopup->AddItem(graph);
             BMenuItem* controller = new BMenuItem("ProcessController (system tray)",
@@ -4196,6 +4740,55 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             fCpuMonitorField->SetViewColor(B_TRANSPARENT_COLOR);
             AddChild(fCpuMonitorField);
             AddChild(new PillMenuFieldOverlay(fCpuMonitorField));
+        }
+
+        {   // the volume: hDesktop's or the system's
+            BPopUpMenu* menu = new BPopUpMenu("volume_style_menu");
+            BMenuItem* own = new BMenuItem("hDesktop style", new BMessage(MSG_VOLSTYLE_OWN));
+            own->SetMarked(gVolumeStyle == kVolumeStyleOwn);
+            menu->AddItem(own);
+            BMenuItem* system = new BMenuItem("Volume (system tray)", new BMessage(MSG_VOLSTYLE_SYSTEM));
+            system->SetMarked(gVolumeStyle == kVolumeStyleSystem);
+            menu->AddItem(system);
+            fVolumeStyleField = new BMenuField(BRect(300.0f, 540.0f, frame.Width() - 35.0f, 565.0f),
+                "volume_style_field", nullptr, menu);
+            fVolumeStyleField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fVolumeStyleField);
+            AddChild(new PillMenuFieldOverlay(fVolumeStyleField));
+        }
+        {   // the clock: hDesktop's or the Deskbar's
+            BPopUpMenu* menu = new BPopUpMenu("clock_style_menu");
+            BMenuItem* own = new BMenuItem("hDesktop style", new BMessage(MSG_CLOCKSTYLE_OWN));
+            own->SetMarked(gClockStyle == kClockStyleOwn);
+            menu->AddItem(own);
+            BMenuItem* deskbar = new BMenuItem("Deskbar clock (system tray)", new BMessage(MSG_CLOCKSTYLE_DESKBAR));
+            deskbar->SetMarked(gClockStyle == kClockStyleDeskbar);
+            menu->AddItem(deskbar);
+            fClockStyleField = new BMenuField(BRect(300.0f, 480.0f, frame.Width() - 35.0f, 505.0f),
+                "clock_style_field", nullptr, menu);
+            fClockStyleField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fClockStyleField);
+            AddChild(new PillMenuFieldOverlay(fClockStyleField));
+            fAppCpuCheckbox = new BCheckBox(BRect(35.0f, 510.0f, 55.0f, 526.0f), "app_cpu_cb", nullptr,
+                new BMessage(MSG_APPCPU_TOGGLED));
+            fAppCpuCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+            fAppCpuCheckbox->SetValue(fShowAppCpu ? B_CONTROL_ON : B_CONTROL_OFF);
+            fAppCpuCheckbox->SetToolTip("A bar beside each running app's icon shows how much of a processor it uses.");
+            AddChild(fAppCpuCheckbox);
+        }
+        {
+            BPopUpMenu* stylePopup = new BPopUpMenu("Workspace Style");
+            BMenuItem* own = new BMenuItem("hDesktop style", new BMessage(MSG_WSSTYLE_OWN));
+            own->SetMarked(gWorkspaceStyle == kWorkspaceStyleOwn);
+            stylePopup->AddItem(own);
+            BMenuItem* system = new BMenuItem("Workspaces (system tray)", new BMessage(MSG_WSSTYLE_SYSTEM));
+            system->SetMarked(gWorkspaceStyle == kWorkspaceStyleSystem);
+            stylePopup->AddItem(system);
+            fWorkspaceStyleField = new BMenuField(BRect(300.0f, 450.0f, frame.Width() - 35.0f, 475.0f),
+                "workspace_style_field", nullptr, stylePopup);
+            fWorkspaceStyleField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fWorkspaceStyleField);
+            AddChild(new PillMenuFieldOverlay(fWorkspaceStyleField));
         }
 
         fEyeballsCheckbox = new BCheckBox(BRect(290.0f, 362.0f, 310.0f, 378.0f), "eyeballs_cb", nullptr,
@@ -4245,6 +4838,21 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fWorkspaceSwitcherCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fWorkspaceSwitcherCheckbox->SetValue(fShowWorkspaceSwitcher ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fWorkspaceSwitcherCheckbox);
+
+        for (int which = 0; which < 2; ++which) {   // Look: the leaf's and Tracker's icons
+            BMessage* choose = new BMessage('icch');
+            choose->AddInt32("which", which);
+            fIconChooseButton[which] = new BButton(BRect(76.0f, 300.0f, 216.0f, 324.0f), "icon_choose_btn",
+                which == kDockIconLeaf ? "Leaf Icon" B_UTF8_ELLIPSIS : "Tracker Icon" B_UTF8_ELLIPSIS, choose);
+            fIconChooseButton[which]->SetToolTip("Choose an HVIF icon, an image, or any file whose icon you want.");
+            AddChild(fIconChooseButton[which]);
+            BMessage* reset = new BMessage('icdf');
+            reset->AddInt32("which", which);
+            fIconDefaultButton[which] = new BButton(BRect(230.0f, 300.0f, 320.0f, 324.0f), "icon_default_btn",
+                "Default", reset);
+            fIconDefaultButton[which]->SetEnabled(BEntry(CustomIconPath(which).c_str()).Exists());
+            AddChild(fIconDefaultButton[which]);
+        }
 
         // "Rounded Edges": round corners on the popups and the dock's small tiles (off: square), in the row's free right half
         fRoundedEdgesCheckbox = new BCheckBox(BRect(35.0f, 222.0f, 55.0f, 238.0f), "rounded_edges_cb", nullptr,
@@ -4514,6 +5122,14 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fIconZoomSlider->SetValue(static_cast<int32>(std::lround(fIconZoom * 100.0f)));
         AddChild(fIconZoomSlider);
 
+        // The size of the system tray's items, in percent of the normal size.
+        fTraySizeSlider = new CompactSlider(BRect(35.0f, 628.0f, frame.Width() - 35.0f, 672.0f), "tray_size_slider",
+            "System Tray Icon Size", new BMessage(MSG_TRAY_SIZE_CHANGED), kTrayIconPercentMin, kTrayIconPercentMax);
+        fTraySizeSlider->SetHighColor(rgb_color{220, 225, 235, 255});
+        fTraySizeSlider->SetLimitLabels("Normal", "Large");
+        fTraySizeSlider->SetValue(gTrayIconPercent);
+        AddChild(fTraySizeSlider);
+
         BuildTabs(frame);
     }
 
@@ -4549,6 +5165,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         // Dock
         put(fAutoHideCheckbox, 0, 35.0f, 14.0f);
         put(fAutoRaiseCheckbox, 0, 290.0f, 14.0f);
+        put(fMaxClearCheckbox, 0, 290.0f, 38.0f);
         put(fTextOverlaysCheckbox, 0, 35.0f, 38.0f);
         put(fTextOverlaysSDLCheckbox, 0, 35.0f, 58.0f);
         putField(fDockLocationMenuField, 0, 145.0f, 64.0f);
@@ -4556,15 +5173,20 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         put(fIconSizeSlider, 0, 35.0f, 148.0f);
         put(fIconZoomSlider, 0, 35.0f, 198.0f);
         // Widgets
-        put(fClockCheckbox, 1, 35.0f, 14.0f);
-        put(fVolumeCheckbox, 1, 290.0f, 14.0f);
-        put(fWorkspaceSwitcherCheckbox, 1, 35.0f, 38.0f);
-        put(fSystemTrayCheckbox, 1, 290.0f, 38.0f);
+        put(fSystemTrayCheckbox, 1, 35.0f, 14.0f);
+        put(fAppCpuCheckbox, 1, 290.0f, 14.0f);
         // a widget and, beside it, the choice that goes with it
-        put(fCpuGraphCheckbox, 1, 35.0f, 70.0f);
-        putField(fCpuMonitorField, 1, 300.0f, 65.0f);
-        put(fEyeballsCheckbox, 1, 35.0f, 104.0f);
-        putField(fEyeballsPlaceField, 1, 300.0f, 99.0f);
+        put(fVolumeCheckbox, 1, 35.0f, 48.0f);
+        putField(fVolumeStyleField, 1, 300.0f, 43.0f);
+        put(fCpuGraphCheckbox, 1, 35.0f, 82.0f);
+        putField(fCpuMonitorField, 1, 300.0f, 77.0f);
+        put(fWorkspaceSwitcherCheckbox, 1, 35.0f, 116.0f);
+        putField(fWorkspaceStyleField, 1, 300.0f, 111.0f);
+        put(fEyeballsCheckbox, 1, 35.0f, 150.0f);
+        putField(fEyeballsPlaceField, 1, 300.0f, 145.0f);
+        put(fClockCheckbox, 1, 35.0f, 184.0f);
+        putField(fClockStyleField, 1, 300.0f, 179.0f);
+        put(fTraySizeSlider, 1, 35.0f, 218.0f);
         // Look
         put(fRoundedEdgesCheckbox, 2, 35.0f, 14.0f);
         put(fDrawerColorButton, 2, 76.0f, 52.0f);
@@ -4572,6 +5194,10 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         put(fDrawerTransparencySlider, 2, 395.0f, 38.0f);
         put(fSelectorColorButton, 2, 76.0f, 88.0f);
         put(fNavSystemColorsCheckbox, 2, 230.0f, 92.0f);
+        for (int which = 0; which < 2; ++which) {
+            put(fIconChooseButton[which], 2, 76.0f, 124.0f + which * 36.0f);
+            put(fIconDefaultButton[which], 2, 230.0f, 124.0f + which * 36.0f);
+        }
         {   // the [?] marks, by where they were
             BFont plain12(be_plain_font);
             plain12.SetSize(12.0f);
@@ -4610,17 +5236,22 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 text("Enable Auto-Hide", 62.0f, 26.0f);
                 text("Enable Auto-Raise", 317.0f, 26.0f);
                 text("Title Overlays: Haiku Mode", 62.0f, 50.0f);
+                text("Maximize Up to the Dock", 317.0f, 50.0f);
                 text("Dock Location:", 35.0f, 82.0f);
                 break;
             case 1:
-                text("Show Clock", 62.0f, 26.0f);
-                text("Show Volume", 317.0f, 26.0f);
-                text("Show Workspace Switcher", 62.0f, 50.0f);
-                text("Enable System Tray", 317.0f, 50.0f);
-                text("Show CPU Graph", 62.0f, 82.0f);
-                text("CPU Monitor:", 183.0f, 82.0f);
-                text("Show Eyeballs", 62.0f, 116.0f);
-                text("Eyeballs Location:", 183.0f, 116.0f);
+                text("Enable System Tray", 62.0f, 26.0f);
+                text("App CPU Overlays", 317.0f, 26.0f);
+                text("Show Volume", 62.0f, 60.0f);
+                text("Volume:", 183.0f, 60.0f);
+                text("Show CPU Graph", 62.0f, 94.0f);
+                text("CPU Monitor:", 183.0f, 94.0f);
+                text("Show Workspaces", 62.0f, 128.0f);
+                text("Workspace Switcher:", 183.0f, 128.0f);
+                text("Show Eyeballs", 62.0f, 162.0f);
+                text("Eyeballs Location:", 183.0f, 162.0f);
+                text("Show Clock", 62.0f, 196.0f);
+                text("Clock:", 183.0f, 196.0f);
                 break;
             case 2: {
                 text("Rounded Edges", 62.0f, 26.0f);
@@ -4639,6 +5270,15 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 v->SetHighColor(rgb_color{220, 225, 235, 255});
                 text("Use System Colors", 256.0f, 68.0f);
                 text("Use System Colors", 256.0f, 104.0f);
+                for (int which = 0; which < 2; ++which) {   // the leaf's and Tracker's icons, as they are now
+                    BBitmap* icon = DockIconBitmap(which, 32);
+                    if (icon == nullptr) continue;
+                    v->SetDrawingMode(B_OP_ALPHA);
+                    v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+                    const float top = 122.0f + which * 36.0f;
+                    v->DrawBitmap(icon, BRect(30.0f + dx, top, 61.0f + dx, top + 31.0f));
+                    delete icon;
+                }
                 break;
             }
             case 3:
@@ -4686,7 +5326,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         SetFontSize(14.0f);
         SetHighColor(rgb_color{220, 225, 235, 255});
 
-        BString headerStr("hdesktop settings");
+        BString headerStr("hDesktop settings");
         float titleWidth = StringWidth(headerStr.String());
         DrawString(headerStr.String(), BPoint((canvasWidth - titleWidth) / 2.0f, 25.0f));
 
@@ -4730,7 +5370,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 SetHighColor(rgb_color{90, 110, 210, 255});
             }
             StrokeRect(aboutBtnRect);
-            BString aboutText("About hdesktop");
+            BString aboutText("About hDesktop");
             DrawString(aboutText.String(), BPoint(aboutBtnRect.left + (aboutBtnRect.Width() - StringWidth(aboutText.String())) / 2.0f,
                 aboutBtnRect.top + 16.0f));
         }
@@ -4877,6 +5517,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAutoHideCheckbox->SetTarget(this);
         fSystemTrayCheckbox->SetTarget(this);
         fAutoRaiseCheckbox->SetTarget(this);
+        fMaxClearCheckbox->SetTarget(this);
         fTextOverlaysCheckbox->SetTarget(this);
         fTextOverlaysSDLCheckbox->SetTarget(this);
         fThumbnailsCheckbox->SetTarget(this);
@@ -4897,6 +5538,10 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fEyeballsCheckbox->SetTarget(this);
         fEyeballsPlaceField->Menu()->SetTargetForItems(this);
         fCpuMonitorField->Menu()->SetTargetForItems(this);
+        fWorkspaceStyleField->Menu()->SetTargetForItems(this);
+        fClockStyleField->Menu()->SetTargetForItems(this);
+        fVolumeStyleField->Menu()->SetTargetForItems(this);
+        fAppCpuCheckbox->SetTarget(this);
         gConfigViewMessenger = BMessenger(this);
         fDockLocationMenuField->Menu()->SetTargetForItems(this);
         fEffectsMenuField->Menu()->SetTargetForItems(this);
@@ -4905,6 +5550,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAlphaSlider->SetTarget(this);
         fIconSizeSlider->SetTarget(this);
         fIconZoomSlider->SetTarget(this);
+        fTraySizeSlider->SetTarget(this);
+        for (int which = 0; which < 2; ++which) {
+            fIconChooseButton[which]->SetTarget(this);
+            fIconDefaultButton[which]->SetTarget(this);
+        }
     }
 
     virtual void MessageReceived(BMessage* message) {
@@ -5127,8 +5777,6 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case MSG_CPUGRAPH_TOGGLED: {
                 fShowCpuGraph = (fCpuGraphCheckbox->Value() == B_CONTROL_ON);
                 SaveConfiguration();
-                if (fShowCpuGraph && gCpuMonitorStyle == kCpuMonitorProcessController && !DeskbarHasProcessController())
-                    AskToAddProcessController();
                 Invalidate();
                 break;
             }
@@ -5136,15 +5784,43 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case MSG_CPUMONITOR_GRAPH:
             case MSG_CPUMONITOR_PROCESSCONTROLLER: {
                 gCpuMonitorStyle = message->what == MSG_CPUMONITOR_GRAPH ? kCpuMonitorGraph : kCpuMonitorProcessController;
+                gProcessControllerMissing = false;   // (chosen again: try again)
                 SaveConfiguration();
-                if (fShowCpuGraph && gCpuMonitorStyle == kCpuMonitorProcessController && !DeskbarHasProcessController())
-                    AskToAddProcessController();
                 break;
             }
 
-            case MSG_CPUMONITOR_CHANGED: {
-                BMenuItem* item = fCpuMonitorField->Menu()->ItemAt(gCpuMonitorStyle);
-                if (item != nullptr) item->SetMarked(true);
+            case MSG_CLOCKSTYLE_OWN:
+            case MSG_CLOCKSTYLE_DESKBAR: {
+                gClockStyle = message->what == MSG_CLOCKSTYLE_OWN ? kClockStyleOwn : kClockStyleDeskbar;
+                SaveConfiguration();
+                Invalidate();
+                break;
+            }
+
+            case MSG_MAXCLEAR_TOGGLED: {
+                gKeepMaximizedClear = (fMaxClearCheckbox->Value() == B_CONTROL_ON);
+                SaveConfiguration();
+                break;
+            }
+
+            case MSG_VOLSTYLE_OWN:
+            case MSG_VOLSTYLE_SYSTEM: {
+                gVolumeStyle = message->what == MSG_VOLSTYLE_OWN ? kVolumeStyleOwn : kVolumeStyleSystem;
+                SaveConfiguration();
+                Invalidate();
+                break;
+            }
+
+            case MSG_APPCPU_TOGGLED: {
+                fShowAppCpu = (fAppCpuCheckbox->Value() == B_CONTROL_ON);
+                SaveConfiguration();
+                break;
+            }
+
+            case MSG_WSSTYLE_OWN:
+            case MSG_WSSTYLE_SYSTEM: {
+                gWorkspaceStyle = message->what == MSG_WSSTYLE_OWN ? kWorkspaceStyleOwn : kWorkspaceStyleSystem;
+                SaveConfiguration();
                 break;
             }
 
@@ -5492,6 +6168,57 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             }
 
+            case 'icch': {   // choose the leaf's or Tracker's icon
+                int32 which = 0;
+                if (message->FindInt32("which", &which) != B_OK) break;
+                delete fIconPanel;
+                BMessage chosen('icfp');
+                chosen.AddInt32("which", which);
+                BMessenger self(this);
+                fIconPanel = new BFilePanel(B_OPEN_PANEL, &self, nullptr, B_FILE_NODE, false, &chosen);
+                if (fIconPanel->Window()->Lock()) {
+                    fIconPanel->Window()->SetTitle(which == kDockIconLeaf ? "Choose the leaf icon" : "Choose the Tracker icon");
+                    fIconPanel->Window()->Unlock();
+                }
+                fIconPanel->Show();
+                break;
+            }
+
+            case 'icfp': {
+                int32 which = 0;
+                entry_ref ref;
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1
+                    || message->FindRef("refs", &ref) != B_OK) break;
+                if (SetCustomIcon(which, ref) != B_OK) {
+                    BAlert* alert = new BAlert("hDesktop", "No icon could be read from that file. Choose an HVIF icon (as "
+                        "Icon-O-Matic exports it), an image, or a file that has an icon of its own.", "OK", nullptr, nullptr,
+                        B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+                    alert->Go(nullptr);
+                    break;
+                }
+                fIconDefaultButton[which]->SetEnabled(true);
+                AnnounceDockIcon(which);
+                fPane[2]->Invalidate();
+                break;
+            }
+
+            case 'icdf': {
+                int32 which = 0;
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1) break;
+                BEntry(CustomIconPath(which).c_str()).Remove();
+                fIconDefaultButton[which]->SetEnabled(false);
+                AnnounceDockIcon(which);
+                fPane[2]->Invalidate();
+                break;
+            }
+
+            case MSG_TRAY_SIZE_CHANGED: {
+                gTrayIconPercent = std::max(kTrayIconPercentMin, std::min(kTrayIconPercentMax, fTraySizeSlider->Value()));
+                SaveConfiguration();
+                Invalidate();
+                break;
+            }
+
             case MSG_ICON_ZOOM_CHANGED: {
                 fIconZoom = static_cast<float>(fIconZoomSlider->Value()) / 100.0f;
                 SaveConfiguration();
@@ -5500,8 +6227,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             }
 
            case 'abou': {
-			    BAlert* aboutAlert = new BAlert("About hdesktop",
-			        "hdesktop SDL Dock\n"
+			    BAlert* aboutAlert = new BAlert("About hDesktop",
+			        "hDesktop SDL Dock\n"
 			        "MIT License\n"
 			        "Version " APP_LOCAL_VERSION "\n"
 			        "(c) 2026 ablyss\n\n"
@@ -5528,7 +6255,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 class HaikuConfigWindow : public BWindow {
 public:
     HaikuConfigWindow(BRect centralAnchor)
-        : BWindow(BRect(0, 0, 560, 814), "hdesktop Configuration",
+        : BWindow(BRect(0, 0, 560, 814), "hDesktop Configuration",
                 B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
                 B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_CLOSE_ON_ESCAPE) {
 
@@ -5694,7 +6421,7 @@ public:
         // the title, in the middle of the header
         SetFont(be_bold_font);
         SetFontSize(20.0f);
-        const BString title("hdesktop");
+        const BString title("hDesktop");
         const float titleW = StringWidth(title.String()) + 44.0f;
         BRect titleRect((canvasWidth - titleW) / 2.0f, 10.0f, (canvasWidth + titleW) / 2.0f, 50.0f);
         DrawRaisedPill(titleRect, 20, raised);
@@ -6011,7 +6738,7 @@ public:
         SetFontSize(20.0f);
         SetHighColor(rgb_color{220, 225, 235, 255}); // Clean crisp white/silver
 
-        BString titleStr("hdesktop");
+        BString titleStr("hDesktop");
         float titleWidth = StringWidth(titleStr.String());
         BPoint titlePos((canvasWidth - titleWidth) / 2.0f, 30.0f);
         DrawString(titleStr.String(), titlePos);
@@ -9526,6 +10253,631 @@ private:
 
 static DockNativeWindow* gDockNativeWindow = nullptr;
 
+// The window that holds the system's workspace switcher over its place in the dock's tray. The view in it is the very one the
+// Deskbar's item is, made by the Workspaces app's own code (loaded as an add-on, as the Deskbar loads it): app_server draws
+// the workspaces into it and switches them and moves windows on clicks and drags, and the view itself has the right-click
+// menu and switches workspaces with the mouse wheel when "Switch on mouse wheel" is set. If it cannot be loaded, a plain view
+// with the flag that makes app_server draw into it stands in: no menu and no wheel then.
+static const uint32 kSystemWorkspacesViewFlag = 0x40000000UL;
+
+static BView* MakeSystemWorkspacesView(BRect bounds) {
+    static BView* (*instantiate)(float, float) = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        BPath path;
+        if (find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK && path.Append("Workspaces") == B_OK) {
+            const image_id image = load_add_on(path.Path());
+            if (image >= 0 && get_image_symbol(image, "instantiate_deskbar_item", B_SYMBOL_TYPE_TEXT,
+                    reinterpret_cast<void**>(&instantiate)) != B_OK)
+                instantiate = nullptr;
+        }
+    }
+    BView* view = instantiate != nullptr ? instantiate(bounds.Width() + 1.0f, bounds.Height() + 1.0f) : nullptr;
+    if (view == nullptr) {
+        view = new BView(bounds, "workspaces", B_FOLLOW_ALL, kSystemWorkspacesViewFlag | B_FRAME_EVENTS);
+        view->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+        return view;
+    }
+    // (app_server draws the grid between the workspaces in the view's own color, white unless set: the theme's panel color,
+    // which it follows when the theme changes)
+    view->SetViewUIColor(B_PANEL_BACKGROUND_COLOR);
+    view->SetResizingMode(B_FOLLOW_ALL);
+    view->MoveTo(bounds.LeftTop());
+    view->ResizeTo(bounds.Width(), bounds.Height());
+    return view;
+}
+
+// The view's menu has "Remove replicant", which in the Deskbar takes the item out of its tray ('tgDb' is its message; it
+// would take out the Deskbar's own). Here it goes back to hdesktop's switcher, as removing it from this tray.
+static filter_result SystemWorkspacesRemoveFilter(BMessage*, BHandler**, BMessageFilter*) {
+    gWorkspaceStyle = kWorkspaceStyleOwn;
+    SaveConfiguration();
+    return B_SKIP_MESSAGE;
+}
+
+// ProcessController's view, from its app as the Deskbar loads it: it draws its bars, and has its menu. Its "Live in the
+// Deskbar" is about the Deskbar's own item, so it is left out of this one's menu (the add-on's gInDeskbar says that it is the
+// Deskbar's item; with it off the entry is not offered).
+static BView* MakeProcessControllerView(BRect bounds);
+
+// The widest ProcessController's view can be drawn at, no wider than `width`: its bars are whole pixels wide.
+static float FittedProcessControllerWidth(float width, float height) {
+    system_info info;
+    const int cpus = (get_system_info(&info) == B_OK && info.cpu_count > 0) ? static_cast<int>(info.cpu_count) : 1;
+    const float memory = std::floor((height + 1.0f) / 8.0f);
+    // (its own rules: a pixel between the bars when each has more than three pixels, and the widest bars that fit)
+    for (int gap = 1; gap >= 0; --gap) {
+        const float bar = std::floor((width - 1.0f - memory - gap * cpus) / cpus);
+        if (bar < 1.0f) continue;
+        const float needed = 1.0f + cpus * (bar + gap) - gap + memory + 2.0f;
+        if (needed <= width && (((needed + 1.0f) / cpus > 3.0f) == (gap == 1))) return needed;
+    }
+    return width;
+}
+
+// The dark ground ProcessController's view stands on, like the dock's other small tiles. The view is made to be drawn at one
+// size: between its full drawings it only paints what changed, and its bars are whole pixels wide. So when the dock zooms,
+// it is given the largest width that its bars fill exactly (it works its layout out of its size), centred, and drawn anew.
+class ProcessControllerGround : public BView {
+public:
+    ProcessControllerGround(BRect frame, BView* view) : BView(frame, "ground", B_FOLLOW_ALL, B_FRAME_EVENTS), fView(view) {
+        SetViewColor(kGround);
+        view->SetResizingMode(B_FOLLOW_NONE);
+        AddChild(view);
+    }
+    void AllAttached() override { Fit(); }
+    void FrameResized(float, float) override { Fit(); }
+private:
+    void Fit() {
+        const float width = Bounds().Width(), height = Bounds().Height();
+        const float fitted = FittedProcessControllerWidth(width, height);
+        fView->MoveTo(std::floor((width - fitted) / 2.0f), 0.0f);
+        fView->ResizeTo(fitted, height);
+        // (it asks for no ground of its own when it has a parent: cleared here, nothing of the earlier size stays)
+        fView->SetViewColor(kGround);
+        fView->Invalidate();
+    }
+    static constexpr rgb_color kGround = {24, 24, 28, 255};
+    BView* fView;
+};
+
+static BView* MakeProcessControllerView(BRect bounds) {
+    static BView* (*instantiate)(float, float) = nullptr;
+    static bool* inDeskbar = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        looked = true;
+        BPath path;
+        if (find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK && path.Append("ProcessController") == B_OK) {
+            const image_id image = load_add_on(path.Path());
+            if (image >= 0) {
+                if (get_image_symbol(image, "instantiate_deskbar_item", B_SYMBOL_TYPE_TEXT,
+                        reinterpret_cast<void**>(&instantiate)) != B_OK)
+                    instantiate = nullptr;
+                if (get_image_symbol(image, "gInDeskbar", B_SYMBOL_TYPE_DATA, reinterpret_cast<void**>(&inDeskbar)) != B_OK)
+                    inDeskbar = nullptr;
+            }
+        }
+    }
+    BView* view = instantiate != nullptr ? instantiate(bounds.Width() + 1.0f, bounds.Height() + 1.0f) : nullptr;
+    if (view == nullptr) return nullptr;
+    if (inDeskbar != nullptr) *inDeskbar = false;
+    return new ProcessControllerGround(bounds, view);
+}
+
+// Without a compositor, app_server paints what a window newly shows in the views' colours, white by default, until the
+// window draws there. For the dock's window and those over it, which move and change their size as the dock zooms, that was
+// a white edge flickering round the tray items: their views are told not to be painted over (what was there stays until
+// drawn). Views with a colour of their own below the top one keep it.
+static void LeaveUnerased(BWindow* window, bool wholeTree) {
+    if (window == nullptr) return;
+    std::vector<BView*> views;
+    BView* top = window->FindView("fTopView");
+    if (top != nullptr) views.push_back(top);
+    for (int32 i = 0; wholeTree && i < window->CountChildren(); ++i) views.push_back(window->ChildAt(i));
+    for (size_t i = 0; i < views.size(); ++i) {
+        views[i]->SetViewColor(B_TRANSPARENT_COLOR);
+        for (int32 k = 0; wholeTree && views[i] != top && k < views[i]->CountChildren(); ++k)
+            views.push_back(views[i]->ChildAt(k));
+    }
+}
+
+// A window of hdesktop's that holds such a view over its place in the dock's tray.
+class HostedTrayWindow : public BWindow {
+public:
+    HostedTrayWindow(BRect frame, const char* title)
+        : BWindow(frame, title, B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+                  B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_NOT_MOVABLE | B_AVOID_FRONT
+                  | B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES) {}
+    bool QuitRequested() override { return false; }
+};
+
+static HostedTrayWindow* gWorkspacesWindow = nullptr;
+static HostedTrayWindow* gProcessControllerWindow = nullptr;
+static bool gHostedTrayReorder = false;   // set when something may have put the dock's window in front of them
+
+// =========================================================================
+// THE DOCK AND THE DESKBAR, KEPT OUT OF THE TRAY'S WORKSPACE SWITCHER
+// =========================================================================
+// app_server draws every window into a workspaces view, the dock's too (a white strip along an edge of each workspace), and
+// the Deskbar's wherever it is. A program cannot ask to be left out, so over each of them a patch is laid, which shows what would be there without the dock:
+// the workspace's colour, and the parts of other windows that reach into it, drawn as app_server draws them.
+struct WorkspaceMiniWindow {
+    BRect frame, tab;
+    rgb_color frameColor, tabColor;
+    BString title;
+    bool operator==(const WorkspaceMiniWindow& other) const {
+        return frame == other.frame && tab == other.tab && frameColor == other.frameColor && tabColor == other.tabColor
+            && title == other.title;
+    }
+};
+
+struct WorkspacePatchLook {
+    int32 workspace = 0;
+    BRect place;                               // in the switcher's view
+    rgb_color background = { 0, 0, 0, 255 };
+    rgb_color fill = { 255, 255, 255, 255 };   // a window's
+    std::vector<WorkspaceMiniWindow> windows;  // the back one first
+    bool operator==(const WorkspacePatchLook& other) const {
+        return workspace == other.workspace && place == other.place && background == other.background && fill == other.fill
+            && windows == other.windows;
+    }
+};
+
+class WorkspacePatchView : public BView {
+public:
+    WorkspacePatchView(const WorkspacePatchLook& look)
+        : BView(look.place, "hdesktop dock patch", B_FOLLOW_NONE, B_WILL_DRAW), fLook(look) {
+        SetViewColor(look.background);
+    }
+
+    void SetLook(const WorkspacePatchLook& look) {
+        if (look == fLook) return;
+        fLook = look;
+        MoveTo(look.place.LeftTop());
+        ResizeTo(look.place.Width(), look.place.Height());
+        SetViewColor(look.background);
+        Invalidate();
+    }
+
+    virtual void Draw(BRect) {
+        SetHighColor(fLook.background);
+        FillRect(Bounds());
+        const BPoint origin = fLook.place.LeftTop();
+        BFont font(be_plain_font);
+        font.SetSize(std::min(font.Size(), std::ceil(std::max(8.0f,
+            std::min(Parent()->Bounds().Height(), Parent()->Bounds().Width()) / 15.0f))));
+        SetFont(&font);
+        font_height height;
+        font.GetHeight(&height);
+        const float textHeight = std::ceil(height.ascent) + std::ceil(height.descent);
+        for (const WorkspaceMiniWindow& window : fLook.windows) {
+            const BRect frame = window.frame.OffsetByCopy(-origin.x, -origin.y);
+            if (window.tab.IsValid()) {
+                SetHighColor(window.tabColor);
+                FillRect(window.tab.OffsetByCopy(-origin.x, -origin.y));
+            }
+            SetHighColor(window.frameColor);
+            StrokeRect(frame);
+            SetHighColor(fLook.fill);
+            FillRect(frame.InsetByCopy(1.0f, 1.0f));
+            BString title(window.title);
+            font.TruncateString(&title, B_TRUNCATE_END, frame.Width() - 6.0f);
+            if (title.Length() > 0 && textHeight < frame.Height() - 2.0f) {
+                SetHighColor(tint_color(fLook.fill, B_DARKEN_4_TINT));
+                SetLowColor(fLook.fill);
+                DrawString(title.String(), BPoint(rintf(frame.left + (frame.Width() - font.StringWidth(title.String())) / 2.0f),
+                    rintf(frame.top + (frame.Height() - textHeight) / 2.0f + height.ascent)));
+            }
+        }
+    }
+
+    // A click on the patch is a click on its workspace; the menu and the wheel stay the switcher's.
+    virtual void MouseDown(BPoint where) {
+        int32 buttons = 0;
+        if (Window()->CurrentMessage() != nullptr) Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+        if ((buttons & B_PRIMARY_MOUSE_BUTTON) != 0) activate_workspace(fLook.workspace);
+        else if (Parent() != nullptr) Parent()->MouseDown(ConvertToParent(where));
+    }
+
+    virtual void MessageReceived(BMessage* message) {
+        if (message->what == B_MOUSE_WHEEL_CHANGED && Parent() != nullptr) Parent()->MessageReceived(message);
+        else BView::MessageReceived(message);
+    }
+
+private:
+    WorkspacePatchLook fLook;
+};
+
+// A window's frame in a workspace's cell, with app_server's own arithmetic.
+static BRect WorkspaceMiniFrame(const BRect& cell, const BRect& screen, const BRect& window) {
+    const float across = cell.Width() / screen.Width(), down = cell.Height() / screen.Height();
+    BRect frame(window.left * across, window.top * down, window.right * across, window.bottom * down);
+    frame.OffsetTo(rintf(frame.left + cell.left), rintf(frame.top + cell.top));
+    frame.right = rintf(frame.right);
+    frame.bottom = rintf(frame.bottom);
+    return frame;
+}
+
+// What the patches are made from: how the dock and the windows of each workspace are now.
+struct WorkspaceContents {
+    rgb_color color;
+    std::vector<client_window_info> windows;   // the shown ones but those to cover, the front one first
+    std::vector<BString> titles;
+    std::vector<BRect> covered;                // where the dock's window and the Deskbar's are
+};
+static std::vector<WorkspaceContents> gWorkspaceContents;
+static BRect gWorkspaceDockFrame, gWorkspaceScreenFrame;
+static uint32 gWorkspaceColumns = 0, gWorkspaceRows = 0;
+
+static void ReadWorkspaceContents(const BRect& dock) {
+    gWorkspaceContents.clear();
+    gWorkspaceDockFrame = dock;
+    gWorkspaceColumns = gWorkspaceRows = 0;
+    BPrivate::get_workspaces_layout(&gWorkspaceColumns, &gWorkspaceRows);
+    const team_id own = be_app->Team();
+    const team_id deskbar = be_roster->TeamFor("application/x-vnd.Be-TSKB");
+    BScreen screen(B_MAIN_SCREEN_ID);
+    gWorkspaceScreenFrame = screen.Frame();
+    for (int32 i = 0; i < static_cast<int32>(gWorkspaceColumns * gWorkspaceRows) && i < count_workspaces(); ++i) {
+        WorkspaceContents contents;
+        contents.color = screen.DesktopColor(i);
+        if (dock.IsValid()) contents.covered.push_back(dock);
+        int32* tokens = nullptr;
+        int32 count = 0;
+        BPrivate::get_window_order(i, &tokens, &count);
+        for (int32 w = 0; tokens != nullptr && w < count; ++w) {
+            client_window_info* info = get_window_info(tokens[w]);
+            if (info == nullptr) continue;
+            const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
+            const bool shown = info->feel != 1024 && !info->is_mini && info->show_hide_level <= 0;
+            // (the dock's own windows: its window, and those it holds over it)
+            const bool ours = info->team == own && dock.Contains(frame);
+            // (the Deskbar's own window, hidden in a corner or in full view)
+            const bool bar = info->team == deskbar && strcmp(info->name, "Deskbar") == 0;
+            if (shown && bar) contents.covered.push_back(frame);
+            if (shown && !ours && !bar) {
+                contents.windows.push_back(*info);
+                contents.titles.push_back(info->name);
+            }
+            free(info);
+        }
+        free(tokens);
+        gWorkspaceContents.push_back(contents);
+    }
+}
+
+// The patches a switcher of that size needs, one for each workspace in which the dock's window shows.
+static std::vector<WorkspacePatchLook> WorkspacePatchLooks(const BRect& bounds) {
+    std::vector<WorkspacePatchLook> looks;
+    const int32 columns = gWorkspaceColumns, rows = gWorkspaceRows;
+    if (columns == 0 || rows == 0) return looks;
+    const int32 current = current_workspace();
+    const int32 width = bounds.IntegerWidth() / columns;
+    const int32 height = bounds.IntegerHeight() / rows;
+    const BRect screenFrame = gWorkspaceScreenFrame;
+    for (int32 i = 0; i < static_cast<int32>(gWorkspaceContents.size()); ++i) {
+        const int32 column = i % columns, row = i / columns;
+        BRect cell(column * width, row * height, (column + 1) * width, (row + 1) * height);
+        if (column == columns - 1) cell.right = bounds.right;
+        if (row == rows - 1) cell.bottom = bounds.bottom;
+        cell.InsetBy(1.0f, 1.0f);
+
+        for (const BRect& covered : gWorkspaceContents[i].covered) {
+            WorkspacePatchLook look;
+            look.workspace = i;
+            look.place = WorkspaceMiniFrame(cell, screenFrame, covered) & cell;
+            if (!look.place.IsValid()) continue;
+            const bool active = i == current;
+            auto shade = [active](rgb_color color) { return active ? color : tint_color(color, B_DARKEN_2_TINT); };
+            look.background = shade(gWorkspaceContents[i].color);
+            look.fill = shade(rgb_color{ 255, 255, 255, 255 });
+
+            // Other windows are drawn into the patch on the current workspace only: only there is it known where they are.
+            // On the others app_server draws a window at the place it keeps for that workspace, which a program cannot ask
+            // for (a window dragged there in the switcher showed a second box below it, where it had been before).
+            bool front = true;
+            for (size_t w = 0; active && w < gWorkspaceContents[i].windows.size(); ++w) {
+                const client_window_info& info = gWorkspaceContents[i].windows[w];
+                const BRect frame(info.window_left, info.window_top, info.window_right, info.window_bottom);
+                const bool focus = active && front && info.feel == B_NORMAL_WINDOW_FEEL;
+                if (focus) front = false;
+                WorkspaceMiniWindow window;
+                window.frame = WorkspaceMiniFrame(cell, screenFrame, frame);
+                if (info.tab_height > 1.0f)
+                    window.tab = WorkspaceMiniFrame(cell, screenFrame, BRect(frame.left, frame.top - info.tab_height,
+                        frame.left + frame.Width() / 3.0f, frame.top - 1.0f)) & cell;
+                if (window.frame.Intersects(look.place) || (window.tab.IsValid() && window.tab.Intersects(look.place))) {
+                    window.frame = window.frame & cell;
+                    window.frameColor = shade(ui_color(focus ? B_WINDOW_BORDER_COLOR : B_WINDOW_INACTIVE_BORDER_COLOR));
+                    window.tabColor = shade(ui_color(focus ? B_WINDOW_TAB_COLOR : B_WINDOW_INACTIVE_TAB_COLOR));
+                    window.title = gWorkspaceContents[i].titles[w];
+                    look.windows.insert(look.windows.begin(), window);
+                }
+            }
+            looks.push_back(look);
+        }
+    }
+    return looks;
+}
+
+// Puts the patches for a switcher of that size over it (its window locked).
+static void ApplyWorkspacePatches(BView* switcher, const BRect& bounds) {
+    if (switcher == nullptr) return;
+    const std::vector<WorkspacePatchLook> looks = WorkspacePatchLooks(bounds);
+    std::vector<WorkspacePatchView*> patches;
+    for (int32 i = 0; i < switcher->CountChildren(); ++i)
+        if (WorkspacePatchView* patch = dynamic_cast<WorkspacePatchView*>(switcher->ChildAt(i))) patches.push_back(patch);
+    for (size_t i = 0; i < looks.size(); ++i) {
+        if (i < patches.size()) patches[i]->SetLook(looks[i]);
+        else switcher->AddChild(new WorkspacePatchView(looks[i]));
+    }
+    for (size_t i = looks.size(); i < patches.size(); ++i) {
+        patches[i]->RemoveSelf();
+        delete patches[i];
+    }
+}
+
+// Keeps the patches as the dock and the windows are now: a few times a second, and at once when the dock's window changes.
+static void UpdateWorkspacesPatches(BWindow* dock) {
+    static bigtime_t last = 0;
+    if (gWorkspacesWindow == nullptr || dock == nullptr) return;
+    BRect dockFrame;
+    if (!dock->Lock()) return;
+    if (!dock->IsHidden()) dockFrame = dock->Frame();
+    dock->Unlock();
+    if (dockFrame == gWorkspaceDockFrame && system_time() - last < 100000) return;
+    last = system_time();
+    // (asked with the switcher's window unlocked: app_server is asked about every window)
+    ReadWorkspaceContents(dockFrame);
+    if (!gWorkspacesWindow->Lock()) return;
+    BView* switcher = gWorkspacesWindow->ChildAt(0);
+    if (switcher != nullptr && !gWorkspacesWindow->IsHidden())
+        ApplyWorkspacePatches(switcher, switcher->Bounds().OffsetToCopy(B_ORIGIN));
+    gWorkspacesWindow->Unlock();
+}
+
+// Puts such a window over "place" (screen coordinates), or hides it (an invalid place), at the dock window's level. True
+// when it came to the screen or changed its level: the windows then have to be put in order.
+static uint32 gDockMouseButtons = 0;   // the mouse buttons held down now, wherever the pointer is (the main loop sets it)
+
+static bool PlaceHostedTrayWindow(HostedTrayWindow*& window, bool workspaces, BRect place, window_feel feel) {
+    if (!place.IsValid()) {
+        if (window != nullptr && window->Lock()) {
+            if (!window->IsHidden()) window->Hide();
+            window->Unlock();
+        }
+        return false;
+    }
+    bool changed = false;
+    // With a compositor (without one it is drawn whole as it is), once the switcher's size has come to rest it gets a new
+    // window, which draws all of it. app_server draws only a newly
+    // uncovered edge of a workspaces view at a new size (nothing when it shrinks), which left the grid and the workspaces of
+    // earlier sizes across it, and asking the view or the window to draw again did not make it whole.
+    static bigtime_t resized = 0;   // when the switcher last got another size (0: its window is drawn whole)
+    HostedTrayWindow* outgrown = nullptr;
+    // (never while a mouse button is held: a window being dragged from workspace to workspace in the switcher would be let
+    // go, the view that is dragging it gone with the old window)
+    if (workspaces && resized != 0 && gDockMouseButtons != 0) resized = system_time();
+    if (gCompositor && workspaces && window != nullptr && resized != 0 && system_time() - resized > 150000) {
+        resized = 0;
+        outgrown = window;
+        window = nullptr;
+    }
+    if (window == nullptr) {
+        const BRect bounds = place.OffsetToCopy(B_ORIGIN);
+        BView* view = workspaces ? MakeSystemWorkspacesView(bounds) : MakeProcessControllerView(bounds);
+        if (view == nullptr) {
+            gProcessControllerMissing = true;
+            return false;
+        }
+        window = new HostedTrayWindow(place, workspaces ? "hdesktop workspaces" : "hdesktop processcontroller");
+        if (workspaces) window->AddCommonFilter(new BMessageFilter('tgDb', SystemWorkspacesRemoveFilter));
+        window->AddChild(view);
+        if (!gCompositor) LeaveUnerased(window, false);
+        if (workspaces) ApplyWorkspacePatches(view, bounds);
+        if (outgrown != nullptr) {
+            // (the new one in the old one's place in the stack of windows, over it, before the old one goes)
+            if (outgrown->Lock()) {
+                window->SetFeel(outgrown->Feel());
+                outgrown->Unlock();
+            }
+        }
+        window->Show();
+        changed = true;
+    }
+    if (outgrown != nullptr && outgrown->Lock()) outgrown->Quit();
+    if (!window->Lock()) return false;
+    if (workspaces && (window->Frame().Width() != place.Width() || window->Frame().Height() != place.Height()))
+        resized = system_time();
+    if (window->Frame() != place) {
+        // (all at once, the patches in their new places before the window has its new size: else the dock's strip shows
+        // for a moment while the switcher grows or shrinks)
+        window->DisableUpdates();
+        if (workspaces) ApplyWorkspacePatches(window->ChildAt(0), place.OffsetToCopy(B_ORIGIN));
+        window->MoveTo(place.LeftTop());
+        window->ResizeTo(place.Width(), place.Height());
+        window->EnableUpdates();
+    }
+    if (window->IsHidden()) { window->Show(); changed = true; }
+    if (window->Feel() != feel) {
+        window->SetFeel(feel);
+        if (feel == B_NORMAL_WINDOW_FEEL) window->SendBehind(nullptr);
+        changed = true;
+    }
+    window->Unlock();
+    return changed;
+}
+
+// =========================================================================
+// MAXIMIZED WINDOWS STOP AT THE DOCK
+// =========================================================================
+// A maximized window stops at the Deskbar because the program asks where the Deskbar is; there is nothing it asks about the
+// dock. So hDesktop looks at the windows, and one that has just been made as tall as the screen, over the dock, is given a
+// height that ends at the dock (through the window's own scripting). Zoomed once more, which would take it to the full
+// height again, it goes back to the size it had before, as it would have.
+struct ClearedWindow {
+    BRect seen;        // as last looked at
+    BRect normal;      // as it was before it was last maximized
+    BRect full;        // the maximized frame that was shortened ...
+    BRect cleared;     // ... and what it was given instead
+    bigtime_t changed = 0;   // when it got the frame last seen
+    bool settled = false;    // it has held that frame, and it is noted
+};
+
+struct ClearRequest {
+    team_id team;
+    BRect from, to;
+};
+
+static int32 ClearWindowThread(void* data) {
+    ClearRequest* request = static_cast<ClearRequest*>(data);
+    BMessenger program(nullptr, request->team);
+    BMessage count(B_COUNT_PROPERTIES), counted;
+    count.AddSpecifier("Window");
+    int32 windows = 0;
+    if (program.SendMessage(&count, &counted, 1000000, 1000000) == B_OK && counted.FindInt32("result", &windows) == B_OK) {
+        for (int32 i = 0; i < windows; ++i) {
+            BMessage ask(B_GET_PROPERTY), answer;
+            ask.AddSpecifier("Frame");
+            ask.AddSpecifier("Window", i);
+            BRect frame;
+            if (program.SendMessage(&ask, &answer, 500000, 500000) != B_OK || answer.FindRect("result", &frame) != B_OK)
+                continue;
+            if (fabsf(frame.left - request->from.left) > 1.0f || fabsf(frame.top - request->from.top) > 1.0f
+                || fabsf(frame.right - request->from.right) > 1.0f || fabsf(frame.bottom - request->from.bottom) > 1.0f)
+                continue;
+            BMessage set(B_SET_PROPERTY), done;
+            set.AddSpecifier("Frame");
+            set.AddSpecifier("Window", i);
+            set.AddRect("data", request->to);
+            program.SendMessage(&set, &done, 500000, 500000);
+            break;
+        }
+    }
+    delete request;
+    return 0;
+}
+
+static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
+    static std::map<int32, ClearedWindow> known;
+    static bigtime_t last = 0;
+    if (!gKeepMaximizedClear || autoHideEnabled) {
+        known.clear();
+        return;
+    }
+    // (never while a button is held: the window may be being dragged or resized)
+    // (often, so that a maximized window shows at its full height for as short a moment as can be)
+    if (mouseButtons != 0 || system_time() - last < 30000) return;
+    last = system_time();
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const float taken = 15.0f + fBaseIconSize + 20.0f + 4.0f;   // the dock at rest, with its margin, and a little room
+    const int32 workspace = current_workspace();
+    int32* tokens = nullptr;
+    int32 count = 0;
+    BPrivate::get_window_order(workspace, &tokens, &count);
+    const team_id own = be_app->Team();
+    for (int32 i = 0; tokens != nullptr && i < count; ++i) {
+        client_window_info* info = get_window_info(tokens[i]);
+        if (info == nullptr) continue;
+        if (info->team != own && info->feel == B_NORMAL_WINDOW_FEEL && !info->is_mini && info->show_hide_level <= 0
+            && (info->flags & (B_NOT_RESIZABLE | B_NOT_V_RESIZABLE)) == 0) {
+            const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
+            ClearedWindow& window = known[tokens[i]];
+            const bool moved = frame != window.seen;
+            if (moved) {
+                window.seen = frame;
+                window.changed = system_time();
+                window.settled = false;
+            }
+            // A maximized window is seen to at once. Any other frame counts as the window's own only once it has held it a
+            // moment: a program may move and resize itself in two steps on the way to its full size.
+            if (moved || (!window.settled && system_time() - window.changed > 200000)) {
+                const float border = std::max(0.0f, info->border_size);
+                const float above = info->tab_height + border;
+                // as tall as the screen allows, and over the dock (but not a full-screen window, which has no border or tab
+                // and covers all of it)
+                const bool fullScreen = frame.left <= 0.0f && frame.top <= 0.0f && frame.right >= screen.right
+                    && frame.bottom >= screen.bottom;
+                const bool overDock = gDockLocation == kDockLocationTop
+                    ? frame.top - above < taken : frame.bottom + border > screen.bottom - taken;
+                // (at the other end it reaches the edge of the screen, or the Deskbar there)
+                const bool reaches = gDockLocation == kDockLocationTop
+                    ? frame.bottom + border > screen.bottom * 0.9f : frame.top - above < screen.Height() * 0.1f;
+                const bool tall = frame.Height() >= screen.Height() * 0.75f;
+                if (!fullScreen && overDock && tall && reaches) {
+                    if (!moved) { free(info); continue; }
+                    window.settled = true;
+                    if (window.cleared.IsValid() && window.full == frame && window.normal.IsValid()) {
+                        // maximized again from the shortened size: that was the way back
+                        ClearRequest* request = new ClearRequest{ info->team, frame, window.normal };
+                        window.cleared = BRect();
+                        const thread_id thread = spawn_thread(ClearWindowThread, "restore window", B_NORMAL_PRIORITY, request);
+                        if (thread < 0 || resume_thread(thread) != B_OK) delete request;
+                    } else {
+                        BRect to = frame;
+                        if (gDockLocation == kDockLocationTop) to.top = std::ceil(taken + above);
+                        else to.bottom = std::floor(screen.bottom - taken - border);
+                        if (to.Height() > 100.0f && to != frame) {
+                            window.full = frame;
+                            window.cleared = to;
+                            ClearRequest* request = new ClearRequest{ info->team, frame, to };
+                            const thread_id thread = spawn_thread(ClearWindowThread, "clear window", B_NORMAL_PRIORITY, request);
+                            if (thread < 0 || resume_thread(thread) != B_OK) delete request;
+                        }
+                    }
+                } else if (!moved) {
+                    window.settled = true;
+                    if (frame != window.cleared) {
+                        window.normal = frame;
+                        window.cleared = BRect();
+                    }
+                }
+            }
+        }
+        free(info);
+    }
+    free(tokens);
+}
+
+// The hosted windows over their places, just in front of the dock's window.
+static void PlaceHostedTrayWindows(BRect workspaces, BRect processController, BWindow* dock) {
+    // (ProcessController's window takes the middle of its place, just as wide as its bars fill: the rest of the place would
+    // be a dark border on each side of them)
+    if (processController.IsValid()) {
+        const float fitted = FittedProcessControllerWidth(processController.Width(), processController.Height());
+        processController.left += std::floor((processController.Width() - fitted) / 2.0f);
+        processController.right = processController.left + fitted;
+    }
+    window_feel feel = B_NORMAL_WINDOW_FEEL;
+    if (dock != nullptr && dock->Lock()) {
+        feel = dock->Feel();
+        dock->Unlock();
+    }
+    bool reorder = PlaceHostedTrayWindow(gWorkspacesWindow, true, workspaces, feel);
+    reorder |= PlaceHostedTrayWindow(gProcessControllerWindow, false, processController, feel);
+    // Only when something changed: putting windows in order makes app_server compose them again, which showed as a flicker
+    // in the widgets when it was done at intervals.
+    if (dock == nullptr || (!reorder && !gHostedTrayReorder)) return;
+    gHostedTrayReorder = false;
+    BWindow* front = nullptr;     // each one goes behind the one before it, and the dock behind the last
+    BWindow* const windows[] = { workspaces.IsValid() ? gWorkspacesWindow : nullptr,
+        processController.IsValid() ? gProcessControllerWindow : nullptr };
+    for (BWindow* window : windows) {
+        if (window == nullptr) continue;
+        if (front != nullptr && window->Lock()) {
+            window->SendBehind(front);
+            window->Unlock();
+        }
+        front = window;
+    }
+    if (front != nullptr && dock->Lock()) {
+        dock->SendBehind(front);
+        dock->Unlock();
+    }
+}
+
 // The window the dock lives in: its own native window on a composited desktop, SDL's otherwise (the first one).
 static BWindow* DockNativeWindowHandle() {
     if (gDockNativeWindow != nullptr) return gDockNativeWindow;
@@ -9660,7 +11012,7 @@ public:
 		fLastTrackerMenuCloseTime = 0;
 
 
-        fHaikuMenuIcon = LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
+        fHaikuMenuIcon = LoadLeafTexture();
         fHaikuTrashIcon = LoadIconFromNode("/boot/trash", 128);
 
         HaikuWallpaperInfo capturedWallpaper = GetActiveHaikuWallpaperInfo();
@@ -9699,6 +11051,13 @@ public:
         return (gDockLocation == kDockLocationTop) ? insetFromEdge : (fHeight - insetFromEdge);
     }
 
+    // The rule without a look at the picture: light text on a panel that is nearly see-through, or dark itself.
+    bool PlateWantsLightText() const {
+        auto linear = [](float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); };
+        const float luminance = 0.2126f * linear(fBgColorR) + 0.7152f * linear(fBgColorG) + 0.0722f * linear(fBgColorB);
+        return fDockAlpha < 0.35f || luminance < 0.18f;
+    }
+
     // Whether the text drawn over rect r (dock coordinates, which are the screen's) should be light, because what is behind it
     // is dark: the picture the dock has drawn there so far this frame is read back (a few pixels), so it follows the wallpaper
     // of the workspace shown now, a change of it, the plate and its transparency, and the clock's capsule, with nothing else to
@@ -9717,7 +11076,7 @@ public:
         if (!gCompositor && sample.valid && fCursorIsInsideHitbox && !cameBack)
             return sample.lightText;
         if (gCompositor) {     // the wallpaper is not in the dock's picture: the plate rule stands in
-            sample.valid = true; sample.lightText = (fDockAlpha < 0.35f); sample.when = now;
+            sample.valid = true; sample.lightText = PlateWantsLightText(); sample.when = now;
             return sample.lightText;
         }
 
@@ -9729,7 +11088,7 @@ public:
         GLdouble ax, ay, az, bx, by, bz;
         if (gluProject(r.left, r.top, 0.0, modelview, projection, viewport, &ax, &ay, &az) != GL_TRUE
             || gluProject(r.right, r.bottom, 0.0, modelview, projection, viewport, &bx, &by, &bz) != GL_TRUE) {
-            return sample.valid ? sample.lightText : (fDockAlpha < 0.35f);
+            return sample.valid ? sample.lightText : PlateWantsLightText();
         }
         int left = (int)std::floor(std::min(ax, bx)), right = (int)std::ceil(std::max(ax, bx));
         int bottom = (int)std::floor(std::min(ay, by)), top = (int)std::ceil(std::max(ay, by));
@@ -9742,7 +11101,7 @@ public:
         if (top - bottom > 32) { const int mid = (bottom + top) / 2; bottom = mid - 16; top = mid + 16; }
         const int w = right - left, h = top - bottom;
         if (w < 2 || h < 2)
-            return sample.valid ? sample.lightText : (fDockAlpha < 0.35f);
+            return sample.valid ? sample.lightText : PlateWantsLightText();
 
         std::vector<unsigned char> pixels((size_t)w * h * 3);
         GLint oldAlign = 4;
@@ -10146,8 +11505,35 @@ public:
 
 
     void HandleMouseWheel(int wheelStepY) {
+        // Over an item of the system tray the wheel is the item's, as in the Deskbar (the volume item changes the volume).
+        if (showSystemTray && wheelStepY != 0) {
+            for (const auto& item : fLiveTrayItems) {
+                if (item.currentRenderWidth <= 0.0f || item.name == kEyeballsItemName || IsHostedTrayItem(item.name)) continue;
+                if (fMouseX < item.currentRenderX || fMouseX > item.currentRenderX + item.currentRenderWidth
+                    || fMouseY < item.currentRenderTop || fMouseY > item.currentRenderTop + item.currentRenderHeight) continue;
+                int windowX = 0;
+                if (gCompositor && gDockNativeWindow != nullptr) {
+                    windowX = static_cast<int>(gDockNativeWindow->Frame().left);
+                } else {
+                    SDL_Window* focus = SDL_GetMouseFocus();
+                    int unusedY = 0;
+                    if (focus) SDL_GetWindowPosition(focus, &windowX, &unusedY);
+                }
+                if (atomic_get(&gTrayWheelItem) != item.internalId) atomic_set(&gTrayWheelNotches, 0);
+                atomic_set(&gTrayWheelItem, item.internalId);
+                gTrayWheelX = windowX + item.currentRenderX + item.currentRenderWidth / 2.0f;
+                gTrayWheelY = item.currentRenderTop + item.currentRenderHeight / 2.0f;
+                atomic_add(&gTrayWheelNotches, wheelStepY);
+                if (atomic_get_and_set(&gTrayWheelBusy, 1) == 0) {
+                    const thread_id thread = spawn_thread(TrayWheelThread, "tray_item_wheel", B_NORMAL_PRIORITY, nullptr);
+                    if (thread < 0 || resume_thread(thread) != B_OK) atomic_set(&gTrayWheelBusy, 0);
+                }
+                return;
+            }
+        }
+
         // 1. Check if the mouse cursor is physically hovering over the volume bar right now
-        bool isMouseOverSlider = fShowVolume && (fMouseX >= fCachedVolLeft && fMouseX <= (fCachedVolLeft + fCachedVolWidth) &&
+        bool isMouseOverSlider = VolumeSliderShown() && (fMouseX >= fCachedVolLeft && fMouseX <= (fCachedVolLeft + fCachedVolWidth) &&
                                   fMouseY >= fCachedVolTop && fMouseY <= (fCachedVolTop + fCachedVolHeight));
 
         if (isMouseOverSlider) {
@@ -10284,6 +11670,30 @@ void SyncDockWithRunningDeskbarApps() {
             openApp.isGroup = isGroupedApp;
             openApp.groupTeams.push_back(id);
 
+            // Is this a docked app that is running?
+            if (appSignature != "application/x-vnd.Be-TRAK") {
+                DockedApp running;
+                running.signature = appSignature;
+                running.path = StableAppPath(path.Path());
+                bool known = !IsWineSignature(appSignature) || ReadWineLaunch(id, running);
+                BAutolock dockedLock(gDockedLock);
+                for (const auto& docked : gDockedApps) {
+                    if (!known) break;
+                    const bool same = docked.wine == running.wine && (running.wine ? docked.Key() == running.Key()
+                        : docked.signature.empty() || running.signature.empty() ? docked.path == running.path
+                        : docked.signature == running.signature);
+                    if (!same) continue;
+                    bool taken = false;   // (a second copy of it gets an icon of its own)
+                    for (const auto& other : fTaskbarWindows)
+                        if (other.dockKey == docked.Key()) taken = true;
+                    if (!taken) {
+                        openApp.dockKey = docked.Key();
+                        if (docked.wine) openApp.title = docked.name;
+                    }
+                    break;
+                }
+            }
+
             // --- TEXTURE CACHING (REUSE INSTEAD OF RELOAD) ---
             bool reusedTexture = false;
             for (const auto& oldWin : oldTaskbarWindows) {
@@ -10345,9 +11755,12 @@ void SyncDockWithRunningDeskbarApps() {
         }
     }
 
+    PlaceDockedApps(oldTaskbarWindows);
+
     // --- DETECT NORMAL/EXTERNAL APP CLOSURES ---
     if (fClosingAppTeam == -1) {
         for (const auto& oldWin : oldTaskbarWindows) {
+            if (oldWin.notRunning) continue;
             bool stillRunning = false;
             for (const auto& newWin : fTaskbarWindows) {
                 if (IsSameDockEntry(newWin, oldWin)) {
@@ -10399,21 +11812,148 @@ void SyncDockWithRunningDeskbarApps() {
         }
     }
 
-    // Clean up textures for apps that are genuinely gone now
+    // Clean up the textures no entry has any more
+    std::set<GLuint> kept;
+    for (const auto& newWin : fTaskbarWindows) kept.insert(newWin.icon.id);
     for (const auto& oldWin : oldTaskbarWindows) {
         if (oldWin.teamId == fClosingAppTeam) continue;
 
-        bool stillExists = false;
-        for (const auto& newWin : fTaskbarWindows) {
-            if (IsSameDockEntry(newWin, oldWin)) {
-                stillExists = true;
-                break;
-            }
-        }
-        if (!stillExists && oldWin.icon.id > 0) {
+        if (oldWin.icon.id > 0 && kept.insert(oldWin.icon.id).second) {
             glDeleteTextures(1, &oldWin.icon.id);
         }
     }
+}
+
+// App CPU overlays: how much processor time each dock icon's app used lately, as a share of one processor (full: one
+// processor or more). Asked twice a second; true while the bars have something new to show.
+bool UpdateAppCpu() {
+    if (!fShowAppCpu) {
+        if (fAppCpu.empty()) return false;
+        fAppCpu.clear();
+        fAppCpuTeamTime.clear();
+        return true;
+    }
+    const bigtime_t now = system_time();
+    if (now - fAppCpuSampled >= 500000) {
+        const bigtime_t span = fAppCpuTeamTime.empty() ? 0 : now - fAppCpuSampled;
+        fAppCpuSampled = now;
+        std::map<team_id, std::string> programs;   // every team's program
+        team_info team;
+        int32 cookie = 0;
+        while (get_next_team_info(&cookie, &team) == B_OK) {
+            const char* end = strchr(team.args, ' ');
+            programs[team.team] = end != nullptr ? std::string(team.args, end - team.args) : std::string(team.args);
+        }
+        std::set<team_id> listed;
+        for (const auto& item : fTaskbarWindows)
+            for (team_id id : item.Teams()) listed.insert(id);
+        std::map<team_id, bigtime_t> times;
+        std::map<std::string, AppCpuLevel> levels;
+        for (const auto& item : fTaskbarWindows) {
+            if (item.notRunning) continue;
+            std::vector<team_id> teams = item.Teams();
+            // (a program that runs helpers of itself, as a browser does: theirs counts too. Not Wine's one program.)
+            if (!IsWineSignature(item.signature) && programs.count(item.teamId) != 0) {
+                const std::string& program = programs[item.teamId];
+                if (program.size() > 1 && program[0] == '/' && program.size() < 60)
+                    for (const auto& other : programs)
+                        if (other.second == program && listed.count(other.first) == 0) teams.push_back(other.first);
+            }
+            bigtime_t used = 0;
+            for (team_id id : teams) {
+                team_usage_info usage;
+                if (get_team_usage_info(id, B_TEAM_USAGE_SELF, &usage) != B_OK) continue;
+                const bigtime_t total = usage.user_time + usage.kernel_time;
+                times[id] = total;
+                const auto before = fAppCpuTeamTime.find(id);
+                if (before != fAppCpuTeamTime.end() && total > before->second) used += total - before->second;
+            }
+            AppCpuLevel level = fAppCpu[std::to_string(item.teamId)];
+            level.target = span > 0 ? std::min(1.0f, static_cast<float>(used) / static_cast<float>(span)) : 0.0f;
+            levels[std::to_string(item.teamId)] = level;
+        }
+        fAppCpu.swap(levels);
+        fAppCpuTeamTime.swap(times);
+    }
+    // the bars glide to their new heights
+    bool moving = false;
+    for (auto& level : fAppCpu) {
+        const float step = (level.second.target - level.second.shown) * 0.25f;
+        if (std::fabs(step) > 0.002f) { level.second.shown += step; moving = true; }
+        else level.second.shown = level.second.target;
+    }
+    return moving;
+}
+
+// The bar of an icon: a slim pill on its lower right, rising to half the icon's height. There is no trough: nothing shows
+// while the app does nothing, and a dot at least while it does anything at all.
+void DrawAppCpu(const TaskbarItem& item, const HaikuRect& icon, float size) {
+    const auto found = fAppCpu.find(std::to_string(item.teamId));
+    if (item.notRunning || found == fAppCpu.end() || found->second.shown <= 0.005f) return;
+    const float level = found->second.shown;
+    const float width = std::floor(std::max(5.0f, std::min(8.0f, size * 0.12f)) + 0.5f);
+    const float height = std::floor(size * 0.5f + 0.5f);
+    // (in from the edge, onto the picture: icons leave some room around it)
+    const float left = std::floor(icon.left + size * 0.88f - width + 0.5f);
+    const float bottom = std::floor(icon.top + size + 0.5f);
+    const HaikuRect pill = { left, bottom - std::max(width, height * level), left + width, bottom };
+    const float radius = gNavRoundedEdges ? width / 2.0f : 0.0f;
+    float r = 0.2f, g = 1.0f, b = 0.2f;
+    if (level >= 0.85f) { r = 1.0f; g = 0.27f; b = 0.2f; }
+    else if (level >= 0.6f) { r = 1.0f; g = 0.82f; b = 0.12f; }
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    DrawGLRoundedRect(pill, radius, r, g, b, 0.95f, true);
+    // (a thin dark rim keeps it clear on a green or bright picture; smoothed, it takes the steps off the round ends)
+    glEnable(GL_LINE_SMOOTH);
+    glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
+    glLineWidth(1.2f);
+    DrawGLRoundedRect(pill, radius, 0.03f, 0.2f, 0.03f, 0.6f, false);
+    glDisable(GL_LINE_SMOOTH);
+    glLineWidth(1.0f);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+// Docked apps come first, after Tracker, in the order they were docked; one that is not running has its dimmed icon there.
+void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
+    BAutolock dockedLock(gDockedLock);
+    if (gDockedApps.empty()) return;
+    std::vector<TaskbarItem> ordered;
+    for (const auto& item : fTaskbarWindows)
+        if (item.signature == "application/x-vnd.Be-TRAK") ordered.push_back(item);
+    for (const auto& docked : gDockedApps) {
+        const std::string key = docked.Key();
+        bool running = false;
+        for (const auto& item : fTaskbarWindows) {
+            if (item.dockKey != key) continue;
+            ordered.push_back(item);
+            running = true;
+        }
+        if (running) continue;
+
+        TaskbarItem waiting;
+        waiting.title = docked.name;
+        waiting.signature = docked.signature;
+        waiting.teamId = docked.placeholderId;
+        waiting.windowIndex = 0;
+        waiting.dockKey = key;
+        waiting.notRunning = true;
+        waiting.isMinimized = true;
+        waiting.hasVisibleWindows = false;
+        waiting.icon = HaikuTexture();
+        for (const auto& old : oldItems)
+            if (old.dockKey == key && old.icon.id > 0) { waiting.icon = old.icon; break; }
+        if (waiting.icon.id == 0 && !docked.wineIcon.empty()) waiting.icon = LoadSavedWineIcon(docked.wineIcon);
+        if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode(docked.path.c_str(), 128);
+        if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
+        static bool sAlwaysTrue = true;
+        waiting.openStateFlag = &sAlwaysTrue;
+        waiting.minimizeStateFlag = nullptr;
+        ordered.push_back(waiting);
+    }
+    for (const auto& item : fTaskbarWindows)
+        if (item.signature != "application/x-vnd.Be-TRAK" && item.dockKey.empty()) ordered.push_back(item);
+    fTaskbarWindows = ordered;
 }
 
 
@@ -10591,6 +12131,8 @@ void SyncDockWithRunningDeskbarApps() {
 	    fMouseX = x;
 	    fMouseY = y;
 
+	    if (button == SDL_BUTTON_RIGHT && ShowSeparatorMenu(static_cast<float>(x), static_cast<float>(y))) return;
+
 
 
 	    // =========================================================================
@@ -10598,7 +12140,7 @@ void SyncDockWithRunningDeskbarApps() {
 	    // =========================================================================
 	    if (showSystemTray) {
 		    for (const auto& item : fLiveTrayItems) {
-		        if (item.currentRenderWidth <= 0.0f || item.name == kEyeballsItemName) continue;
+		        if (item.currentRenderWidth <= 0.0f || item.name == kEyeballsItemName || IsHostedTrayItem(item.name)) continue;
 
 		        if (x >= item.currentRenderX && x <= (item.currentRenderX + item.currentRenderWidth) &&
 		   		    y >= item.currentRenderTop && y <= (item.currentRenderTop + item.currentRenderHeight)) {
@@ -10631,6 +12173,13 @@ void SyncDockWithRunningDeskbarApps() {
 		                    thread_id forwardThread = spawn_thread([](void* data) -> int32 {
 		                        TrayForwardArgs* a = static_cast<TrayForwardArgs*>(data);
 		                        ForwardClickToTrayItem(a->itemId, a->buttons, a->screenX, a->screenY);
+		                        if (a->itemId == kDeskbarClockItemId) {
+		                            const float clearance = fBaseIconSize * fIconZoom / 2.0f + 8.0f;
+		                            // (a menu was asked for: the calendar may be chosen from it a while later)
+		                            BringClockCalendar(a->screenX,
+		                                a->screenY + (gDockLocation == kDockLocationTop ? clearance : -clearance),
+		                                a->buttons == 1 ? 2000000 : 20000000);
+		                        }
 		                        delete a;
 		                        return B_OK;
 		                    }, "tray_click_forward", B_NORMAL_PRIORITY, forward);
@@ -10852,7 +12401,7 @@ void SyncDockWithRunningDeskbarApps() {
 	    // =========================================================================
 	    // CACHED VOLUME SLIDER INTERACTION INTERCEPTOR (SINGLE-CLICK SYNCED)
 	    // =========================================================================
-	    bool isClickOverSlider = fShowVolume && (x >= fCachedVolLeft && x <= (fCachedVolLeft + fCachedVolWidth) &&
+	    bool isClickOverSlider = VolumeSliderShown() && (x >= fCachedVolLeft && x <= (fCachedVolLeft + fCachedVolWidth) &&
 	                              y >= fCachedVolTop && y <= (fCachedVolTop + fCachedVolHeight));
 
 	    if (isClickOverSlider) {
@@ -10952,6 +12501,7 @@ void SyncDockWithRunningDeskbarApps() {
 
             // 1. Process standard app launchers & active window indicators (2D SMOOTH FIX)
             for (size_t i = 0; i < totalIconsCount; ++i) {
+                progressiveX += SeparatorRoomBefore(IconSpanKey(i, baselineLaunchersCount));
                 float approxCenterX = progressiveX + (baseSize / 2.0f);
 
                 // Calculate the visual center point of the icon on the Y axis
@@ -10987,14 +12537,14 @@ void SyncDockWithRunningDeskbarApps() {
 
             // Account for the structural native app split divider
             if (activeWindowsCount > 0) {
-                progressiveX += separatorGapPadding;
+                progressiveX += LaunchersSeparatorRoom();
             }
 
 
             // =========================================================================
             // PROCESS HAIKU TRASH CAN COMPONENT METRICS (2D SMOOTH FIX)
             // =========================================================================
-            progressiveX += clockSectionPadding;
+            progressiveX += padding + TrashSeparatorRoom();
             float approxTrashCenterX = progressiveX + (baseTrashSize / 2.0f);
 
             // Calculate the spatial center point of the Trash Can icon on the Y axis
@@ -11041,7 +12591,7 @@ void SyncDockWithRunningDeskbarApps() {
                 baselineTrayWidth = trayLayout.width;
             }
 
-	        progressiveX += traySectionPadding;
+	        progressiveX += traySectionPadding + (showSystemTray ? SeparatorRoomBefore("tray") : 0.0f);
 	        float approxTrayCenterX = progressiveX + (baselineTrayWidth / 2.0f);
 
 	        // Calculate the standard spatial center point on the Y axis for the tray row
@@ -11072,8 +12622,8 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             // PROCESS SYSTEM CLOCK COMPONENT METRICS (2D SMOOTH FIX)
             // =========================================================================
-            if (fShowClock && fClockTexture.id != 0) {
-                progressiveX += clockSectionPadding;
+            if (ClockWidgetShown() && fClockTexture.id != 0) {
+                progressiveX += clockSectionPadding + SeparatorRoomBefore("clock");
 
                 float highDpiCompensateFactor = 0.42f;
                 float baselineClockLayoutWidth = static_cast<float>(fClockWidth) * highDpiCompensateFactor;
@@ -11105,7 +12655,7 @@ void SyncDockWithRunningDeskbarApps() {
             // The Eyeballs widget, right of the clock (its slot is the last one, see below)
             float eyeballsWidth = 0.0f, eyeballsScale = 1.0f;
             if (EyeballsBesideClock()) {
-                progressiveX += clockSectionPadding;
+                progressiveX += clockSectionPadding + SeparatorRoomBefore("eyes");
                 const float baseEyeballsWidth = 48.0f * (baseSize / 48.0f);
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
@@ -11123,9 +12673,9 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             float layoutSizeRatio = baseSize / 48.0f;
 
-            if (fShowVolume) {
+            if (VolumeSliderShown()) {
                 // Proportional Separator
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("volume");
 
                 float scaledBaseVolumeWidth = baseVolumeWidth * layoutSizeRatio;
                 float approxVolCenterX = progressiveX + (scaledBaseVolumeWidth / 2.0f);
@@ -11154,7 +12704,7 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             if (CpuGraphShown()) {
                 // Proportional Separator
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("cpu");
 
                 float scaledCpuGraphWidth = cpuGraphWidth * layoutSizeRatio;
                 float approxCpuCenterX = progressiveX + (scaledCpuGraphWidth / 2.0f);
@@ -11182,8 +12732,8 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             // PROCESS WORKSPACE SWITCHER METRICS (2D SMOOTH FIX)
             // =========================================================================
-            if (fShowWorkspaceSwitcher) {
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+            if (WorkspaceSwitcherShown()) {
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("workspaces");
 
                 float scaledWorkspaceWidth = workspaceGraphWidth * layoutSizeRatio;
                 float approxWorkspaceCenterX = progressiveX + (scaledWorkspaceWidth / 2.0f);
@@ -11279,11 +12829,11 @@ void SyncDockWithRunningDeskbarApps() {
 	    // SYNCHRONIZED: Account for the horizontal width footprint of the System Tray slot
 	    layoutTrackerX += clockSectionPadding + dynamicWidths[traySlotIdx];
 
-	    if (fShowClock && fClockTexture.id != 0) layoutTrackerX += clockSectionPadding + dynamicWidths[clockSlotIdx];
+	    if (ClockWidgetShown() && fClockTexture.id != 0) layoutTrackerX += clockSectionPadding + dynamicWidths[clockSlotIdx];
 
 	    // Accountability shift step past our volume metrics
 	    if (EyeballsBesideClock()) layoutTrackerX += clockSectionPadding + dynamicWidths[eyeballsSlotIdx];
-	    if (fShowVolume) layoutTrackerX += clockSectionPadding + dynamicWidths[volumeSlotIdx];
+	    if (VolumeSliderShown()) layoutTrackerX += clockSectionPadding + dynamicWidths[volumeSlotIdx];
 	    layoutTrackerX += clockSectionPadding;
 
 	    fTrashRect.left = layoutTrackerX;
@@ -11305,6 +12855,7 @@ void SyncDockWithRunningDeskbarApps() {
 
 	    // STEP A: EVALUATE BASELINE SYSTEM LAUNCHERS (MENU LEAF + FILE SHORTCUTS)
 	    for (size_t i = 0; i < baselineLaunchersCount; ++i) {
+	        currentX += SeparatorRoomBefore(IconSpanKey(i, baselineLaunchersCount));
 	        float size = dynamicWidths[evaluationSlotIdx];
 
 	        // Correctly calculate visual height baseline boundary metrics
@@ -11398,7 +12949,7 @@ void SyncDockWithRunningDeskbarApps() {
 									    float centerY = screenFrame.top + (screenFrame.Height() - winHeight) / 2.0f;
 									    BRect centeredBounds(centerX, centerY, centerX + winWidth, centerY + winHeight);
 
-									    BWindow* settingsWindow = new BWindow(centeredBounds, "hdesktop settings",
+									    BWindow* settingsWindow = new BWindow(centeredBounds, "hDesktop settings",
 									        B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_NOT_RESIZABLE);
 
 									    settingsWindow->AddChild(new ConfigView(settingsWindow->Bounds()));
@@ -11454,7 +13005,7 @@ void SyncDockWithRunningDeskbarApps() {
 
 	    // Account for horizontal visual taskbar line padding offsets split
 	    if (activeWindowsCount > 0) {
-	        currentX += separatorGapPadding;
+	        currentX += LaunchersSeparatorRoom();
 	    }
 
 	    // STEP B: EVALUATE LIVE OPEN RUNNING TASKBAR WINDOW APP TOGGLES
@@ -11462,6 +13013,7 @@ void SyncDockWithRunningDeskbarApps() {
 	        auto& activeTaskWin = fTaskbarWindows[w];
 	        if (*activeTaskWin.openStateFlag == false) continue;
 
+	        currentX += SeparatorRoomBefore(AppSpanKey(activeTaskWin));
 	        float size = dynamicWidths[evaluationSlotIdx];
 	        HaikuRect realIconBounds;
 	        realIconBounds.left = currentX;
@@ -11488,6 +13040,7 @@ void SyncDockWithRunningDeskbarApps() {
 	            // =========================================================================
 	            // FIX: Removed !isTracker condition to let the middle click target Tracker
 	            if (button == SDL_BUTTON_MIDDLE && button != SDL_BUTTON_RIGHT) {
+					if (activeTaskWin.notRunning) return;   // nothing to close
 					fEffectAppTeam = -1;
 					    fEffectAnimationStartTime = 0;
 
@@ -11495,7 +13048,7 @@ void SyncDockWithRunningDeskbarApps() {
 					                                 fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled ||
 					                                 fEffectCloseExplodeEnabled;
 
-					    if (anyCloseEffectEnabled) {
+					    if (anyCloseEffectEnabled && activeTaskWin.dockKey.empty()) {   // (a docked app's icon stays)
 					        // Trigger close animation sequence with delay
 					        fClosingAppTeam = activeTaskWin.teamId;
 					        fClosingAppName = activeTaskWin.title;
@@ -11589,6 +13142,16 @@ void SyncDockWithRunningDeskbarApps() {
 
 	            fShowMainMenu = false;
 
+				// Right click on an app's icon: dock it to hDesktop, or remove it
+				if (!isTracker && button == SDL_BUTTON_RIGHT) {
+				    ShowDockMenu(activeTaskWin, x, (realIconBounds.top + realIconBounds.bottom) / 2.0f);
+				    return;
+				}
+				// A docked app that is not running: start it
+				if (activeTaskWin.notRunning) {
+				    if (button == SDL_BUTTON_LEFT) StartDockedApp(activeTaskWin);
+				    return;
+				}
 
 				if (isTracker) {
 				    // --- FIX: ONLY RIGHT CLICK SPAWNS THE ASYNC POPUP MENU ---
@@ -11846,7 +13409,7 @@ void SyncDockWithRunningDeskbarApps() {
 	    // Evaluate Click Bounds for Haiku Trash Bin Component
 	    // -------------------------------------------------------------------------
 
-	    currentX += clockSectionPadding;
+	    currentX += TrashSeparatorRoom();
 	    float dynamicTrashSize = dynamicWidths[trashSlotIdx];
 	    HaikuRect trashBounds;
 	    trashBounds.left = currentX;
@@ -12023,13 +13586,14 @@ void SyncDockWithRunningDeskbarApps() {
 
 	    // Only process tray metrics and click captures if the global config is enabled
 	    if (showSystemTray) {
-	        currentX += clockSectionPadding;
+	        currentX += clockSectionPadding + SeparatorRoomBefore("tray");
 
 	        // each item is where it was last drawn (the tray may have several rows)
 	        {
 	            for (size_t t = 0; t < fLiveTrayItems.size(); ++t) {
 	                const TrayItem& hit = fLiveTrayItems[t];
-	                if (!TrayItemIsDrawn(hit) || hit.currentRenderWidth <= 0.0f || hit.name == kEyeballsItemName) continue;
+	                if (!TrayItemIsDrawn(hit) || hit.currentRenderWidth <= 0.0f || hit.name == kEyeballsItemName
+	                    || IsHostedTrayItem(hit.name)) continue;
 
 	                if (x >= hit.currentRenderX && x <= hit.currentRenderX + hit.currentRenderWidth
 	                    && y >= hit.currentRenderTop && y <= hit.currentRenderTop + hit.currentRenderHeight) {
@@ -12198,10 +13762,10 @@ void SyncDockWithRunningDeskbarApps() {
 	    // Establish the universal scaling ratio to keep all components in sync
 	    float sizeRatio = static_cast<float>(fBaseIconSize) / 48.0f;
 
-	    if (fShowClock && fClockTexture.id != 0) {
+	    if (ClockWidgetShown() && fClockTexture.id != 0) {
 	        // Apply size ratio to match exact rendering dimensions
 	        float dynamicClockW = dynamicWidths[clockSlotIdx] * sizeRatio;
-	        currentX += clockSectionPadding;
+	        currentX += clockSectionPadding + SeparatorRoomBefore("clock");
 
 	        HaikuRect clockBounds = { currentX, dockPlate.top, currentX + dynamicClockW, dockPlate.bottom };
 	        if (x >= clockBounds.left && x <= clockBounds.right && y >= clockBounds.top && y <= clockBounds.bottom) {
@@ -12212,21 +13776,22 @@ void SyncDockWithRunningDeskbarApps() {
 	    }
 
 	    // the Eyeballs widget does nothing when clicked
-	    if (EyeballsBesideClock()) currentX += clockSectionPadding + dynamicWidths[eyeballsSlotIdx];
+	    if (EyeballsBesideClock())
+	        currentX += clockSectionPadding + SeparatorRoomBefore("eyes") + dynamicWidths[eyeballsSlotIdx];
 
 	    // -------------------------------------------------------------------------
 	    // Skip past Volume Slider component space footprint natively (WITH SIZE RATIO)
 	    // -------------------------------------------------------------------------
 	    // Multiplying this by sizeRatio prevents the layout tracking from shifting out of position
-	    if (fShowVolume) {
-	        currentX += clockSectionPadding + (dynamicWidths[volumeSlotIdx] * sizeRatio);
+	    if (VolumeSliderShown()) {
+	        currentX += clockSectionPadding + SeparatorRoomBefore("volume") + (dynamicWidths[volumeSlotIdx] * sizeRatio);
 	    }
 
 	    // -------------------------------------------------------------------------
 	    // Evaluate Click Bounds for Graphical LED CPU Monitor Component
 	    // -------------------------------------------------------------------------
 	    if (CpuGraphShown()) {
-	        currentX += clockSectionPadding;
+	        currentX += clockSectionPadding + SeparatorRoomBefore("cpu");
 
 	        float dynamicGraphWidth = dynamicWidths[cpuSlotIdx];
 
@@ -12274,8 +13839,8 @@ void SyncDockWithRunningDeskbarApps() {
 	    // -------------------------------------------------------------------------
 	    // Evaluate Click Bounds for Workspace Switcher Grid Component
 	    // -------------------------------------------------------------------------
-	    if (fShowWorkspaceSwitcher) {
-	        currentX += clockSectionPadding;
+	    if (WorkspaceSwitcherShown()) {
+	        currentX += clockSectionPadding + SeparatorRoomBefore("workspaces");
 
 	        float dynamicWorkspaceWidth = dynamicWidths[workspaceSlotIdx];
 
@@ -12420,6 +13985,27 @@ void SyncDockWithRunningDeskbarApps() {
 	}
 
 
+
+	// The part of a rounded rectangle left of "right", filled: as thin columns, each as high as the shape is there.
+	void DrawGLPillPart(HaikuRect bounds, float radius, float right, float r, float g, float b, float a) {
+	    right = std::min(right, bounds.right);
+	    if (right <= bounds.left) return;
+	    glColor4f(r, g, b, a);
+	    glBegin(GL_TRIANGLE_STRIP);
+	    for (float x = bounds.left; ; x += 0.5f) {
+	        const float at = std::min(x, right);
+	        const float fromEnd = std::min(at - bounds.left, bounds.right - at);
+	        float inset = 0.0f;
+	        if (fromEnd < radius) {
+	            const float across = radius - fromEnd;
+	            inset = radius - std::sqrt(std::max(0.0f, radius * radius - across * across));
+	        }
+	        glVertex2f(at, bounds.top + inset);
+	        glVertex2f(at, bounds.bottom - inset);
+	        if (at >= right) break;
+	    }
+	    glEnd();
+	}
 
 	void DrawNativeSystemText(const char* text, float centerX, float baselineY, bool anchorAbove = true) {
 	    if (text == nullptr || text[0] == '\0') return;
@@ -12613,6 +14199,7 @@ void SyncDockWithRunningDeskbarApps() {
 
             // 1. Process standard app launchers & active window indicators (2D SMOOTH FIX)
             for (size_t i = 0; i < totalIconsCount; ++i) {
+                progressiveX += SeparatorRoomBefore(IconSpanKey(i, baselineLaunchersCount));
                 float approxCenterX = progressiveX + (baseSize / 2.0f);
 
                 // Calculate the visual center point of the icon on the Y axis
@@ -12648,14 +14235,14 @@ void SyncDockWithRunningDeskbarApps() {
 
             // Account for the structural native app split divider
             if (activeWindowsCount > 0) {
-                progressiveX += separatorGapPadding;
+                progressiveX += LaunchersSeparatorRoom();
             }
 
 
             // =========================================================================
             // PROCESS HAIKU TRASH CAN COMPONENT METRICS (2D SMOOTH FIX)
             // =========================================================================
-            progressiveX += clockSectionPadding;
+            progressiveX += padding + TrashSeparatorRoom();
             float approxTrashCenterX = progressiveX + (baseTrashSize / 2.0f);
 
             // Calculate the spatial center point of the Trash Can icon on the Y axis
@@ -12702,7 +14289,7 @@ void SyncDockWithRunningDeskbarApps() {
                 baselineTrayWidth = trayLayout.width;
             }
 
-	        progressiveX += traySectionPadding;
+	        progressiveX += traySectionPadding + (showSystemTray ? SeparatorRoomBefore("tray") : 0.0f);
 	        float approxTrayCenterX = progressiveX + (baselineTrayWidth / 2.0f);
 
 	        // Calculate the standard spatial center point on the Y axis for the tray row
@@ -12733,8 +14320,8 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             // PROCESS SYSTEM CLOCK COMPONENT METRICS (2D SMOOTH FIX)
             // =========================================================================
-            if (fShowClock && fClockTexture.id != 0) {
-                progressiveX += clockSectionPadding;
+            if (ClockWidgetShown() && fClockTexture.id != 0) {
+                progressiveX += clockSectionPadding + SeparatorRoomBefore("clock");
 
                 float highDpiCompensateFactor = 0.42f;
                 float baselineClockLayoutWidth = static_cast<float>(fClockWidth) * highDpiCompensateFactor;
@@ -12766,7 +14353,7 @@ void SyncDockWithRunningDeskbarApps() {
             // The Eyeballs widget, right of the clock (its slot is the last one, see below)
             float eyeballsWidth = 0.0f, eyeballsScale = 1.0f;
             if (EyeballsBesideClock()) {
-                progressiveX += clockSectionPadding;
+                progressiveX += clockSectionPadding + SeparatorRoomBefore("eyes");
                 const float baseEyeballsWidth = 48.0f * (baseSize / 48.0f);
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
@@ -12784,9 +14371,9 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             float layoutSizeRatio = baseSize / 48.0f;
 
-            if (fShowVolume) {
+            if (VolumeSliderShown()) {
                 // Proportional Separator
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("volume");
 
                 float scaledBaseVolumeWidth = baseVolumeWidth * layoutSizeRatio;
                 float approxVolCenterX = progressiveX + (scaledBaseVolumeWidth / 2.0f);
@@ -12815,7 +14402,7 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             if (CpuGraphShown()) {
                 // Proportional Separator
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("cpu");
 
                 float scaledCpuGraphWidth = cpuGraphWidth * layoutSizeRatio;
                 float approxCpuCenterX = progressiveX + (scaledCpuGraphWidth / 2.0f);
@@ -12843,8 +14430,8 @@ void SyncDockWithRunningDeskbarApps() {
             // =========================================================================
             // PROCESS WORKSPACE SWITCHER METRICS (2D SMOOTH FIX)
             // =========================================================================
-            if (fShowWorkspaceSwitcher) {
-                progressiveX += (clockSectionPadding * layoutSizeRatio);
+            if (WorkspaceSwitcherShown()) {
+                progressiveX += (clockSectionPadding * layoutSizeRatio) + SeparatorRoomBefore("workspaces");
 
                 float scaledWorkspaceWidth = workspaceGraphWidth * layoutSizeRatio;
                 float approxWorkspaceCenterX = progressiveX + (scaledWorkspaceWidth / 2.0f);
@@ -12948,6 +14535,9 @@ void SyncDockWithRunningDeskbarApps() {
         // =========================================================================
         // BACKPLATE CONTAINER SHELF RENDERING (OPTION A: DYNAMIC SYNCD FADE)
         // =========================================================================
+        // (texturing off: the last thing the frame before drew may have left it on, and the panel, drawn with some picture's
+        // see-through corner for its texture, then did not show at all)
+        glDisable(GL_TEXTURE_2D);
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -12984,8 +14574,11 @@ void SyncDockWithRunningDeskbarApps() {
 
 		// Step A
         // STEP 1: RENDER THE BASELINE SYSTEM SHORTCUTS (LEAF MENU + DESKTOP DIRECTORY ENTRIES)
+        fDockSpans.clear();
         for (size_t i = 0; i < baselineLaunchersCount; ++i) {
             float size = dynamicWidths[renderingSlotIdx];
+            currentX += SeparatorRoomBefore(IconSpanKey(i, baselineLaunchersCount));
+            fDockSpans.push_back({ IconSpanKey(i, baselineLaunchersCount), currentX, currentX + size });
             float scale = dynamicScales[renderingSlotIdx];
             HaikuRect iconBounds;
             iconBounds.left = currentX;
@@ -13275,11 +14868,10 @@ void SyncDockWithRunningDeskbarApps() {
         }
 
 		// STEP 2: IF RUNNING WINDOWS EXIST, DRAW A STRUCTURAL TASKBAR VERTICAL DIVIDER LINE
-		if (activeWindowsCount > 0) {
-		    currentX += (separatorGapPadding / 2.0f) - padding;
-
-				// DIVIDER LINE
-		        float lineLeftSnappedX = std::floor(currentX + 0.5f);
+		// (unless the user took it away: then the first app follows the launchers as closely as any icon follows another)
+		if (activeWindowsCount > 0 && SeparatorShown("launchers")) {
+				// DIVIDER LINE, in the middle of the space it takes
+		        float lineLeftSnappedX = std::floor(currentX + (kSeparatorRoom - padding) / 2.0f + 0.5f);
 		        glLineWidth(2.0f);
 		        glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
 		        glBegin(GL_LINES);
@@ -13288,8 +14880,8 @@ void SyncDockWithRunningDeskbarApps() {
 		        glEnd();
 		        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
-			currentX += (separatorGapPadding / 2.0f) + padding;
-			}
+			currentX += kSeparatorRoom;
+		}
 
 
 		// =========================================================================
@@ -13306,6 +14898,7 @@ void SyncDockWithRunningDeskbarApps() {
 
 		for (size_t w = 0; w < fTaskbarWindows.size(); ++w) {
 		    auto& activeTaskWin = fTaskbarWindows[w];
+		    currentX += SeparatorRoomBefore(AppSpanKey(activeTaskWin));
 		    float size = dynamicWidths[renderingSlotIdx];
 		    HaikuRect iconBounds;
 		    iconBounds.left = currentX;
@@ -13418,6 +15011,9 @@ void SyncDockWithRunningDeskbarApps() {
 		    if (activeTaskWin.teamId == fClosingAppTeam) {
 		        // Force lock the closing app's visual state so it doesn't flash or dim mid-animation
 		        activeTaskWin.isMinimized = false;
+		    } else if (activeTaskWin.notRunning) {
+		        activeTaskWin.isMinimized = true;
+		        activeTaskWin.hasVisibleWindows = false;
 		    } else if (isCurrentlyForeground) {
 		        activeTaskWin.isMinimized = false;
 		    } else {
@@ -13766,6 +15362,10 @@ void SyncDockWithRunningDeskbarApps() {
 			    mouseLeftTime = 0;
 			}
 		  }
+		    fDockSpans.push_back({ AppSpanKey(activeTaskWin), iconBounds.left, iconBounds.right });
+		    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT);
+		    DrawAppCpu(activeTaskWin, iconBounds, size);
+		    glPopAttrib();
 		    currentX += size + padding;
 		    renderingSlotIdx++;
 		}
@@ -13798,13 +15398,13 @@ void SyncDockWithRunningDeskbarApps() {
         // =========================================================================
         // LEFT CLOCK DIVIDER LINE
         // =========================================================================
-        float lineLeftSnappedX = std::floor(currentX + 0.5f);
+        float lineLeftSnappedX = std::floor(currentX + (kSeparatorRoom - padding) / 2.0f + 0.5f);
         glLineWidth(2.0f);
 
         // FIXED HYBRID SCALING: We multiply fDockAlpha by 0.5f.
         // This caps the divider's maximum opacity to a beautifully soft 50%,
         // but drops all the way down to a clean 0.0f if full transparency is activated!
-        glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
+        glColor4f(0.15f, 0.15f, 0.15f, SeparatorShown("trash") ? fDockAlpha * 0.5f : 0.0f);
 
         glBegin(GL_LINES);
             glVertex2f(lineLeftSnappedX, dockPlate.top + 8.0f);
@@ -13827,8 +15427,8 @@ void SyncDockWithRunningDeskbarApps() {
             fHaikuTrashIcon = LoadIconFromNode("/boot/trash", 128);
         }
 
-        // Extra divider lines cleanly neutralized to maintain your preferred borderless style
-        currentX += clockSectionPadding;
+        // The room of the separator before the trash, while it is there
+        currentX += TrashSeparatorRoom();
 
         // Pin hitbox geometry directly to our current track pointer
         fTrashRect.left   = currentX;
@@ -13973,6 +15573,7 @@ void SyncDockWithRunningDeskbarApps() {
         }
 
         currentX = fTrashRect.right;
+        fDockSpans.push_back({ "trash", fTrashRect.left, fTrashRect.right });
 
 
 
@@ -13983,7 +15584,7 @@ void SyncDockWithRunningDeskbarApps() {
 	        float dynamicTrayWidth = dynamicWidths[traySlotIdx];
 	        float trayScaleFactor  = dynamicScales[traySlotIdx];
 
-	        currentX += clockSectionPadding;
+	        currentX += clockSectionPadding + SeparatorRoomBefore("tray");
 
 	        // The block of rows is centered where a single row would be; a tall block that is zoomed grows away from the
 	        // screen's edge instead of over it
@@ -14025,7 +15626,17 @@ void SyncDockWithRunningDeskbarApps() {
 
 	            if (item.isEyes)
 	                DrawTrayEyes(itemLeft, itemTop, itemWidth, itemHeight);
-	            else
+	            else if (IsHostedTrayItem(item.name)) {
+	                // its window lies over this place; this shows while the dock slides
+	                // (only where the window will be: ProcessController's is as wide as its bars, in the middle of the place)
+	                const float covered = item.name == kSystemWorkspacesItemName ? itemWidth
+	                    : FittedProcessControllerWidth(std::floor(itemWidth) - 1.0f, std::floor(itemHeight) - 1.0f) + 1.0f;
+	                const float coveredLeft = itemLeft + std::floor((itemWidth - covered) / 2.0f);
+	                glDisable(GL_TEXTURE_2D);
+	                DrawFilledRect({ coveredLeft, itemTop, coveredLeft + covered, itemTop + itemHeight }, 0.09f, 0.09f, 0.11f, 0.95f);
+	                glEnable(GL_TEXTURE_2D);
+	                glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+	            } else
 	                TrayQuad(trayTexID, itemLeft + itemWidth / 2.0f, itemTop + itemHeight / 2.0f,
 	                    itemWidth / 2.0f, itemHeight / 2.0f);
 	        }
@@ -14039,6 +15650,7 @@ void SyncDockWithRunningDeskbarApps() {
 	        glColor4f(fBgColorR, fBgColorG, fBgColorB, 1.0f);
 	        // =========================================================================
 			*/
+	        if (dynamicTrayWidth > 0.0f) fDockSpans.push_back({ "tray", currentX, currentX + dynamicTrayWidth });
 	        currentX += dynamicTrayWidth;
         }
 
@@ -14049,7 +15661,7 @@ void SyncDockWithRunningDeskbarApps() {
         // =========================================================================
         // 6. DRAW SYSTEM CLOCK STATUS TEXT (PROPORTIONAL SIZE SCALING)
         // =========================================================================
-        if (fShowClock && fClockTexture.id != 0) {
+        if (ClockWidgetShown() && fClockTexture.id != 0) {
 
             float clockScale = dynamicScales[clockSlotIdx];
 
@@ -14061,7 +15673,7 @@ void SyncDockWithRunningDeskbarApps() {
             float highDpiCompensateFactor = 0.42f;
             float dynamicClockH = static_cast<float>(fClockHeight) * highDpiCompensateFactor * clockScale * sizeRatio;
 
-            currentX += clockSectionPadding;
+            currentX += clockSectionPadding + SeparatorRoomBefore("clock");
             float clockY = dockPlate.bottom - 10.0f - ((maxDockHeight / 2.0f) + (dynamicClockH / 2.0f));
 
             HaikuRect clockB = {
@@ -14073,6 +15685,7 @@ void SyncDockWithRunningDeskbarApps() {
 
             // Light text over a dark wallpaper, dark text over a light one: read from what is behind the clock.
             const bool clockLight = BackdropWantsLightText(clockB, fClockBackdrop);
+            fDockSpans.push_back({ "clock", clockB.left, clockB.right });
 
             // Hover date detection boundaries scale automatically too!
             bool isMouseHoveringClock = (fMouseX >= clockB.left && fMouseX <= clockB.right &&
@@ -14148,7 +15761,7 @@ void SyncDockWithRunningDeskbarApps() {
 
         // The Eyeballs widget, right of the clock
         if (EyeballsBesideClock()) {
-            currentX += clockSectionPadding;
+            currentX += clockSectionPadding + SeparatorRoomBefore("eyes");
             const float width = dynamicWidths[eyeballsSlotIdx];
             const float height = width * (2.0f / 3.0f);
             const float top = dockPlate.bottom - 10.0f - ((maxDockHeight / 2.0f) + (height / 2.0f));
@@ -14158,6 +15771,7 @@ void SyncDockWithRunningDeskbarApps() {
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
             glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
             DrawTrayEyes(currentX, top, width, height);
+            fDockSpans.push_back({ "eyes", currentX, currentX + width });
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
             currentX += width;
@@ -14166,10 +15780,10 @@ void SyncDockWithRunningDeskbarApps() {
         // =========================================================================
         // NEW: DRAW DYNAMIC VOLUME CONTROL SLIDER (DYNAMIC SIZE SCALING & SOLID BLACK)
         // =========================================================================
-        if (fShowVolume) {
+        if (VolumeSliderShown()) {
             FetchHaikuMixerVolume();
 
-            currentX += clockSectionPadding;
+            currentX += clockSectionPadding + SeparatorRoomBefore("volume");
 
             float volScale = dynamicScales[volumeSlotIdx];
 
@@ -14189,25 +15803,25 @@ void SyncDockWithRunningDeskbarApps() {
             fCachedVolHeight = dynamicVolHeight;
 
             HaikuRect volBounds = { currentX, volTop, currentX + dynamicVolWidth, volTop + dynamicVolHeight };
+            fDockSpans.push_back({ "volume", volBounds.left, volBounds.right });
+            // (plain shapes: texturing off, whatever was drawn before; which widgets that is depends on the settings)
+            glDisable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-            // 1. RESTORED SOLID BACKGROUND: Swapped 0.9f out for a locked 0.95f dark matte casing trough.
-            DrawFilledRect(volBounds, 0.03f, 0.05f, 0.03f, 0.95f);
-
-            // 2. Draw active volume fill level (Green)
-            HaikuRect activeVolumeFill = {
-                volBounds.left,
-                volBounds.top,
-                volBounds.left + (dynamicVolWidth * fCurrentVolumeLevel),
-                volBounds.bottom
-            };
-            DrawFilledRect(activeVolumeFill, 0.2f, 1.0f, 0.2f, 0.85f);
-
-            // 3. Draw a thin perimeter frame outline edge loop (Soften its opacity to match the theme)
-            glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
-            glBegin(GL_LINE_LOOP);
-                glVertex2f(volBounds.left,  volBounds.top);    glVertex2f(volBounds.right, volBounds.top);
-                glVertex2f(volBounds.right, volBounds.bottom); glVertex2f(volBounds.left,  volBounds.bottom);
-            glEnd();
+            // A pill with rounded ends, like the dock's other small tiles (square with Rounded Edges off): the dark trough, the
+            // level in green up to its share of the width, and a thin outline.
+            const float volRadius = gNavRoundedEdges ? std::min(dynamicVolHeight * 0.5f, dynamicVolWidth / 2.0f) : 0.0f;
+            DrawGLRoundedRect(volBounds, volRadius, 0.03f, 0.05f, 0.03f, 0.95f, true);
+            DrawGLPillPart(volBounds, volRadius, volBounds.left + (dynamicVolWidth * fCurrentVolumeLevel),
+                0.2f, 1.0f, 0.2f, 0.85f);
+            // (the outline is smoothed: it takes the steps off the rounded ends)
+            glEnable(GL_LINE_SMOOTH);
+            glHint(GL_LINE_SMOOTH_HINT, GL_NICEST);
+            glLineWidth(1.2f);
+            DrawGLRoundedRect(volBounds, volRadius, 0.15f, 0.15f, 0.15f, 0.75f, false);
+            glDisable(GL_LINE_SMOOTH);
+            glLineWidth(1.0f);
 
             // Restore universal color state safety pass
             glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
@@ -14225,8 +15839,12 @@ void SyncDockWithRunningDeskbarApps() {
         float sizeRatio = baseSize / 48.0f;
 
         if (CpuGraphShown()) {
+            // (plain shapes: texturing off, whatever was drawn before; which widgets that is depends on the settings)
+            glDisable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             glLineWidth(2.0f);
-            currentX += clockSectionPadding;
+            currentX += clockSectionPadding + SeparatorRoomBefore("cpu");
 
             float cpuScale = dynamicScales[cpuSlotIdx];
 
@@ -14237,6 +15855,7 @@ void SyncDockWithRunningDeskbarApps() {
 
             float graphTop = dockPlate.bottom - 10.0f - ((maxDockHeight / 2.0f) + (dynamicGraphHeight / 2.0f));
             HaikuRect cpuGraphBounds = { currentX, graphTop, currentX + dynamicGraphWidth, graphTop + dynamicGraphHeight };
+            fDockSpans.push_back({ "cpu", cpuGraphBounds.left, cpuGraphBounds.right });
 
             // RESTORED DARK BLACK BACKGROUND: Opacity locked back to a rich 95% dark charcoal capsule,
             // ensuring the purple bars pop with maximum contrast even over 100% clear backplates!
@@ -14354,13 +15973,19 @@ void SyncDockWithRunningDeskbarApps() {
         // =========================================================================
         // 6C. DRAW WORKSPACE SWITCHER GRID (BLACK BACKPLATE, PER-WORKSPACE TILES)
         // =========================================================================
-        if (fShowWorkspaceSwitcher) {
+        if (WorkspaceSwitcherShown()) {
+            currentX += SeparatorRoomBefore("workspaces");
+            // (plain shapes: texturing off, whatever was drawn before; which widgets that is depends on the settings)
+            glDisable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             float workspaceScale = dynamicScales[workspaceSlotIdx];
             float dynamicWorkspaceWidth  = dynamicWidths[workspaceSlotIdx];
             float dynamicWorkspaceHeight = 28.0f * workspaceScale * sizeRatio;
 
             float workspaceTop = dockPlate.bottom - 10.0f - ((maxDockHeight / 2.0f) + (dynamicWorkspaceHeight / 2.0f));
             HaikuRect workspaceBounds = { currentX, workspaceTop, currentX + dynamicWorkspaceWidth, workspaceTop + dynamicWorkspaceHeight };
+            fDockSpans.push_back({ "workspaces", workspaceBounds.left, workspaceBounds.right });
 
             DrawGLRoundedRect(workspaceBounds, gNavRoundedEdges ? 4.0f : 0.0f, 0.03f, 0.03f, 0.05f, 0.95f, true);
 
@@ -14406,6 +16031,8 @@ void SyncDockWithRunningDeskbarApps() {
             glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
             currentX += dynamicWorkspaceWidth;
         }
+
+        FinishDockSeparators(dockPlate);
 
         fLastCalculatedWidth = totalCalculatedWidth;
 
@@ -14966,6 +16593,314 @@ private:
         return texture;
     }
 
+    // The icon the user chose for the leaf menu or for Tracker in hDesktop's settings, as a texture; an empty one when none.
+    HaikuTexture LoadChosenIconTexture(int which, int targetSize) {
+        BBitmap* bitmap = BitmapFromIconFile(CustomIconPath(which).c_str(), targetSize);
+        HaikuTexture texture = TextureFromBitmap(bitmap, targetSize);
+        delete bitmap;
+        return texture;
+    }
+
+    HaikuTexture TextureFromBitmap(BBitmap* bitmap, int targetSize) {
+        HaikuTexture texture;
+        if (bitmap == nullptr) return texture;
+        texture.width = targetSize;
+        texture.height = targetSize;
+        glGenTextures(1, &texture.id);
+        glBindTexture(GL_TEXTURE_2D, texture.id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, targetSize, targetSize, 0, GL_BGRA, GL_UNSIGNED_BYTE, bitmap->Bits());
+        return texture;
+    }
+
+    HaikuTexture LoadLeafTexture() {
+        HaikuTexture custom = LoadChosenIconTexture(kDockIconLeaf, 128);
+        return custom.id != 0 ? custom : LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
+    }
+
+    // What the right-click menu of a dock icon says, shown in a thread of its own; the choice comes back to the main loop.
+    struct DockMenuArgs {
+        HaikuGlDesktopEngine* engine;
+        std::string label;
+        DockRequest* request;   // null: the item cannot be chosen
+        float x, centerY;
+    };
+
+    static int32 DockMenuThread(void* data) {
+        DockMenuArgs* args = static_cast<DockMenuArgs*>(data);
+        PillPopupMenu* menu = new PillPopupMenu("DockPopup", false, false);
+        BMenuItem* item = new BMenuItem(args->label.c_str(), new BMessage('dock'));
+        item->SetEnabled(args->request != nullptr);
+        menu->AddItem(item);
+        BPoint where(std::max(5.0f, args->x), args->centerY);
+        PillDockAnchor(menu, args->centerY, &where);
+        BMenuItem* chosen = menu->Go(where, false, false);
+        args->engine->fLastTrackerMenuCloseTime = SDL_GetTicks();
+        args->engine->fTrackerMenuIsActive = false;
+        if (chosen != nullptr && args->request != nullptr) {
+            SDL_Event event;
+            SDL_zero(event);
+            event.type = SDL_EVENT_WALLPAPER_CHANGED;
+            event.user.code = 5;
+            event.user.data1 = args->request;
+            if (SDL_PushEvent(&event) != 1) delete args->request;
+        } else {
+            delete args->request;
+        }
+        delete menu;
+        delete args;
+        return B_OK;
+    }
+
+    void ShowDockMenu(const TaskbarItem& item, float x, float centerY) {
+        if (SDL_GetTicks() - fLastTrackerMenuCloseTime < 150) {
+            fLastTrackerMenuCloseTime = 0;
+            return;
+        }
+        if (fTrackerMenuIsActive) return;
+
+        DockMenuArgs* args = new DockMenuArgs();
+        args->engine = this;
+        args->request = nullptr;
+        if (!item.dockKey.empty()) {
+            std::string name = item.title;
+            {
+                BAutolock lock(gDockedLock);
+                for (const auto& docked : gDockedApps)
+                    if (docked.Key() == item.dockKey) name = docked.name;
+            }
+            args->label = "Remove " + name + " from hDesktop?";
+            args->request = new DockRequest();
+            args->request->key = item.dockKey;
+        } else {
+            DockedApp app;
+            app.signature = item.signature;
+            app_info info;
+            BPath path;
+            bool known = be_roster->GetRunningAppInfo(item.teamId, &info) == B_OK && path.SetTo(&info.ref) == B_OK;
+            if (known) {
+                app.path = StableAppPath(path.Path());
+                app.name = info.ref.name;
+            }
+            if (known && IsWineSignature(item.signature)) {
+                app.signature.clear();
+                known = ReadWineLaunch(item.teamId, app);
+                if (known) {
+                    // its icon, which Wine saves for the team, is kept for when it is not running
+                    const std::string saved = SavedWineIconPath(item.teamId);
+                    BPath settings;
+                    if (!saved.empty() && find_directory(B_USER_SETTINGS_DIRECTORY, &settings) == B_OK) {
+                        char name[64];
+                        snprintf(name, sizeof(name), "hdesktop_docked_%08x.wicn",
+                            static_cast<unsigned>(std::hash<std::string>()(app.Key())));
+                        settings.Append(name);
+                        std::ifstream in(saved.c_str(), std::ios::binary);
+                        if (in) {
+                            std::ofstream out(settings.Path(), std::ios::binary | std::ios::trunc);
+                            out << in.rdbuf();
+                            if (out) app.wineIcon = settings.Path();
+                        }
+                    }
+                }
+            } else if (known) {
+                // arguments it was started with, if the system kept all of them (it cuts long command lines off)
+                team_info team;
+                if (get_team_info(item.teamId, &team) == B_OK && team.argc > 1 && strlen(team.args) < sizeof(team.args) - 1) {
+                    const std::string line = team.args;
+                    const std::string starts[2] = { std::string(path.Path()) + " ", app.path + " " };
+                    for (int i = 0; i < 2; ++i) {
+                        if (line.compare(0, starts[i].size(), starts[i]) != 0) continue;
+                        std::istringstream words(line.substr(starts[i].size()));
+                        std::string word;
+                        while (words >> word) app.args.push_back(word);
+                        break;
+                    }
+                }
+            }
+            if (known) {
+                args->label = "Dock " + app.name + " to hDesktop?";
+                args->request = new DockRequest();
+                args->request->add = true;
+                args->request->app = app;
+            } else {
+                args->label = IsWineSignature(item.signature) ? "Docking this needs a newer Wine package"
+                    : "This app cannot be docked";
+            }
+        }
+
+        OpenDockMenu(args, x, centerY);
+    }
+
+    // The menu of a right click in the space between two parts of the dock: its separator.
+    bool ShowSeparatorMenu(float x, float y) {
+        if (y < fDockGapTop || y > fDockGapBottom) return false;
+        for (const auto& gap : fDockGaps) {
+            if (x <= gap.left || x >= gap.right) continue;
+            if (fTrackerMenuIsActive || SDL_GetTicks() - fLastTrackerMenuCloseTime < 150) return true;
+            DockMenuArgs* args = new DockMenuArgs();
+            args->engine = this;
+            args->label = SeparatorShown(gap.key) ? "Remove separator" : "Add separator here";
+            args->request = new DockRequest();
+            args->request->separator = gap.key;
+            float centerY = (fDockGapTop + fDockGapBottom) / 2.0f;
+            OpenDockMenu(args, x, centerY);
+            return true;
+        }
+        return false;
+    }
+
+    // The extra room a separator takes between two parts; without it they are as far apart as any two.
+    static constexpr float kSeparatorRoom = 16.0f;
+
+    static std::string AppSpanKey(const TaskbarItem& item) {
+        // (an app keeps its separator by what it is; a Windows program that is not docked, only while it runs)
+        return "app:" + (!item.signature.empty() && !IsWineSignature(item.signature) ? item.signature
+            : !item.dockKey.empty() ? item.dockKey : std::to_string(item.teamId));
+    }
+
+    // The name of the dock's icon number i: the launchers, then the apps.
+    std::string IconSpanKey(size_t i, size_t launchers) {
+        if (i < launchers) return i == 0 ? std::string("leaf") : "launcher:" + std::to_string(i);
+        size_t open = launchers;
+        for (const auto& item : fTaskbarWindows)
+            if (*item.openStateFlag == true && open++ == i) return AppSpanKey(item);
+        return std::string();
+    }
+
+    // The room to leave before a part for a separator the user put there (the dock's own two are seen to where they are).
+    float SeparatorRoomBefore(const std::string& key) {
+        const auto before = fSpanBefore.find(key);
+        if (before == fSpanBefore.end() || key == "trash") return 0.0f;
+        if (key.compare(0, 4, "app:") == 0 && before->second.compare(0, 4, "app:") != 0) return 0.0f;
+        return SeparatorShown("after:" + before->second) ? kSeparatorRoom : 0.0f;
+    }
+
+    static float TrashSeparatorRoom() { return SeparatorShown("trash") ? kSeparatorRoom : 0.0f; }
+    static float LaunchersSeparatorRoom() { return SeparatorShown("launchers") ? kSeparatorRoom : 0.0f; }
+
+    static bool SeparatorShown(const std::string& key) {
+        BAutolock lock(gDockedLock);
+        if (key == "launchers" || key == "trash") return gSeparatorsOff.count(key) == 0;
+        return gSeparatorsAdded.count(key) != 0;
+    }
+
+    // The spaces between the parts as they were just drawn, and the separators the user put into them.
+    void FinishDockSeparators(const HaikuRect& plate) {
+        std::sort(fDockSpans.begin(), fDockSpans.end(),
+            [](const DockSpan& a, const DockSpan& b) { return a.left < b.left; });
+        fDockGaps.clear();
+        fSpanBefore.clear();
+        for (size_t i = 0; i + 1 < fDockSpans.size(); ++i) fSpanBefore[fDockSpans[i + 1].key] = fDockSpans[i].key;
+        fDockGapTop = plate.top;
+        fDockGapBottom = plate.bottom;
+        for (size_t i = 0; i + 1 < fDockSpans.size(); ++i) {
+            const DockSpan& before = fDockSpans[i];
+            const DockSpan& after = fDockSpans[i + 1];
+            DockGap gap = { "after:" + before.key, before.right, after.left };
+            if (after.key == "trash") gap.key = "trash";
+            else if (after.key.compare(0, 4, "app:") == 0 && before.key.compare(0, 4, "app:") != 0) gap.key = "launchers";
+            if (gap.right - gap.left < 2.0f) continue;
+            fDockGaps.push_back(gap);
+            if (gap.key == "trash" || gap.key == "launchers" || !SeparatorShown(gap.key)) continue;
+            const float at = std::floor((gap.left + gap.right) / 2.0f + 0.5f);
+            glDisable(GL_TEXTURE_2D);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glLineWidth(2.0f);
+            glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
+            glBegin(GL_LINES);
+                glVertex2f(at, plate.top + 8.0f);
+                glVertex2f(at, plate.bottom - 8.0f);
+            glEnd();
+            glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        }
+    }
+
+    void OpenDockMenu(DockMenuArgs* args, float x, float centerY) {
+        // where the dock window is on the screen
+        float left = 0.0f;
+        if (be_app && be_app->Lock()) {
+            BWindow* window = DockNativeWindowHandle();
+            if (window != nullptr) left = window->Frame().left;
+            be_app->Unlock();
+        }
+        args->x = left + x - 60.0f;
+        args->centerY = centerY;
+
+        fTrackerMenuIsActive = true;
+        ClosePillPopup();
+        thread_id thread = spawn_thread(DockMenuThread, "dock_icon_menu", B_NORMAL_PRIORITY, args);
+        if (thread >= B_OK) {
+            resume_thread(thread);
+        } else {
+            fTrackerMenuIsActive = false;
+            delete args->request;
+            delete args;
+        }
+    }
+
+    void StartDockedApp(const TaskbarItem& item) {
+        // (one click starts it once, however long it takes to show up)
+        static std::map<std::string, bigtime_t> started;
+        if (started.count(item.dockKey) != 0 && system_time() - started[item.dockKey] < 3000000) return;
+        DockedApp app;
+        {
+            BAutolock lock(gDockedLock);
+            for (const auto& docked : gDockedApps)
+                if (docked.Key() == item.dockKey) app = docked;
+        }
+        if (app.path.empty()) return;
+        started[item.dockKey] = system_time();
+        fEffectAppTeam = item.teamId;
+        fEffectAppName = "";
+        fEffectAnimationStartTime = SDL_GetTicks();
+        LaunchDockedApp(app);
+    }
+
+public:
+    void ApplyDockRequest(DockRequest* request) {
+        if (request == nullptr) return;
+        if (!request->separator.empty()) {
+            {
+                BAutolock lock(gDockedLock);
+                const std::string key = request->separator;
+                std::set<std::string>& set = (key == "launchers" || key == "trash") ? gSeparatorsOff : gSeparatorsAdded;
+                if (set.erase(key) == 0) set.insert(key);
+            }
+            delete request;
+            SaveConfiguration();
+            return;
+        }
+        if (request->add) {
+            AddDockedApp(request->app);
+        } else {
+            BAutolock lock(gDockedLock);
+            for (size_t i = 0; i < gDockedApps.size(); ++i) {
+                if (gDockedApps[i].Key() != request->key) continue;
+                if (!gDockedApps[i].wineIcon.empty()) unlink(gDockedApps[i].wineIcon.c_str());
+                gDockedApps.erase(gDockedApps.begin() + i);
+                break;
+            }
+            // (a running app keeps its entry, as any other)
+            for (auto& item : fTaskbarWindows)
+                if (item.dockKey == request->key && !item.notRunning) item.dockKey.clear();
+        }
+        delete request;
+        SaveConfiguration();
+        SyncDockWithRunningDeskbarApps();
+    }
+
+    void ReloadLeafIcon() {
+        HaikuTexture fresh = LoadLeafTexture();
+        if (fresh.id == 0) return;
+        if (fHaikuMenuIcon.id != 0) glDeleteTextures(1, &fHaikuMenuIcon.id);
+        fHaikuMenuIcon = fresh;
+    }
+private:
+
     // The user chose another icon for Tracker (or went back to the default one): its entry in the dock is given the new picture.
 public:
     void ReloadTrackerIcon() {
@@ -15043,7 +16978,8 @@ private:
         {
             const char* leaf = std::strrchr(resolvedPath.Path(), '/');
             if (leaf != nullptr && std::strcmp(leaf + 1, "Tracker") == 0) {
-                HaikuTexture custom = LoadCustomTrackerTexture(targetSize);
+                HaikuTexture custom = LoadChosenIconTexture(kDockIconTracker, targetSize);
+                if (custom.id == 0) custom = LoadCustomTrackerTexture(targetSize);
                 if (custom.id != 0) return custom;
             }
         }
@@ -15149,6 +17085,16 @@ private:
     float fResizeStartHeight = 0.0f;
 
     std::vector<TaskbarItem> fTaskbarWindows;
+    struct DockSpan { std::string key; float left, right; };           // a part of the dock, as last drawn
+    struct DockGap { std::string key; float left, right; };            // the space after it, and its separator's name
+    std::vector<DockSpan> fDockSpans;
+    std::vector<DockGap> fDockGaps;
+    std::map<std::string, std::string> fSpanBefore;   // each part's neighbour on the left, as last drawn
+    float fDockGapTop = 0.0f, fDockGapBottom = 0.0f;
+    struct AppCpuLevel { float target = 0.0f, shown = 0.0f; };
+    std::map<std::string, AppCpuLevel> fAppCpu;        // by the dock entry's team
+    std::map<team_id, bigtime_t> fAppCpuTeamTime;      // each team's processor time when last asked
+    bigtime_t fAppCpuSampled = 0;
     HaikuRect fTrashRect;
 
     uint32 fLastTrashCheckTime;
@@ -15282,6 +17228,7 @@ void SaveConfiguration() {
             settingsMsg.AddBool("auto_hide", autoHideEnabled);
             settingsMsg.AddBool("system_tray", showSystemTray);
             settingsMsg.AddBool("auto_raise", dockAlwaysOnTop);
+            settingsMsg.AddBool("maximize_to_dock", gKeepMaximizedClear);
             settingsMsg.AddBool("text_overlays", fShowTitleOverlaysHaiku);
             settingsMsg.AddBool("text_overlays_sdl", fShowTitleOverlaysSDL);
             settingsMsg.AddBool("window_thumbnails", fShowWindowThumbnails);
@@ -15300,9 +17247,18 @@ void SaveConfiguration() {
                 (static_cast<int32>(gDrawerColor.green) << 8) | static_cast<int32>(gDrawerColor.blue));
             settingsMsg.AddInt32("drawer_transparency", gDrawerTransparency);
             settingsMsg.AddBool("show_clock", fShowClock);
+            settingsMsg.AddInt32("clock_style", gClockStyle);
+            settingsMsg.AddBool("app_cpu_overlays", fShowAppCpu);
+            settingsMsg.AddInt32("volume_style", gVolumeStyle);
+            {
+                BAutolock lock(gDockedLock);
+                for (const auto& key : gSeparatorsOff) settingsMsg.AddString("separator_off", key.c_str());
+                for (const auto& key : gSeparatorsAdded) settingsMsg.AddString("separator_on", key.c_str());
+            }
             settingsMsg.AddBool("show_volume", fShowVolume);
             settingsMsg.AddBool("show_cpu_graph", fShowCpuGraph);
             settingsMsg.AddInt32("cpu_monitor_style", gCpuMonitorStyle);
+            settingsMsg.AddInt32("workspace_style", gWorkspaceStyle);
             settingsMsg.AddBool("show_eyeballs", fShowEyeballs);
             settingsMsg.AddInt32("eyeballs_place", gEyeballsPlace);
             settingsMsg.AddBool("eyeballs_over_deskbar", gEyeballsOverOther);
@@ -15310,6 +17266,7 @@ void SaveConfiguration() {
 
 			settingsMsg.AddFloat(kSettingsIconSizeKey, fBaseIconSize);
             settingsMsg.AddFloat(kSettingsIconZoomKey, fIconZoom);
+            settingsMsg.AddInt32("tray_icon_percent", gTrayIconPercent);
             settingsMsg.AddFloat(kSettingsAlphaKey, fDockAlpha);
             settingsMsg.AddInt32(kSettingsSpinDurationKey, static_cast<int32>(fSpinDurationMs));
 
@@ -15331,6 +17288,8 @@ void SaveConfiguration() {
             for (const auto& fav : gFavoritePaths) {
                 settingsMsg.AddString("favorite_path", fav.c_str());
             }
+
+            SaveDockedApps(settingsMsg);
 
             ssize_t size = settingsMsg.FlattenedSize();
             char* buffer = new(std::nothrow) char[size];
@@ -15359,6 +17318,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("auto_hide", &valBool) == B_OK) autoHideEnabled = valBool;
                 if (settingsMsg.FindBool("system_tray", &valBool) == B_OK) showSystemTray = valBool;
                 if (settingsMsg.FindBool("auto_raise", &valBool) == B_OK) dockAlwaysOnTop = valBool;
+                if (settingsMsg.FindBool("maximize_to_dock", &valBool) == B_OK) gKeepMaximizedClear = valBool;
                 if (settingsMsg.FindBool("text_overlays", &valBool) == B_OK) fShowTitleOverlaysHaiku = valBool;
                 fShowTitleOverlaysSDL = false; // SDL (label) mode retired; ignore any saved value
                 if (settingsMsg.FindBool("window_thumbnails", &valBool) == B_OK) fShowWindowThumbnails = valBool;
@@ -15384,8 +17344,23 @@ void LoadConfiguration() {
                 if (settingsMsg.FindInt32("drawer_transparency", &valInt32) == B_OK)
                     gDrawerTransparency = std::min(80, std::max(0, static_cast<int>(valInt32)));
                 if (settingsMsg.FindBool("show_clock", &valBool) == B_OK) fShowClock = valBool;
+                if (settingsMsg.FindInt32("clock_style", &valInt32) == B_OK)
+                    gClockStyle = (valInt32 == kClockStyleDeskbar) ? kClockStyleDeskbar : kClockStyleOwn;
+                if (settingsMsg.FindBool("app_cpu_overlays", &valBool) == B_OK) fShowAppCpu = valBool;
+                if (settingsMsg.FindInt32("volume_style", &valInt32) == B_OK)
+                    gVolumeStyle = (valInt32 == kVolumeStyleSystem) ? kVolumeStyleSystem : kVolumeStyleOwn;
+                {
+                    BAutolock lock(gDockedLock);
+                    const char* key = nullptr;
+                    gSeparatorsOff.clear();
+                    gSeparatorsAdded.clear();
+                    for (int32 k = 0; settingsMsg.FindString("separator_off", k, &key) == B_OK; ++k) gSeparatorsOff.insert(key);
+                    for (int32 k = 0; settingsMsg.FindString("separator_on", k, &key) == B_OK; ++k) gSeparatorsAdded.insert(key);
+                }
                 if (settingsMsg.FindBool("show_volume", &valBool) == B_OK) fShowVolume = valBool;
                 if (settingsMsg.FindBool("show_cpu_graph", &valBool) == B_OK) fShowCpuGraph = valBool;
+                if (settingsMsg.FindInt32("workspace_style", &valInt32) == B_OK)
+                    gWorkspaceStyle = (valInt32 == kWorkspaceStyleSystem) ? kWorkspaceStyleSystem : kWorkspaceStyleOwn;
                 if (settingsMsg.FindInt32("cpu_monitor_style", &valInt32) == B_OK)
                     gCpuMonitorStyle = (valInt32 == kCpuMonitorProcessController) ? kCpuMonitorProcessController : kCpuMonitorGraph;
                 if (settingsMsg.FindBool("show_eyeballs", &valBool) == B_OK) fShowEyeballs = valBool;
@@ -15397,6 +17372,8 @@ void LoadConfiguration() {
                 }
 
                 if (settingsMsg.FindFloat(kSettingsIconSizeKey, &valFloat) == B_OK) fBaseIconSize = valFloat;
+                if (settingsMsg.FindInt32("tray_icon_percent", &valInt32) == B_OK)
+                    gTrayIconPercent = std::max(kTrayIconPercentMin, std::min(kTrayIconPercentMax, valInt32));
                 if (settingsMsg.FindFloat(kSettingsIconZoomKey, &valFloat) == B_OK) {
                     fIconZoom = std::max(1.0f, std::min(2.5f, valFloat));
                 }
@@ -15416,6 +17393,8 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("effect_close_illusion", &valBool) == B_OK) fEffectCloseIllusionEnabled = valBool;
                 if (settingsMsg.FindBool("effect_close_wobble", &valBool) == B_OK) fEffectCloseWobbleEnabled = valBool;
                 if (settingsMsg.FindBool("effect_close_explode", &valBool) == B_OK) fEffectCloseExplodeEnabled = valBool;
+
+                LoadDockedApps(settingsMsg);
 
                 // Load favorite paths
                 const char* favPath;
@@ -15894,6 +17873,7 @@ int main(int argc, char* argv[]) {
 
     // Load settings (including the dock's screen edge) before computing any
     // geometry that depends on it.
+    dockAlwaysOnTop = gCompositor;      // Auto-Raise, until the settings say otherwise
     LoadConfiguration();
     AvoidDeskbarEdge();
     WallpaperWatcher wallpaperWatcher;
@@ -15961,6 +17941,9 @@ int main(int argc, char* argv[]) {
         BWindow* nativeWin = DockNativeWindowHandle();
         if (nativeWin != nullptr) {
             nativeWin->SetWorkspaces(B_ALL_WORKSPACES);
+            // ... and it cannot be dragged away from its edge, by its picture in a Workspaces view either (the dock itself
+            // still moves it)
+            nativeWin->SetFlags(nativeWin->Flags() | B_NOT_MOVABLE);
         }
         be_app->Unlock();
     }
@@ -15975,6 +17958,14 @@ int main(int argc, char* argv[]) {
 
 
     SDL_GL_SetSwapInterval(1);
+    if (!gCompositor && be_app != nullptr && be_app->Lock()) {
+        BWindow* nativeWin = DockNativeWindowHandle();
+        if (nativeWin != nullptr && nativeWin->Lock()) {
+            LeaveUnerased(nativeWin, true);
+            nativeWin->Unlock();
+        }
+        be_app->Unlock();
+    }
     if (gCompositor) {
         if (!gDockOffscreen.Create(screenWidth, screenHeight)) {
             DebugLog("[hdesktop] offscreen buffer failed: falling back to the faked transparency\n");
@@ -16075,6 +18066,7 @@ int main(int argc, char* argv[]) {
                                 BWindow* win = be_app->WindowAt(i);
                                 if (win != nullptr && win->Lock()) {
                                     win->SendBehind(nullptr); // Sink to the bottom
+                                    gHostedTrayReorder = true;
                                     win->Unlock();
                                     break;
                                 }
@@ -16095,6 +18087,14 @@ int main(int argc, char* argv[]) {
                 // =========================================================================
                 else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 4) {
                     desktopEngine.ReloadTrackerIcon();
+                    needsRender = true;
+                }
+                else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 5) {
+                    desktopEngine.ApplyDockRequest(static_cast<DockRequest*>(incomingEventPackage.user.data1));
+                    needsRender = true;
+                }
+                else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 6) {
+                    desktopEngine.ReloadLeafIcon();
                     needsRender = true;
                 }
                 else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 2) {
@@ -16132,6 +18132,9 @@ int main(int argc, char* argv[]) {
 
                     int hiddenScreenOffset = HiddenScreenOffsetFor(dockPanelH);
                     int adjustedMouseY = mouseY + hiddenScreenOffset;
+
+                    // (a click can bring the dock's window to the front, over the hosted tray items)
+                    if (incomingEventPackage.type != SDL_MOUSEMOTION) gHostedTrayReorder = true;
 
                     // Feed smooth radial zoom parameters
                     desktopEngine.HandleMouseInput(mouseX, adjustedMouseY, buttons);
@@ -16171,6 +18174,7 @@ int main(int argc, char* argv[]) {
                     if (mainView) {
                         BPoint localPoint;
                         mainView->GetMouse(&localPoint, &nativeButtons, false);
+                        gDockMouseButtons = nativeButtons;
 
                         localMouseX = static_cast<int>(localPoint.x);
                         localMouseY = static_cast<int>(localPoint.y);
@@ -16438,6 +18442,7 @@ int main(int argc, char* argv[]) {
             // Force the resizing engine below to reassert the real position.
             lastSetH = -1;
             lastSetY = -1;
+            gHostedTrayReorder = true;
 
             // Route through the same handler the attribute-change watcher uses,
             // so the rescan (and dependent dock refresh) stays in one place.
@@ -16460,6 +18465,9 @@ int main(int argc, char* argv[]) {
         }
 
         if (desktopEngine.WallpaperFadeActive())
+            needsRender = true;
+
+        if (desktopEngine.UpdateAppCpu())
             needsRender = true;
 
         if (showSystemTray && ApplyLiveTrayPictures())
@@ -16548,12 +18556,34 @@ int main(int argc, char* argv[]) {
             needsRender = false;
         }
 
-
+        // the hosted tray items follow their places in the tray (they are not shown while the dock slides or is hidden)
+        {
+            BRect workspaces, processController;
+            if (showSystemTray && dockState == STATE_VISIBLE) {
+                for (size_t i = 0; i < fLiveTrayItems.size(); ++i) {
+                    const TrayItem& item = fLiveTrayItems[i];
+                    if (item.currentRenderWidth <= 0.0f || !IsHostedTrayItem(item.name)) continue;
+                    const bool isWorkspaces = item.name == kSystemWorkspacesItemName;
+                    if (isWorkspaces ? !SystemWorkspacesWanted() : !ProcessControllerWanted()) continue;
+                    (isWorkspaces ? workspaces : processController).Set(std::floor(item.currentRenderX + 0.5f),
+                        std::floor(item.currentRenderTop + 0.5f),
+                        std::floor(item.currentRenderX + item.currentRenderWidth + 0.5f) - 1.0f,
+                        std::floor(item.currentRenderTop + item.currentRenderHeight + 0.5f) - 1.0f);
+                }
+            }
+            PlaceHostedTrayWindows(workspaces, processController, DockNativeWindowHandle());
+        }
+        UpdateWorkspacesPatches(DockNativeWindowHandle());
+        KeepMaximizedWindowsClear(nativeButtons);
 
     }
 
     HideTrayTip();
     StopLiveTray();
+    for (HostedTrayWindow** hosted : { &gWorkspacesWindow, &gProcessControllerWindow }) {
+        if (*hosted != nullptr && (*hosted)->Lock()) (*hosted)->Quit();
+        *hosted = nullptr;
+    }
     if (gDockNativeWindow != nullptr) { if (gDockNativeWindow->Lock()) gDockNativeWindow->Quit(); gDockNativeWindow = nullptr; }
     SDL_GL_DeleteContext(glContext);
     SDL_DestroyWindow(window);

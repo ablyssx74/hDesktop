@@ -8965,10 +8965,10 @@ public:
 
         // ---- Header -----------------------------------------------------
         double tw = 0, th = 0;
-        MeasureText("hdesktop", 20, true, &tw, &th);
+        MeasureText("hDesktop", 20, true, &tw, &th);
         const HRect titleRect{static_cast<float>((w - (tw + 44)) / 2), 10, static_cast<float>((w + (tw + 44)) / 2), 50};
         DrawRaisedPill(cr, titleRect.left, titleRect.top, titleRect.Width(), titleRect.Height(), 20, raised);
-        DrawShadowedText(cr, "hdesktop", titleRect, 20, RGBA{18 / 255.0, 38 / 255.0, 130 / 255.0, 1});
+        DrawShadowedText(cr, "hDesktop", titleRect, 20, RGBA{18 / 255.0, 38 / 255.0, 130 / 255.0, 1});
 
         DrawHeaderButton(cr, PowerOffRect(), "Power off", RGBA{200 / 255.0, 28 / 255.0, 28 / 255.0, 1});
         DrawHeaderButton(cr, LogoutRect(), "Log out", RGBA{40 / 255.0, 44 / 255.0, 70 / 255.0, 1});
@@ -9464,8 +9464,8 @@ static void ShowAlert(const std::string& title, const std::string& text, std::ve
 }
 
 static void ShowAboutAlert() {
-    ShowAlert("About hdesktop",
-        "hdesktop OpenGL Dock\nMIT License\nVersion " APP_LOCAL_VERSION " (Wayland)\n(c) 2026 ablyss\n\nEnjoy!",
+    ShowAlert("About hDesktop",
+        "hDesktop OpenGL Dock\nMIT License\nVersion " APP_LOCAL_VERSION " (Wayland)\n(c) 2026 ablyss\n\nEnjoy!",
         {"Awesome!"}, nullptr, 0);
 }
 
@@ -10973,8 +10973,8 @@ public:
         cairo_stroke(cr);
 
         double tw;
-        MeasureText("hdesktop settings", 16, true, &tw, nullptr);
-        DrawText(cr, "hdesktop settings", (width - tw) / 2, 12, 16, true, text);
+        MeasureText("hDesktop settings", 16, true, &tw, nullptr);
+        DrawText(cr, "hDesktop settings", (width - tw) / 2, 12, 16, true, text);
 
         for (size_t i = 0; i < fWidgets.size(); ++i) {
             Widget& w = fWidgets[i];
@@ -11276,7 +11276,7 @@ private:
             w.rect = HRect{left, fy, left + 150, fy + 26};
             fWidgets.push_back(w);
         };
-        footerButton("About hdesktop", RGBA{0.35, 0.55, 0.86, 1}, 40, []() { ShowAboutAlert(); });
+        footerButton("About hDesktop", RGBA{0.35, 0.55, 0.86, 1}, 40, []() { ShowAboutAlert(); });
         footerButton("Shutdown hDesktop", RGBA{0.86, 0.3, 0.3, 1}, 205, []() { QuitApplication(); });
         footerButton("Close", RGBA{0.45, 0.47, 0.55, 1}, 370, [this]() { Close(); });
     }
@@ -11875,7 +11875,7 @@ int main(int argc, char* argv[]) {
             printf("%s\n", file.empty() ? ("failed: " + problem).c_str() : file.c_str());
             return file.empty() ? 1 : 0;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("hdesktop %s (Wayland)\n", APP_LOCAL_VERSION);
+            printf("hDesktop %s (Wayland)\n", APP_LOCAL_VERSION);
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             PrintUsage(argv[0]);

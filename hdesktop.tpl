@@ -1,8 +1,8 @@
 name			$(GUI_TARGET)
 version			$(VERSION)-$(REVISION)
 architecture	$(ARCH)
-summary 		"hdesktop"
-description 	"hdesktop - SDL2 OpenGL Hyrbid Desktop Manager"
+summary 		"hDesktop"
+description 	"hDesktop - SDL2 OpenGL Hyrbid Desktop Manager"
 packager		"ablyss <hdesktop@epluribusunix.net>"
 vendor			"epluribusunix.net Project"
 licenses {
