@@ -614,6 +614,10 @@ struct TaskbarItem {
     // (0: there is none, the icon is Wine's)
     time_t savedIconTime = 0;
 
+    // The app's name for a custom icon (empty: it has none to go by), and the stamp of the one it shows (0: its own)
+    std::string iconKey;
+    uint32 iconStamp = 0;
+
     // Docked to hDesktop: the DockedApp this entry stands for (empty: none); notRunning: only its dimmed icon is there
     // (teamId is then a negative number of its own, no team's)
     std::string dockKey;
@@ -686,6 +690,65 @@ static void AddDockedApp(DockedApp app) {
         if (gDockedApps[i].Key() == app.Key()) return;
     app.placeholderId = static_cast<team_id>(-(100 + sSerial++));
     gDockedApps.push_back(app);
+}
+
+// The icons the user gave apps (a dock icon's "Edit Icon"): the picture itself, kept in the settings file under the app's
+// name there (DockedApp::Key(), as for a docked app). The stamp tells the dock that an icon it holds is out of date.
+struct CustomAppIcon {
+    std::vector<uint8> data;    // an HVIF icon, or an image file the translators know
+    uint32 stamp = 0;           // (not saved)
+};
+static std::map<std::string, CustomAppIcon> gAppIcons;     // guarded by gDockedLock
+
+static void SetAppIcon(const std::string& key, const std::vector<uint8>& data) {
+    static uint32 sStamp = 0;
+    BAutolock lock(gDockedLock);
+    if (data.empty()) {
+        gAppIcons.erase(key);
+        return;
+    }
+    CustomAppIcon& icon = gAppIcons[key];
+    icon.data = data;
+    icon.stamp = ++sStamp;
+}
+
+static uint32 AppIconStamp(const std::string& key) {
+    BAutolock lock(gDockedLock);
+    const auto found = gAppIcons.find(key);
+    return found == gAppIcons.end() ? 0 : found->second.stamp;
+}
+
+static std::vector<uint8> AppIconData(const std::string& key) {
+    BAutolock lock(gDockedLock);
+    const auto found = gAppIcons.find(key);
+    return found == gAppIcons.end() ? std::vector<uint8>() : found->second.data;
+}
+
+static void SaveAppIcons(BMessage& settings) {
+    BAutolock lock(gDockedLock);
+    for (const auto& icon : gAppIcons) {
+        BMessage entry;
+        entry.AddString("app", icon.first.c_str());
+        entry.AddData("picture", B_RAW_TYPE, icon.second.data.data(), icon.second.data.size(), false);
+        settings.AddMessage("app_icon", &entry);
+    }
+}
+
+static void LoadAppIcons(const BMessage& settings) {
+    {
+        BAutolock lock(gDockedLock);
+        gAppIcons.clear();
+    }
+    BMessage entry;
+    for (int32 i = 0; settings.FindMessage("app_icon", i, &entry) == B_OK; ++i) {
+        const char* app = nullptr;
+        const void* data = nullptr;
+        ssize_t size = 0;
+        if (entry.FindString("app", &app) != B_OK || entry.FindData("picture", B_RAW_TYPE, &data, &size) != B_OK || size <= 0)
+            continue;
+        const uint8* bytes = static_cast<const uint8*>(data);
+        SetAppIcon(app, std::vector<uint8>(bytes, bytes + size));
+    }
 }
 
 static void SaveDockedApps(BMessage& settings) {
@@ -887,6 +950,8 @@ struct DockRequest {
     DockedApp app;       // add
     std::string key;     // remove
     std::string separator;   // a separator to put in or take away (see gSeparatorsOff)
+    std::string iconKey;     // an app's icon to change (see gAppIcons) ...
+    std::vector<uint8> icon; // ... to this picture; empty: back to its own
 };
 
 struct DesktopIconItem {
@@ -4305,13 +4370,10 @@ static std::string CustomIconPath(int which) {
     return path.Path();
 }
 
-// A picture from a file: an HVIF icon (as Icon-O-Matic exports one), or an image the translators know, at size x size.
-static BBitmap* BitmapFromIconFile(const char* path, int size) {
-    BFile file(path, B_READ_ONLY);
-    off_t length = 0;
-    if (file.InitCheck() != B_OK || file.GetSize(&length) != B_OK || length < 4 || length > 8 * 1024 * 1024) return nullptr;
-    std::vector<uint8> data(static_cast<size_t>(length));
-    if (file.Read(data.data(), data.size()) != static_cast<ssize_t>(data.size())) return nullptr;
+// A picture from the bytes of a file: an HVIF icon (as Icon-O-Matic exports one), or an image the translators know, at
+// size x size.
+static BBitmap* BitmapFromIconData(const std::vector<uint8>& data, int size) {
+    if (data.size() < 4) return nullptr;
     BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
     if (bitmap->InitCheck() != B_OK) {
         delete bitmap;
@@ -4322,7 +4384,8 @@ static BBitmap* BitmapFromIconFile(const char* path, int size) {
         delete bitmap;
         return nullptr;
     }
-    BBitmap* image = BTranslationUtils::GetBitmapFile(path);
+    BMemoryIO stream(data.data(), data.size());
+    BBitmap* image = BTranslationUtils::GetBitmap(&stream);
     if (image == nullptr || (image->ColorSpace() != B_RGBA32 && image->ColorSpace() != B_RGB32)) {
         delete image;
         delete bitmap;
@@ -4357,6 +4420,15 @@ static BBitmap* BitmapFromIconFile(const char* path, int size) {
     return bitmap;
 }
 
+static BBitmap* BitmapFromIconFile(const char* path, int size) {
+    BFile file(path, B_READ_ONLY);
+    off_t length = 0;
+    if (file.InitCheck() != B_OK || file.GetSize(&length) != B_OK || length < 4 || length > 8 * 1024 * 1024) return nullptr;
+    std::vector<uint8> data(static_cast<size_t>(length));
+    if (file.Read(data.data(), data.size()) != static_cast<ssize_t>(data.size())) return nullptr;
+    return BitmapFromIconData(data, size);
+}
+
 // The icon as the dock shows it now, for the settings window.
 static BBitmap* DockIconBitmap(int which, int size) {
     BBitmap* bitmap = BitmapFromIconFile(CustomIconPath(which).c_str(), size);
@@ -4377,11 +4449,11 @@ static BBitmap* DockIconBitmap(int which, int size) {
     return bitmap;
 }
 
-// Keeps a copy of the picture of the chosen file: the file itself if it is an icon or an image, else the icon the file has.
-static status_t SetCustomIcon(int which, const entry_ref& ref) {
+// The picture of a chosen file: the file's own bytes if it is an icon or an image, else the icon the file has.
+static status_t PictureOfFile(const entry_ref& ref, std::vector<uint8>& data) {
     BPath source(&ref);
     if (source.InitCheck() != B_OK) return source.InitCheck();
-    std::vector<uint8> data;
+    data.clear();
     BBitmap* picture = BitmapFromIconFile(source.Path(), 64);
     if (picture != nullptr) {
         delete picture;
@@ -4407,9 +4479,172 @@ static status_t SetCustomIcon(int which, const entry_ref& ref) {
         free(icon);
         if (data.empty()) return B_BAD_TYPE;
     }
+    return B_OK;
+}
+
+static status_t SetCustomIcon(int which, const entry_ref& ref) {
+    std::vector<uint8> data;
+    const status_t read = PictureOfFile(ref, data);
+    if (read != B_OK) return read;
     BFile out(CustomIconPath(which).c_str(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
     if (out.InitCheck() != B_OK) return out.InitCheck();
     return out.Write(data.data(), data.size()) == static_cast<ssize_t>(data.size()) ? B_OK : B_IO_ERROR;
+}
+
+// =========================================================================
+// "EDIT ICON": THE ICON OF ONE APP IN THE DOCK
+// =========================================================================
+class EditIconWindow;
+static BMessenger gEditIconWindow;
+
+// What the window needs to know of the app.
+struct EditIconApp {
+    std::string key, name;
+    std::string path;       // its program, whose icon is its own one
+    std::string wineIcon;   // a Windows program: the file with its own icon, as Wine saved it
+};
+
+class EditIconView : public BView {
+public:
+    EditIconView(BRect frame, const EditIconApp& app) : BView(frame, "edit_icon", B_FOLLOW_ALL, B_WILL_DRAW), fApp(app) {
+        SetViewColor(rgb_color{24, 24, 28, 255});
+        const float width = frame.Width();
+        fChoose = new BButton(BRect(110.0f, 48.0f, width - 15.0f, 72.0f), "choose", "Choose Icon" B_UTF8_ELLIPSIS,
+            new BMessage('eich'));
+        fChoose->SetToolTip("Choose an HVIF icon, an image, or any file whose icon you want.");
+        fRestore = new BButton(BRect(110.0f, 80.0f, width - 15.0f, 104.0f), "restore", "Restore Original",
+            new BMessage('eirs'));
+        BButton* close = new BButton(BRect(width - 95.0f, 122.0f, width - 15.0f, 146.0f), "close", "Close",
+            new BMessage(B_QUIT_REQUESTED));
+        AddChild(fChoose);
+        AddChild(fRestore);
+        AddChild(close);
+        fPicture = AppIconData(fApp.key);
+        fRestore->SetEnabled(!fPicture.empty());
+    }
+
+    ~EditIconView() override { delete fPanel; }
+
+    void AttachedToWindow() override {
+        fChoose->SetTarget(this);
+        fRestore->SetTarget(this);
+        if (BButton* close = dynamic_cast<BButton*>(FindView("close"))) close->SetTarget(Window());
+    }
+
+    void Draw(BRect) override {
+        SetHighColor(rgb_color{220, 225, 235, 255});
+        SetLowColor(ViewColor());
+        BFont bold(be_bold_font);
+        bold.SetSize(13.0f);
+        SetFont(&bold);
+        BString name(fApp.name.c_str());
+        bold.TruncateString(&name, B_TRUNCATE_END, Bounds().Width() - 30.0f);
+        DrawString(name.String(), BPoint(15.0f, 28.0f));
+        BBitmap* icon = Picture(64);
+        if (icon != nullptr) {
+            SetDrawingMode(B_OP_ALPHA);
+            SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+            DrawBitmap(icon, BRect(24.0f, 46.0f, 87.0f, 109.0f));
+            SetDrawingMode(B_OP_COPY);
+            delete icon;
+        }
+    }
+
+    void MessageReceived(BMessage* message) override {
+        if (message->what == 'eich') {
+            delete fPanel;
+            BMessenger self(this);
+            fPanel = new BFilePanel(B_OPEN_PANEL, &self, nullptr, B_FILE_NODE, false, new BMessage('eifp'));
+            if (fPanel->Window()->Lock()) {
+                BString title;
+                title.SetToFormat("Choose an icon for %s", fApp.name.c_str());
+                fPanel->Window()->SetTitle(title.String());
+                fPanel->Window()->Unlock();
+            }
+            fPanel->Show();
+        } else if (message->what == 'eifp') {
+            entry_ref ref;
+            std::vector<uint8> data;
+            if (message->FindRef("refs", &ref) != B_OK) return;
+            if (PictureOfFile(ref, data) != B_OK) {
+                BAlert* alert = new BAlert("hDesktop", "No icon could be read from that file. Choose an HVIF icon (as "
+                    "Icon-O-Matic exports it), an image, or a file that has an icon of its own.", "OK", nullptr, nullptr,
+                    B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+                alert->Go(nullptr);
+                return;
+            }
+            Apply(data);
+        } else if (message->what == 'eirs') {
+            Apply(std::vector<uint8>());
+        } else {
+            BView::MessageReceived(message);
+        }
+    }
+
+private:
+    // The icon as the dock shows it: the chosen one, else the app's own.
+    BBitmap* Picture(int size) {
+        if (!fPicture.empty()) return BitmapFromIconData(fPicture, size);
+        if (!fApp.wineIcon.empty()) {
+            // Wine's saved picture: "WICN", width, height, then the pixels
+            std::ifstream in(fApp.wineIcon.c_str(), std::ios::binary);
+            char magic[4];
+            int32 dims[2] = { 0, 0 };
+            if (in.read(magic, 4) && memcmp(magic, "WICN", 4) == 0 && in.read(reinterpret_cast<char*>(dims), 8)
+                && dims[0] > 0 && dims[1] > 0 && dims[0] <= 512 && dims[1] <= 512) {
+                BBitmap* bitmap = new BBitmap(BRect(0, 0, dims[0] - 1, dims[1] - 1), B_RGBA32);
+                for (int32 y = 0; y < dims[1]; ++y)
+                    in.read(static_cast<char*>(bitmap->Bits()) + y * bitmap->BytesPerRow(), dims[0] * 4);
+                if (in) return bitmap;
+                delete bitmap;
+            }
+        }
+        entry_ref ref;
+        BEntry entry(fApp.path.c_str(), true);
+        if (entry.GetRef(&ref) != B_OK) return nullptr;
+        BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+        if (BNodeInfo::GetTrackerIcon(&ref, bitmap, static_cast<icon_size>(size)) != B_OK) {
+            delete bitmap;
+            return nullptr;
+        }
+        return bitmap;
+    }
+
+    // Shows it here and hands it to the dock's main loop, which keeps it and draws it.
+    void Apply(const std::vector<uint8>& data) {
+        fPicture = data;
+        fRestore->SetEnabled(!data.empty());
+        Invalidate();
+        DockRequest* request = new DockRequest();
+        request->iconKey = fApp.key;
+        request->icon = data;
+        SDL_Event event;
+        SDL_zero(event);
+        event.type = SDL_EVENT_WALLPAPER_CHANGED;
+        event.user.code = 5;
+        event.user.data1 = request;
+        if (SDL_PushEvent(&event) != 1) delete request;
+    }
+
+    EditIconApp fApp;
+    std::vector<uint8> fPicture;
+    BButton* fChoose;
+    BButton* fRestore;
+    BFilePanel* fPanel = nullptr;
+};
+
+// One such window at a time.
+static void ShowEditIconWindow(const EditIconApp& app) {
+    if (gEditIconWindow.IsValid()) gEditIconWindow.SendMessage(B_QUIT_REQUESTED);
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const float width = 320.0f, height = 160.0f;
+    const float left = std::floor(screen.left + (screen.Width() - width) / 2.0f);
+    const float top = std::floor(screen.top + (screen.Height() - height) / 2.0f);
+    BWindow* window = new BWindow(BRect(left, top, left + width, top + height), "Edit Icon", B_TITLED_WINDOW,
+        B_NOT_ZOOMABLE | B_NOT_RESIZABLE);
+    window->AddChild(new EditIconView(window->Bounds(), app));
+    gEditIconWindow = BMessenger(window);
+    window->Show();
 }
 
 // Tells the dock's main loop that one of the two icons has changed.
@@ -10183,7 +10418,15 @@ public:
         uint8* dst = static_cast<uint8*>(fBitmap->Bits());
         for (int y = 0; y < height; ++y)
             memcpy(dst + (size_t)y * bpr, bgra + (size_t)y * width * 4, (size_t)width * 4);
-        Invalidate();
+        // Drawn straight away, not by asking for an update: app_server clears a see-through window's area before an update,
+        // and the compositor can show it cleared, which was the whole dock blinking (while the pointer moved over it fast
+        // and its popups came and went, most of all). One drawing replaces the whole picture.
+        if (Window() != nullptr && !Window()->IsHidden()) {
+            Draw(Bounds());
+            Sync();     // (the bitmap is written again for the next frame: app_server has to have read this one)
+        } else {
+            Invalidate();
+        }
     }
 
     void Draw(BRect) override {
@@ -11676,6 +11919,7 @@ void SyncDockWithRunningDeskbarApps() {
                 running.signature = appSignature;
                 running.path = StableAppPath(path.Path());
                 bool known = !IsWineSignature(appSignature) || ReadWineLaunch(id, running);
+                if (known) openApp.iconKey = running.Key();
                 BAutolock dockedLock(gDockedLock);
                 for (const auto& docked : gDockedApps) {
                     if (!known) break;
@@ -11688,6 +11932,7 @@ void SyncDockWithRunningDeskbarApps() {
                         if (other.dockKey == docked.Key()) taken = true;
                     if (!taken) {
                         openApp.dockKey = docked.Key();
+                        openApp.iconKey = openApp.dockKey;
                         if (docked.wine) openApp.title = docked.name;
                     }
                     break;
@@ -11695,15 +11940,23 @@ void SyncDockWithRunningDeskbarApps() {
             }
 
             // --- TEXTURE CACHING (REUSE INSTEAD OF RELOAD) ---
+            openApp.iconStamp = openApp.iconKey.empty() ? 0 : AppIconStamp(openApp.iconKey);
             bool reusedTexture = false;
             for (const auto& oldWin : oldTaskbarWindows) {
-                if (IsSameDockEntry(oldWin, openApp) && oldWin.icon.id > 0) {
+                if (IsSameDockEntry(oldWin, openApp) && oldWin.icon.id > 0 && oldWin.iconStamp == openApp.iconStamp) {
                     openApp.icon = oldWin.icon;
                     reusedTexture = true;
                     break;
                 }
             }
-            if (IsWineSignature(appSignature)) {
+            if (openApp.iconStamp != 0 && !reusedTexture) {
+                const HaikuTexture chosen = LoadAppIconTexture(openApp.iconKey);
+                if (chosen.id != 0) {
+                    openApp.icon = chosen;
+                    reusedTexture = true;
+                }
+            }
+            if (openApp.iconStamp == 0 && IsWineSignature(appSignature)) {
                 // A Windows program's own icon, which Wine saves for its team; it may come, or change, after the entry
                 struct stat saved;
                 const std::string file = SavedWineIconPath(id);
@@ -11941,8 +12194,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         waiting.isMinimized = true;
         waiting.hasVisibleWindows = false;
         waiting.icon = HaikuTexture();
+        waiting.iconKey = key;
+        waiting.iconStamp = AppIconStamp(key);
         for (const auto& old : oldItems)
-            if (old.dockKey == key && old.icon.id > 0) { waiting.icon = old.icon; break; }
+            if (old.dockKey == key && old.icon.id > 0 && old.iconStamp == waiting.iconStamp) { waiting.icon = old.icon; break; }
+        if (waiting.icon.id == 0 && waiting.iconStamp != 0) waiting.icon = LoadAppIconTexture(key);
         if (waiting.icon.id == 0 && !docked.wineIcon.empty()) waiting.icon = LoadSavedWineIcon(docked.wineIcon);
         if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode(docked.path.c_str(), 128);
         if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
@@ -16616,6 +16872,14 @@ private:
         return texture;
     }
 
+    // The icon the user gave an app, as a texture; an empty one when there is none.
+    HaikuTexture LoadAppIconTexture(const std::string& key) {
+        BBitmap* bitmap = BitmapFromIconData(AppIconData(key), 128);
+        HaikuTexture texture = TextureFromBitmap(bitmap, 128);
+        delete bitmap;
+        return texture;
+    }
+
     HaikuTexture LoadLeafTexture() {
         HaikuTexture custom = LoadChosenIconTexture(kDockIconLeaf, 128);
         return custom.id != 0 ? custom : LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
@@ -16627,6 +16891,8 @@ private:
         std::string label;
         DockRequest* request;   // null: the item cannot be chosen
         float x, centerY;
+        bool offerEdit = false;  // an app's menu: "Edit Icon" too
+        EditIconApp edit;        // (an empty key: this app's icon cannot be changed)
     };
 
     static int32 DockMenuThread(void* data) {
@@ -16635,12 +16901,20 @@ private:
         BMenuItem* item = new BMenuItem(args->label.c_str(), new BMessage('dock'));
         item->SetEnabled(args->request != nullptr);
         menu->AddItem(item);
+        if (args->offerEdit) {
+            BMenuItem* edit = new BMenuItem("Edit Icon", new BMessage('edic'));
+            edit->SetEnabled(!args->edit.key.empty());
+            menu->AddItem(edit);
+        }
         BPoint where(std::max(5.0f, args->x), args->centerY);
         PillDockAnchor(menu, args->centerY, &where);
         BMenuItem* chosen = menu->Go(where, false, false);
         args->engine->fLastTrackerMenuCloseTime = SDL_GetTicks();
         args->engine->fTrackerMenuIsActive = false;
-        if (chosen != nullptr && args->request != nullptr) {
+        if (chosen != nullptr && chosen->Message() != nullptr && chosen->Message()->what == 'edic') {
+            ShowEditIconWindow(args->edit);
+            delete args->request;
+        } else if (chosen != nullptr && args->request != nullptr) {
             SDL_Event event;
             SDL_zero(event);
             event.type = SDL_EVENT_WALLPAPER_CHANGED;
@@ -16665,12 +16939,16 @@ private:
         DockMenuArgs* args = new DockMenuArgs();
         args->engine = this;
         args->request = nullptr;
+        args->offerEdit = true;
         if (!item.dockKey.empty()) {
             std::string name = item.title;
             {
                 BAutolock lock(gDockedLock);
-                for (const auto& docked : gDockedApps)
-                    if (docked.Key() == item.dockKey) name = docked.name;
+                for (const auto& docked : gDockedApps) {
+                    if (docked.Key() != item.dockKey) continue;
+                    name = docked.name;
+                    args->edit = { item.dockKey, docked.name, docked.path, docked.wine ? docked.wineIcon : std::string() };
+                }
             }
             args->label = "Remove " + name + " from hDesktop?";
             args->request = new DockRequest();
@@ -16721,6 +16999,8 @@ private:
                 }
             }
             if (known) {
+                args->edit = { app.Key(), app.name, app.path,
+                    app.wine ? SavedWineIconPath(item.teamId) : std::string() };
                 args->label = "Dock " + app.name + " to hDesktop?";
                 args->request = new DockRequest();
                 args->request->add = true;
@@ -16863,6 +17143,13 @@ private:
 public:
     void ApplyDockRequest(DockRequest* request) {
         if (request == nullptr) return;
+        if (!request->iconKey.empty()) {
+            SetAppIcon(request->iconKey, request->icon);
+            delete request;
+            SaveConfiguration();
+            SyncDockWithRunningDeskbarApps();
+            return;
+        }
         if (!request->separator.empty()) {
             {
                 BAutolock lock(gDockedLock);
@@ -17290,6 +17577,7 @@ void SaveConfiguration() {
             }
 
             SaveDockedApps(settingsMsg);
+            SaveAppIcons(settingsMsg);
 
             ssize_t size = settingsMsg.FlattenedSize();
             char* buffer = new(std::nothrow) char[size];
@@ -17395,6 +17683,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("effect_close_explode", &valBool) == B_OK) fEffectCloseExplodeEnabled = valBool;
 
                 LoadDockedApps(settingsMsg);
+                LoadAppIcons(settingsMsg);
 
                 // Load favorite paths
                 const char* favPath;
