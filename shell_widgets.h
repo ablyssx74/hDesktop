@@ -26,6 +26,9 @@ static bool NativeCpu() {
 static bool NativeSwitcher() {
     return WidgetOn(kWidgetWorkspaces) && (gThemeWidgets[gTheme] & kWidgetWorkspacesOwn) == 0;
 }
+static bool NativeWorldView() {     // (the QNX themes' World View, from the same kind of drop-down)
+    return IsQnxTheme(gTheme) && (gThemeWidgets[gTheme] & kWidgetWorkspacesOwn) == 0;
+}
 
 // The switcher's menu has "Remove replicant": the theme then shows hDesktop's own, as the dock does.
 static filter_result ThemeWorkspacesRemoveFilter(BMessage*, BHandler**, BMessageFilter*) {
@@ -36,6 +39,29 @@ static filter_result ThemeWorkspacesRemoveFilter(BMessage*, BHandler**, BMessage
 
 class ShellWidgets {
 public:
+    // Puts one of the system's views at its place in the taskbar (or the shelf), or takes it away (no place). At another place it is made
+    // anew: app_server draws only a newly uncovered edge of a workspaces view that changes.
+    // True when it made one.
+    static bool Host(BView* parent, BView*& child, BRect place, bool switcher) {
+        if (child != nullptr && (!place.IsValid() || child->Frame() != place)) {
+            child->RemoveSelf();
+            delete child;
+            child = nullptr;
+        }
+        if (child != nullptr || !place.IsValid()) return false;
+        const BRect bounds = place.OffsetToCopy(B_ORIGIN);
+        child = switcher ? MakeSystemWorkspacesView(bounds) : MakeProcessControllerView(bounds);
+        if (child == nullptr) {
+            gProcessControllerMissing = true;     // (hDesktop's own graph shows then)
+            return false;
+        }
+        child->SetResizingMode(B_FOLLOW_NONE);
+        child->MoveTo(place.LeftTop());
+        child->ResizeTo(place.Width(), place.Height());
+        parent->AddChild(child);
+        return true;
+    }
+
     // Asked twice a second: the processors' load, and each program's.
     void Sample(const std::vector<team_id>& teams) {
         const bigtime_t now = system_time();
@@ -131,7 +157,7 @@ public:
         // (never while a button is held: a window may be being dragged from workspace to workspace in the switcher)
         if (buttons == 0) {
             Host(view, fCpuView, NativeCpu() ? fCpuPlace : BRect(), false);
-            Host(view, fSwitcherView, NativeSwitcher() ? fSwitcherPlace : BRect(), true);
+            if (Host(view, fSwitcherView, NativeSwitcher() ? fSwitcherPlace : BRect(), true)) fPatched = 0;
         }
         // the bar is left out of the system's switcher, as the dock is of the one in its tray
         if (fSwitcherView != nullptr && system_time() - fPatched > 200000) {
@@ -287,28 +313,6 @@ private:
         v->DrawBitmap(&picture, fEyes.LeftTop());
         v->SetDrawingMode(B_OP_COPY);
         v->Sync();
-    }
-
-    // Puts one of the system's views at its place in the taskbar, or takes it away (no place). At another place it is made
-    // anew: app_server draws only a newly uncovered edge of a workspaces view that changes.
-    void Host(BView* parent, BView*& child, BRect place, bool switcher) {
-        if (child != nullptr && (!place.IsValid() || child->Frame() != place)) {
-            child->RemoveSelf();
-            delete child;
-            child = nullptr;
-        }
-        if (child != nullptr || !place.IsValid()) return;
-        const BRect bounds = place.OffsetToCopy(B_ORIGIN);
-        child = switcher ? MakeSystemWorkspacesView(bounds) : MakeProcessControllerView(bounds);
-        if (child == nullptr) {
-            gProcessControllerMissing = true;     // (hDesktop's own graph shows then)
-            return;
-        }
-        child->SetResizingMode(B_FOLLOW_NONE);
-        child->MoveTo(place.LeftTop());
-        child->ResizeTo(place.Width(), place.Height());
-        parent->AddChild(child);
-        if (switcher) fPatched = 0;
     }
 
     // as wide as the dock makes them in its tray, for their height there of 16

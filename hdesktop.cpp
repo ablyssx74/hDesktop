@@ -721,6 +721,25 @@ static std::string LowerCase(std::string text) {
     return text;
 }
 
+// Summit with the GPU: the summit_gpu package's "Summit GPU" starts the same browser with what its GPU drawing needs, and
+// the running program is just Summit to the system, so a docked Summit would start without it. While that package is
+// installed, "Summit GPU" stands in for Summit wherever hDesktop lists or starts programs.
+static const char* const kSummitPath = "/boot/system/apps/Summit";
+static const char* const kSummitGpuPath = "/boot/system/apps/Summit GPU";
+static const char* const kSummitGpuName = "Summit GPU";
+static const char* const kSummitSignature = "application/x-vnd.Kunanyi-Summit";
+
+static bool IsReplacedProgram(const std::string& path) {
+    BEntry entry(path.c_str(), true);        // (a link, as in the Deskbar menu, stands for its program)
+    BPath at;
+    return entry.InitCheck() == B_OK && entry.GetPath(&at) == B_OK && strcmp(at.Path(), kSummitPath) == 0
+        && BEntry(kSummitGpuPath).Exists();
+}
+
+static std::string PreferredProgram(const std::string& path) {
+    return IsReplacedProgram(path) ? std::string(kSummitGpuPath) : path;
+}
+
 struct DockedApp {
     std::string name;                  // in the menu, and the icon's title
     std::string path;                  // a native program's file; for a Windows program, the Wine that ran it
@@ -740,6 +759,11 @@ struct DockedApp {
 };
 
 static std::vector<DockedApp> gDockedApps;
+
+// A docked app's name as it is shown.
+static std::string DockedLabel(const DockedApp& app) {
+    return !app.wine && IsReplacedProgram(app.path) ? std::string(kSummitGpuName) : app.name;
+}
 static BLocker gDockedLock("hDesktop docked apps");
 
 static void AddDockedApp(DockedApp app) {
@@ -983,8 +1007,14 @@ static void LaunchDockedApp(const DockedApp& app) {
     } else {
         std::vector<const char*> argv;
         for (size_t i = 0; i < app.args.size(); ++i) argv.push_back(app.args[i].c_str());
+        const std::string path = PreferredProgram(app.path);
+        // (a running Summit is only brought forward: its stand-in would start another)
+        if (path != app.path && argv.empty()) {
+            const team_id running = be_roster->TeamFor(kSummitSignature);
+            if (running >= 0 && be_roster->ActivateApp(running) == B_OK) return;
+        }
         entry_ref ref;
-        BEntry entry(app.path.c_str(), true);
+        BEntry entry(path.c_str(), true);
         if (entry.Exists() && entry.GetRef(&ref) == B_OK) {
             result = argv.empty() ? be_roster->Launch(&ref)
                 : be_roster->Launch(&ref, static_cast<int>(argv.size()), argv.data());
@@ -5101,6 +5131,7 @@ private:
     BFilePanel* fIconPanel = nullptr;
     BMenuField* fMediaField = nullptr;
     BMenuField* fThemeStyleField[2] = { nullptr, nullptr };   // the theme's CPU indicator and workspace switcher: whose
+    BMenuField* fWorldViewField = nullptr;                     // the QNX themes' World View: whose
     HelpBadge* fThemeHelp = nullptr;
     BFilePanel* fMediaPanel = nullptr;
 
@@ -5136,6 +5167,15 @@ private:
             for (int32 i = 0; pane != nullptr && i < pane->CountChildren(); ++i) {
                 PillMenuFieldOverlay* overlay = dynamic_cast<PillMenuFieldOverlay*>(pane->ChildAt(i));
                 if (overlay != nullptr && overlay->Frame() == field->Frame()) set(overlay, taskbar);
+            }
+        }
+        {
+            BMenuItem* item = fWorldViewField->Menu()->ItemAt((gThemeWidgets[theme] & kWidgetWorkspacesOwn) != 0 ? 1 : 0);
+            if (item != nullptr) item->SetMarked(true);
+            set(fWorldViewField, IsQnxTheme(theme));
+            for (int32 i = 0; pane != nullptr && i < pane->CountChildren(); ++i) {
+                PillMenuFieldOverlay* overlay = dynamic_cast<PillMenuFieldOverlay*>(pane->ChildAt(i));
+                if (overlay != nullptr && overlay->Frame() == fWorldViewField->Frame()) set(overlay, IsQnxTheme(theme));
             }
         }
         if (pane != nullptr) pane->Invalidate();
@@ -5242,6 +5282,22 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             fThemeStyleField[which]->SetViewColor(B_TRANSPARENT_COLOR);
             AddChild(fThemeStyleField[which]);
             AddChild(new PillMenuFieldOverlay(fThemeStyleField[which]));
+        }
+
+        {   // the QNX themes' World View: the system's switcher, or the theme's own
+            BPopUpMenu* menu = new BPopUpMenu("theme_world_view_menu");
+            for (int own = 0; own < 2; ++own) {
+                BMessage* choice = new BMessage('twds');
+                choice->AddInt32("which", 1);
+                choice->AddBool("own", own != 0);
+                menu->AddItem(new BMenuItem(own != 0 ? "QNX style" : "Workspaces (system tray)", choice));
+            }
+            menu->ItemAt(0)->SetMarked(true);
+            fWorldViewField = new BMenuField(BRect(150.0f, 840.0f, frame.Width() - 100.0f, 865.0f),
+                "theme_world_view_field", nullptr, menu);
+            fWorldViewField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fWorldViewField);
+            AddChild(new PillMenuFieldOverlay(fWorldViewField));
         }
 
         fHideDeskbarCheckbox = new BCheckBox(BRect(35.0f, 610.0f, 55.0f, 626.0f), "hide_deskbar_cb", nullptr,
@@ -5784,6 +5840,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             put(fThemeWidgetCheckbox[i], 5, i % 2 == 0 ? 145.0f : 342.0f, 51.0f + (i / 2) * 24.0f);
         putField(fThemeStyleField[0], 5, 312.0f, 46.0f);
         putField(fThemeStyleField[1], 5, 312.0f, 78.0f);
+        putField(fWorldViewField, 5, 145.0f, 134.0f);
         ShowQnxOptions(gTheme);
 
         for (int t = 1; t < kConfigTabCount; ++t) fPane[t]->Hide();
@@ -5850,7 +5907,10 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case 5:
                 text("Theme:", 35.0f, 29.0f);
                 text("Hide the Deskbar", 369.0f, 29.0f);
-                if (IsQnxTheme(gTheme)) text("CD Player app:", 35.0f, 65.0f);
+                if (IsQnxTheme(gTheme)) {
+                    text("CD Player app:", 35.0f, 65.0f);
+                    text("World View:", 35.0f, 151.0f);
+                }
                 if (IsShellTheme(gTheme)) {
                     static const char* const names[kWidgetCount] = { "CPU Indicator", "Eyeballs", "Workspace Switcher",
                         "App CPU Overlays", "Title Overlays" };
@@ -6103,6 +6163,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fThemeField->Menu()->SetTargetForItems(this);
         fMediaField->Menu()->SetTargetForItems(this);
         for (BMenuField* field : fThemeStyleField) field->Menu()->SetTargetForItems(this);
+        fWorldViewField->Menu()->SetTargetForItems(this);
         fTextOverlaysCheckbox->SetTarget(this);
         fTextOverlaysSDLCheckbox->SetTarget(this);
         fThumbnailsCheckbox->SetTarget(this);
@@ -7048,7 +7109,9 @@ static void ForEachProgram(Add add) {
 	                }
 	            }
 	            else {
-	                // Top level system preferences and apps
+	                // Top level system preferences and apps (but one that another stands in for)
+	                BPath at;
+	                if (entry.GetPath(&at) == B_OK && IsReplacedProgram(at.Path())) continue;
 	                add(entry, static_cast<const char*>(nullptr), static_cast<BEntry*>(nullptr));
 	            }
 	        }
@@ -11241,7 +11304,7 @@ static std::vector<WorkspaceContents> gWorkspaceContents;
 static BRect gWorkspaceDockFrame, gWorkspaceScreenFrame;
 static uint32 gWorkspaceColumns = 0, gWorkspaceRows = 0;
 
-static void ReadWorkspaceContents(const BRect& dock) {
+static void ReadWorkspaceContents(const BRect& dock, const BRect& second = BRect()) {
     gWorkspaceContents.clear();
     gWorkspaceDockFrame = dock;
     gWorkspaceColumns = gWorkspaceRows = 0;
@@ -11254,6 +11317,7 @@ static void ReadWorkspaceContents(const BRect& dock) {
         WorkspaceContents contents;
         contents.color = screen.DesktopColor(i);
         if (dock.IsValid()) contents.covered.push_back(dock);
+        if (second.IsValid()) contents.covered.push_back(second);
         int32* tokens = nullptr;
         int32 count = 0;
         BPrivate::get_window_order(i, &tokens, &count);
@@ -11263,7 +11327,7 @@ static void ReadWorkspaceContents(const BRect& dock) {
             const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
             const bool shown = info->feel != 1024 && !info->is_mini && info->show_hide_level <= 0;
             // (the dock's own windows: its window, and those it holds over it)
-            const bool ours = info->team == own && dock.Contains(frame);
+            const bool ours = info->team == own && (dock.Contains(frame) || second.Contains(frame));
             // (the Deskbar's own window, hidden in a corner or in full view)
             const bool bar = info->team == deskbar && strcmp(info->name, "Deskbar") == 0;
             if (shown && bar) contents.covered.push_back(frame);
@@ -11490,6 +11554,32 @@ static int32 ClearWindowThread(void* data) {
     }
     delete request;
     return 0;
+}
+
+// The part of the screen hDesktop's own bars leave free for a maximized window: all of it, but for a theme's taskbar (and
+// the QNX themes' shelf), or the dock while maximized windows are to stop at it.
+static BRect FreeScreenArea() {
+    BRect area = BScreen(B_MAIN_SCREEN_ID).Frame();
+    if (IsQnxTheme(gTheme)) {
+        area.bottom -= kQnxBarHeight + 2.0f;
+        area.right -= kQnxShelfWidth + 1.0f;
+    } else if (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) {
+        area.bottom -= (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f;
+    } else if (gKeepMaximizedClear && !autoHideEnabled) {
+        const float taken = std::ceil(15.0f + fBaseIconSize + 20.0f + 4.0f);
+        if (gDockLocation == kDockLocationTop) area.top += taken;
+        else area.bottom -= taken;
+    }
+    return area;
+}
+
+// Another program asks for that part ('hdwa', answered with its "area"): Wine does, before it maximizes a Windows program's
+// window, which cannot be made smaller from outside afterwards.
+static filter_result FreeScreenAreaFilter(BMessage* message, BHandler**, BMessageFilter*) {
+    BMessage reply(B_REPLY);
+    reply.AddRect("area", FreeScreenArea());
+    message->SendReply(&reply);
+    return B_SKIP_MESSAGE;
 }
 
 static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
@@ -12697,7 +12787,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         if (running) continue;
 
         TaskbarItem waiting;
-        waiting.title = docked.name;
+        waiting.title = DockedLabel(docked);
         waiting.signature = docked.signature;
         waiting.teamId = docked.placeholderId;
         waiting.windowIndex = 0;
@@ -17458,8 +17548,8 @@ private:
                 BAutolock lock(gDockedLock);
                 for (const auto& docked : gDockedApps) {
                     if (docked.Key() != item.dockKey) continue;
-                    name = docked.name;
-                    args->edit = { item.dockKey, docked.name, docked.path, docked.wine ? docked.wineIcon : std::string() };
+                    name = DockedLabel(docked);
+                    args->edit = { item.dockKey, name, docked.path, docked.wine ? docked.wineIcon : std::string() };
                 }
             }
             args->label = "Remove " + name + " from hDesktop?";
@@ -17513,7 +17603,7 @@ private:
             if (known) {
                 args->edit = { app.Key(), app.name, app.path,
                     app.wine ? SavedWineIconPath(item.teamId) : std::string() };
-                args->label = "Dock " + app.name + " to hDesktop?";
+                args->label = "Dock " + DockedLabel(app) + " to hDesktop?";
                 args->request = new DockRequest();
                 args->request->add = true;
                 args->request->app = app;
@@ -18254,7 +18344,7 @@ void LoadConfiguration() {
                 int32 i = 0;
                 gFavoritePaths.clear();
                 while (settingsMsg.FindString("favorite_path", i, &favPath) == B_OK) {
-                    gFavoritePaths.insert(favPath);
+                    gFavoritePaths.insert(PreferredProgram(favPath));
                     i++;
                 }
             }
@@ -18743,6 +18833,7 @@ int main(int argc, char* argv[]) {
     AvoidDeskbarEdge();
     WallpaperWatcher wallpaperWatcher;
     if (be_app != nullptr && be_app->Lock()) {
+        be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'hdwa', FreeScreenAreaFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkF', TrackerFadeFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkI', TrackerFadeFilter));
         be_app->Unlock();

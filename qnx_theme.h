@@ -370,10 +370,15 @@ public:
         if (get_system_info(&info) == B_OK) fCpus = info.cpu_count;
     }
 
+    ~ShelfView() override { delete fWorldRunner; }
+
     void AttachedToWindow() override {
         Window()->SetPulseRate(500000);
         ReadPrograms();
         Sample();
+        // (often: the system's workspace switcher is put in the World View, and kept clear of the shelf and the taskbar)
+        BMessage tick('qxwv');
+        fWorldRunner = new BMessageRunner(BMessenger(this), &tick, 100000);
     }
 
     void Pulse() override {
@@ -519,7 +524,9 @@ public:
     }
 
     void MessageReceived(BMessage* message) override {
-        if (message->what == B_MOUSE_WHEEL_CHANGED) {
+        if (message->what == 'qxwv') {
+            HostWorldView();
+        } else if (message->what == B_MOUSE_WHEEL_CHANGED) {
             float turn = 0;
             if (message->FindFloat("be:wheel_delta_y", &turn) == B_OK) {
                 const float most = std::max(0.0f, fContent - fListBottom);
@@ -661,7 +668,7 @@ private:
             }
             for (const DockedApp& app : docked) {
                 ShelfItem item;
-                item.label = app.name;
+                item.label = DockedLabel(app);
                 item.dockKey = app.Key();
                 item.icon = fIcons.OfApp(app.Key(), app.path, app.wineIcon);
                 pinned.items.push_back(item);
@@ -683,7 +690,9 @@ private:
                 while (folder.GetNextEntry(&entry) == B_OK) {
                     char name[B_FILE_NAME_LENGTH];
                     BPath at;
-                    if (entry.GetName(name) == B_OK && entry.GetPath(&at) == B_OK) found[name] = at.Path();
+                    if (entry.GetName(name) != B_OK || entry.GetPath(&at) != B_OK) continue;
+                    if (IsReplacedProgram(at.Path())) found[kSummitGpuName] = kSummitGpuPath;
+                    else found[name] = at.Path();
                 }
             }
             if (found.empty()) continue;
@@ -836,7 +845,14 @@ private:
         const float height = kHeaderHeight + (closed ? 0.0f : rows * cellHeight + 9.0f);
         float y = bottom - height + 1;
         y = Header(v, y, "World View", closed, true);
+        fWorldPlace = BRect();
         if (closed) return bottom - height;
+        // the system's switcher is a view of its own, put here by HostWorldView()
+        if (NativeWorldView()) {
+            fWorldPlace.Set(5, y + 4, 5 + columns * cellWidth - 1, y + 4 + rows * cellHeight - 1);
+            fMiniWindows.clear();
+            return bottom - height;
+        }
         const int32 current = current_workspace();
         fMiniWindows.clear();
         for (int32 i = 0; i < static_cast<int32>(columns * rows) && i < count_workspaces(); ++i) {
@@ -896,6 +912,26 @@ private:
         return bottom - height;
     }
 
+    void HostWorldView() {
+        BPoint where;
+        uint32 buttons = 0;
+        GetMouse(&where, &buttons, false);
+        // (never while a button is held: a window may be being dragged from workspace to workspace in it)
+        if (buttons == 0
+            && ShellWidgets::Host(this, fWorldView, NativeWorldView() ? fWorldPlace : BRect(), true)) fPatched = 0;
+        if (fWorldView != nullptr && system_time() - fPatched > 200000) {
+            fPatched = system_time();
+            const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+            const BRect bar(screen.left, screen.bottom - kBarHeight + 1, screen.right, screen.bottom);
+            ReadWorkspaceContents(Window()->Frame(), bar);
+            ApplyWorkspacePatches(fWorldView, fWorldView->Bounds());
+        }
+    }
+
+    BMessageRunner* fWorldRunner = nullptr;
+    BView* fWorldView = nullptr;       // the system's switcher, while it is chosen (a child, deleted with the shelf)
+    BRect fWorldPlace;
+    bigtime_t fPatched = 0;
     std::vector<MiniWindow> fMiniWindows;
     Drag fDrag;
     IconStore fIcons;
@@ -936,9 +972,10 @@ static std::vector<MenuEntry> FolderEntries(const std::string& path, IconStore& 
         item.label = name;
         BEntry target(at.Path(), true);
         if (target.IsDirectory()) item.folder = at.Path();
-        else item.program = at.Path();
+        else item.program = PreferredProgram(at.Path());
+        if (item.program == kSummitGpuPath) item.label = kSummitGpuName;
         item.icon = icons.OfFile(at.Path());
-        found[name] = item;
+        found[item.label] = item;
     }
     std::vector<MenuEntry> entries;
     for (const auto& item : found) entries.push_back(item.second);
@@ -1867,6 +1904,7 @@ static void QnxThemeStart() {
         const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);
         qnx::gShelf = new qnx::EdgeWindow(shelf, "hDesktop shelf");
         qnx::gShelf->AddChild(new qnx::ShelfView(shelf.OffsetToCopy(B_ORIGIN)));
+        qnx::gShelf->AddCommonFilter(new BMessageFilter('tgDb', qnx::ThemeWorkspacesRemoveFilter));
         qnx::gShelf->Show();
     }
     qnx::gTaskbar = new qnx::EdgeWindow(bar, "hDesktop taskbar");

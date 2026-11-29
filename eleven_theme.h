@@ -831,7 +831,7 @@ private:
         for (const DockedApp& app : docked) {
             Entry entry;
             entry.docked = app;
-            entry.name = app.name;
+            entry.name = DockedLabel(app);
             for (size_t i = 0; i < fTasks.size(); ++i) {
                 if (used[i] || fTasks[i].key != app.Key()) continue;
                 used[i] = true;
