@@ -953,6 +953,7 @@ public:
                 v->FillRect(BRect(2, y, b.right - 2, y + kMenuRow - 1));
             }
             Icon(v, entry.icon, BPoint(8, y + 2));
+            if (entry.command == 'qxrb' || entry.command == 'qxsd') PowerIcon(v, BPoint(16, y + 10), entry.command == 'qxrb');
             Text(v, entry.label.c_str(), 30, y + 14, b.right - 46, kText, lit ? kSelect : kPanel);
             if (!entry.folder.empty()) {
                 v->SetHighColor(kText);
@@ -960,6 +961,23 @@ public:
             }
             y += kMenuRow;
         }
+    }
+
+    // The pictures of Reboot (an arrow round a circle) and Shutdown (the power sign), 13 pixels about their middle.
+    static void PowerIcon(BView* v, BPoint middle, bool reboot) {
+        v->SetPenSize(2.0f);
+        v->SetDrawingMode(B_OP_OVER);
+        v->SetFlags(v->Flags() | B_SUBPIXEL_PRECISE);
+        v->SetHighColor(reboot ? rgb_color{ 40, 110, 200, 255 } : rgb_color{ 200, 44, 32, 255 });
+        if (reboot) {
+            v->StrokeArc(middle, 5.0f, 5.0f, 40.0f, 285.0f);
+            v->FillTriangle(middle + BPoint(2, -6), middle + BPoint(7, -5), middle + BPoint(3, 0));
+        } else {
+            v->StrokeArc(middle, 5.0f, 5.0f, 125.0f, 290.0f);
+            v->StrokeLine(middle + BPoint(0, -7), middle + BPoint(0, -1));
+        }
+        v->SetPenSize(1.0f);
+        v->SetDrawingMode(B_OP_COPY);
     }
 
     // The entry at a point of the view, -1: none.
@@ -1264,11 +1282,10 @@ public:
                 close.value = task.team;
                 close.icon = task.icon;
                 OpenMenu(std::vector<MenuEntry>(1, close), screen.x, Window()->Frame().top, BMessenger(this), &fIcons);
-            } else if (task.active) {
+            } else if (task.team == FrontmostUserWindowTeam()) {
                 do_minimize_team(BRect(), task.team, false);
             } else {
-                do_bring_to_front_team(BRect(), task.team, false);
-                be_roster->ActivateApp(task.team);
+                BringTaskForward(task.team);
             }
         }
     }
@@ -1279,6 +1296,8 @@ public:
             if (message->FindInt32("team", &team) == B_OK) BMessenger(nullptr, team).SendMessage(B_QUIT_REQUESTED);
         } else if (message->what == 'qxcf') {
             OpenSettingsWindow();
+        } else if (message->what == 'qxrb' || message->what == 'qxsd') {
+            AskToShutDown(message->what == 'qxrb');
         } else if (message->what == B_MOUSE_WHEEL_CHANGED) {
             float turn = 0;
             BPoint where;
@@ -1293,6 +1312,26 @@ public:
     }
 
 private:
+    // A program's windows to the front, the minimized ones of this workspace taken up again one by one (bringing the team
+    // forward alone leaves Tracker's where they are).
+    static void BringTaskForward(team_id team) {
+        const int32 workspace = current_workspace();
+        int32 count = 0;
+        int32* tokens = get_token_list(team, &count);
+        for (int32 i = 0; tokens != nullptr && i < count; ++i) {
+            client_window_info* window = get_window_info(tokens[i]);
+            if (window == nullptr) continue;
+            const bool minimized = window->is_mini && window->feel == B_NORMAL_WINDOW_FEEL
+                && (window->workspaces & (1 << workspace)) != 0;
+            const int32 token = window->server_token;
+            free(window);
+            if (minimized) do_window_action(token, B_BRING_TO_FRONT, BRect(), false);
+        }
+        free(tokens);
+        be_roster->ActivateApp(team);
+        do_bring_to_front_team(BRect(), team, false);
+    }
+
     struct Click { int32 id, buttons, wheel; BPoint at; };
 
     static void Forward(int32 id, int32 buttons, BPoint at, int32 wheel) {
@@ -1358,8 +1397,9 @@ private:
         std::vector<Task> tasks;
         BList teams;
         be_roster->GetAppList(&teams);
-        app_info active;
-        const team_id front = be_roster->GetActiveAppInfo(&active) == B_OK ? active.team : -1;
+        // (the program whose window is on top, not the active one: Tracker stays active with all its windows minimized,
+        // as the Desktop is its own)
+        const team_id front = FrontmostUserWindowTeam();
         for (int32 i = 0; i < teams.CountItems(); ++i) {
             const team_id team = static_cast<team_id>(reinterpret_cast<addr_t>(teams.ItemAt(i)));
             app_info info;
@@ -1406,7 +1446,15 @@ private:
         fTasks.swap(tasks);
     }
 
-    // The Launch menu: the Deskbar menu's folders and the settings.
+    // The system's own shutdown, which asks first: a menu entry is easily hit by mistake. (Started without forking this
+    // program, which draws with OpenGL.)
+    static void AskToShutDown(bool reboot) {
+        const char* arguments[] = { "/boot/system/bin/shutdown", "-a", reboot ? "-r" : nullptr, nullptr };
+        const thread_id thread = load_image(reboot ? 3 : 2, arguments, const_cast<const char**>(environ));
+        if (thread >= 0) resume_thread(thread);
+    }
+
+    // The Launch menu: the Deskbar menu's folders, the settings, and Reboot and Shutdown.
     void OpenLaunchMenu() {
         // (the click that has just closed the menu does not open it again)
         if (system_time() - gMenuClosed < 250000) return;
@@ -1434,6 +1482,15 @@ private:
         settings.command = 'qxcf';
         settings.icon = LaunchIcon();
         entries.push_back(settings);
+        entries.push_back(line);
+        MenuEntry reboot;
+        reboot.label = "Reboot";
+        reboot.command = 'qxrb';
+        entries.push_back(reboot);
+        MenuEntry shutdown;
+        shutdown.label = "Shutdown";
+        shutdown.command = 'qxsd';
+        entries.push_back(shutdown);
         const BRect bar = Window()->Frame();
         OpenMenu(entries, bar.left + fLaunch.left, bar.top, BMessenger(this), &fIcons);
     }
