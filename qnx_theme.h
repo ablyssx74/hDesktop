@@ -1,0 +1,1537 @@
+// The "QNX" theme: in place of the dock, the desktop of QNX Neutrino 6 (Photon): a shelf down the right edge of the
+// screen, with the programs in groups that open and close and its panels at the bottom (System Monitor, CD Player, World
+// View), and a taskbar along the bottom edge with the Launch button, a button for every program, the tray and the clock.
+//
+// This file is part of hdesktop.cpp (included there, once): it uses what that has for the dock (the docked apps, the
+// tray pictures and their clicks, the settings).
+#ifndef HDESKTOP_QNX_THEME_H
+#define HDESKTOP_QNX_THEME_H
+
+// Hidden, the Deskbar still leaves a window one pixel in size in its corner, a white dot: while it is to be hidden that goes
+// off the screen. (It comes back to the corner by itself if the Deskbar shows itself, and is put off the screen again.)
+static void QnxKeepDeskbarOutOfSight() {
+    BMessenger bar("application/x-vnd.Be-TSKB");
+    // (its window's own frame: BDeskbar::Frame() tells where its bar is, not how small the window has become)
+    BMessage ask(B_GET_PROPERTY), answer;
+    ask.AddSpecifier("Frame");
+    ask.AddSpecifier("Window", "Deskbar");
+    BRect frame;
+    if (bar.SendMessage(&ask, &answer, 200000, 200000) != B_OK || answer.FindRect("result", &frame) != B_OK
+        || frame.Width() > 2.0f || frame.Height() > 2.0f || frame.right < 0.0f) return;
+    BMessage move(B_SET_PROPERTY);
+    move.AddSpecifier("Frame");
+    move.AddSpecifier("Window", "Deskbar");
+    move.AddRect("data", BRect(-20.0f, -20.0f, -19.0f, -19.0f));
+    bar.SendMessage(&move);
+}
+
+// The Launch button's picture, hDesktop's own drawing (HVIF): a ship's compass, a bolder rose at small sizes.
+static const uint8 kQnxLaunchIcon[] = {
+    0x6e, 0x63, 0x69, 0x66, 0x16, 0x01, 0x00, 0x00, 0x00, 0x46, 0x03, 0x1c, 0x22, 0x30, 0x03, 0xbe, 0x96, 0x3e, 0x03, 0xfa,
+    0xde, 0x8c, 0x03, 0x16, 0x30, 0x5c, 0x03, 0x30, 0x60, 0x9c, 0x03, 0x56, 0x8c, 0xc6, 0x03, 0x40, 0x74, 0xb0, 0x03, 0x46,
+    0x30, 0x06, 0x03, 0xe2, 0xb4, 0x34, 0x03, 0xa6, 0x78, 0x14, 0x03, 0xff, 0xe0, 0x60, 0x03, 0xd2, 0x96, 0x18, 0x03, 0xec,
+    0xbe, 0x34, 0x03, 0xff, 0xf4, 0xb4, 0x03, 0x28, 0x56, 0x94, 0x03, 0x5c, 0x92, 0xce, 0x03, 0xff, 0xce, 0x3a, 0x03, 0xde,
+    0xa0, 0x1a, 0x03, 0xff, 0xec, 0x78, 0x03, 0xf4, 0xb8, 0x20, 0x03, 0xff, 0xf0, 0xaa, 0x38, 0x0a, 0x28, 0x60, 0x42, 0xcc,
+    0x4d, 0xc2, 0x70, 0xcb, 0xe7, 0xc4, 0x55, 0xcb, 0x34, 0xc6, 0x06, 0xca, 0x36, 0x54, 0x57, 0xc9, 0x1d, 0xc7, 0x85, 0xca,
+    0x68, 0xc5, 0xd4, 0xcb, 0x68, 0x4b, 0x5f, 0xc2, 0x3e, 0x60, 0xc0, 0x59, 0xcc, 0xb3, 0xbe, 0x74, 0x60, 0x38, 0x5f, 0xba,
+    0xde, 0xcb, 0x68, 0xb9, 0x2d, 0xca, 0x68, 0x2c, 0xc9, 0x1d, 0xb6, 0x7c, 0x54, 0xb5, 0x7e, 0xc6, 0x06, 0xb4, 0xcb, 0xc4,
+    0x55, 0xb4, 0x65, 0xc2, 0x70, 0x23, 0x42, 0xb4, 0x65, 0xbe, 0xa8, 0xb4, 0xcb, 0xbc, 0xc3, 0xb5, 0x7e, 0xbb, 0x12, 0xb6,
+    0x7c, 0x30, 0x2c, 0xb7, 0xfb, 0xb9, 0x2d, 0xb6, 0xb0, 0xba, 0xde, 0xb5, 0xb0, 0x38, 0x25, 0xbe, 0x74, 0x24, 0xc0, 0x59,
+    0xb4, 0x65, 0xc2, 0x3e, 0x24, 0x4b, 0x25, 0xc5, 0xd4, 0xb5, 0xb0, 0xc7, 0x85, 0xb6, 0xb0, 0x57, 0xb7, 0xfb, 0xca, 0x36,
+    0x30, 0xcb, 0x34, 0xbb, 0x12, 0xcb, 0xe7, 0xbc, 0xc3, 0xcc, 0x4d, 0xbe, 0xa8, 0x0a, 0x28, 0xcb, 0xe7, 0x40, 0x5e, 0xc1,
+    0xa4, 0x5d, 0xc3, 0x89, 0xca, 0x9c, 0xc5, 0x3a, 0xc9, 0x9c, 0x52, 0xc8, 0x51, 0xc8, 0x51, 0x52, 0xc9, 0x9c, 0xc5, 0x3a,
+    0xca, 0x9c, 0xc3, 0x89, 0x5d, 0xc1, 0xa4, 0x5e, 0x40, 0xcb, 0xe7, 0xbd, 0xdc, 0x5e, 0xbb, 0xf7, 0x5d, 0xba, 0x46, 0xca,
+    0x9c, 0x2e, 0xc9, 0x9c, 0xb7, 0x2f, 0xc8, 0x51, 0xb5, 0xe4, 0x52, 0xb4, 0xe4, 0xc5, 0x3a, 0x23, 0xc3, 0x89, 0x22, 0xc1,
+    0xa4, 0xb3, 0x99, 0x40, 0x22, 0xbd, 0xdc, 0x23, 0xbb, 0xf7, 0xb4, 0xe4, 0xba, 0x46, 0xb5, 0xe4, 0x2e, 0xb7, 0x2f, 0xb7,
+    0x2f, 0x2e, 0xb5, 0xe4, 0xba, 0x46, 0xb4, 0xe4, 0xbb, 0xf7, 0x23, 0xbd, 0xdc, 0x22, 0x40, 0xb3, 0x99, 0xc1, 0xa4, 0x22,
+    0xc3, 0x89, 0x23, 0xc5, 0x3a, 0xb4, 0xe4, 0x52, 0xb5, 0xe4, 0xc8, 0x51, 0xb7, 0x2f, 0xc9, 0x9c, 0x2e, 0xca, 0x9c, 0xba,
+    0x46, 0x5d, 0xbb, 0xf7, 0x5e, 0xbd, 0xdc, 0x0a, 0x28, 0xcb, 0x1b, 0x40, 0xcb, 0x02, 0xc1, 0x8b, 0x5b, 0xc3, 0x3c, 0xc9,
+    0xe9, 0x4d, 0x57, 0xc6, 0x6c, 0xc7, 0xd2, 0xc7, 0xd2, 0xc6, 0x6c, 0x57, 0x4d, 0xc9, 0xe9, 0xc3, 0x3c, 0x5b, 0xc1, 0x8b,
+    0xcb, 0x02, 0x40, 0xcb, 0x1b, 0xbd, 0xf5, 0xcb, 0x02, 0xbc, 0x44, 0x5b, 0x33, 0xc9, 0xe9, 0xb9, 0x14, 0x57, 0xb7, 0xae,
+    0xc7, 0xd2, 0x29, 0xc6, 0x6c, 0xb5, 0x97, 0x4d, 0x25, 0xc3, 0x3c, 0xb4, 0x7e, 0xc1, 0x8b, 0xb4, 0x65, 0x40, 0xb4, 0x7e,
+    0xbd, 0xf5, 0x25, 0xbc, 0x44, 0xb5, 0x97, 0x33, 0x29, 0xb9, 0x14, 0xb7, 0xae, 0xb7, 0xae, 0xb9, 0x14, 0x29, 0x33, 0xb5,
+    0x97, 0xbc, 0x44, 0x25, 0xbd, 0xf5, 0xb4, 0x7e, 0x40, 0xb4, 0x65, 0xc1, 0x8b, 0xb4, 0x7e, 0xc3, 0x3c, 0x25, 0x4d, 0xb5,
+    0x97, 0xc6, 0x6c, 0x29, 0xc7, 0xd2, 0xb7, 0xae, 0x57, 0xb9, 0x14, 0xc9, 0xe9, 0x33, 0x5b, 0xbc, 0x44, 0xcb, 0x02, 0xbd,
+    0xf5, 0x0a, 0x22, 0x24, 0x45, 0xb4, 0x65, 0xc0, 0x40, 0xb4, 0x65, 0xbe, 0xc1, 0xb4, 0xb2, 0xbd, 0x42, 0xb5, 0x18, 0xbb,
+    0xde, 0xb5, 0xb0, 0xba, 0x78, 0xb6, 0x7c, 0xb9, 0x46, 0x2b, 0xb8, 0x14, 0xb8, 0x7a, 0xb7, 0x16, 0xb9, 0xac, 0x28, 0x34,
+    0xb5, 0x7e, 0xbc, 0x5d, 0xb4, 0xe4, 0x3b, 0x24, 0xbf, 0x40, 0xb4, 0x65, 0xc0, 0xbf, 0xb4, 0x65, 0xc2, 0x3e, 0xb4, 0xb2,
+    0xc3, 0xa2, 0xb5, 0x18, 0xc3, 0x3c, 0x28, 0xc1, 0xf1, 0x27, 0xc0, 0xa6, 0xb5, 0x97, 0x3f, 0xb5, 0x97, 0xbd, 0xf5, 0x27,
+    0xbc, 0xaa, 0xb6, 0x16, 0xbb, 0x78, 0x29, 0xba, 0x46, 0xb7, 0x2f, 0xb9, 0x2d, 0xb7, 0xfb, 0xb8, 0x48, 0xb8, 0xe0, 0x2b,
+    0xb9, 0xe0, 0xb6, 0xc9, 0xbb, 0x12, 0x28, 0xbc, 0x44, 0x27, 0xbd, 0x8f, 0xb5, 0x97, 0xbe, 0xda, 0xb5, 0x97, 0x41, 0x27,
+    0xc1, 0x8b, 0x0a, 0x28, 0xc9, 0xe9, 0x40, 0xc9, 0xd0, 0x44, 0xc9, 0x6a, 0x48, 0xc8, 0xd0, 0xc4, 0x55, 0xc8, 0x04, 0x4f,
+    0x52, 0x52, 0x4f, 0xc8, 0x04, 0xc4, 0x55, 0xc8, 0xd0, 0x48, 0xc9, 0x6a, 0x44, 0xc9, 0xd0, 0x40, 0xc9, 0xe9, 0x3c, 0xc9,
+    0xd0, 0x38, 0xc9, 0x6a, 0xbb, 0x2b, 0xc8, 0xd0, 0x31, 0xc8, 0x04, 0x2e, 0x52, 0xb7, 0x7c, 0x4f, 0xb6, 0xb0, 0xc4, 0x55,
+    0xb6, 0x16, 0x48, 0xb5, 0xb0, 0x44, 0xb5, 0x97, 0x40, 0xb5, 0xb0, 0x3c, 0xb6, 0x16, 0x38, 0xb6, 0xb0, 0xbb, 0x2b, 0xb7,
+    0x7c, 0x31, 0x2e, 0x2e, 0x31, 0xb7, 0x7c, 0xbb, 0x2b, 0xb6, 0xb0, 0x38, 0xb6, 0x16, 0x3c, 0xb5, 0xb0, 0x40, 0xb5, 0x97,
+    0x44, 0xb5, 0xb0, 0x48, 0xb6, 0x16, 0xc4, 0x55, 0xb6, 0xb0, 0x4f, 0xb7, 0x7c, 0x52, 0x2e, 0xc8, 0x04, 0x31, 0xc8, 0xd0,
+    0xbb, 0x2b, 0xc9, 0x6a, 0x38, 0xc9, 0xd0, 0x3c, 0x0a, 0x28, 0xc9, 0x1d, 0x40, 0xc9, 0x04, 0xc1, 0x3e, 0xc8, 0x9e, 0xc2,
+    0xa4, 0x55, 0xc4, 0x08, 0x53, 0xc5, 0x3a, 0xc6, 0x53, 0xc6, 0x53, 0xc5, 0x3a, 0x53, 0xc4, 0x08, 0x55, 0xc2, 0xa4, 0xc8,
+    0x9e, 0xc1, 0x3e, 0xc9, 0x04, 0x40, 0xc9, 0x1d, 0xbe, 0x42, 0xc9, 0x04, 0xbc, 0xdc, 0xc8, 0x9e, 0xbb, 0x78, 0x55, 0xba,
+    0x46, 0x53, 0xb9, 0x2d, 0xc6, 0x53, 0x2d, 0xc5, 0x3a, 0x2b, 0xc4, 0x08, 0xb6, 0xe2, 0xc2, 0xa4, 0xb6, 0x7c, 0xc1, 0x3e,
+    0xb6, 0x63, 0x40, 0xb6, 0x7c, 0xbe, 0x42, 0xb6, 0xe2, 0xbc, 0xdc, 0x2b, 0xbb, 0x78, 0x2d, 0xba, 0x46, 0xb9, 0x2d, 0xb9,
+    0x2d, 0xba, 0x46, 0x2d, 0xbb, 0x78, 0x2b, 0xbc, 0xdc, 0xb6, 0xe2, 0xbe, 0x42, 0xb6, 0x7c, 0x40, 0xb6, 0x63, 0xc1, 0x3e,
+    0xb6, 0x7c, 0xc2, 0xa4, 0xb6, 0xe2, 0xc4, 0x08, 0x2b, 0xc5, 0x3a, 0x2d, 0xc6, 0x53, 0xb9, 0x2d, 0x53, 0xba, 0x46, 0x55,
+    0xbb, 0x78, 0xc8, 0x9e, 0xbc, 0xdc, 0xc9, 0x04, 0xbe, 0x42, 0x0a, 0x28, 0xc4, 0x55, 0xbe, 0x5b, 0xc4, 0x3c, 0xbf, 0x40,
+    0xc4, 0x08, 0xc0, 0x40, 0xc3, 0xa2, 0xc1, 0x0c, 0xc3, 0x3c, 0xc1, 0xd8, 0x47, 0x47, 0xc1, 0xd8, 0xc3, 0x3c, 0xc1, 0x0c,
+    0xc3, 0xa2, 0xc0, 0x40, 0xc4, 0x08, 0xbf, 0x40, 0xc4, 0x3c, 0xbe, 0x5b, 0xc4, 0x55, 0xbd, 0x76, 0xc4, 0x3c, 0xbc, 0x76,
+    0xc4, 0x08, 0xbb, 0xaa, 0xc3, 0xa2, 0xba, 0xde, 0xc3, 0x3c, 0x32, 0x47, 0xb9, 0x7a, 0xc1, 0xd8, 0xb9, 0x14, 0xc1, 0x0c,
+    0xb8, 0xae, 0xc0, 0x40, 0xb8, 0x7a, 0xbf, 0x40, 0xb8, 0x61, 0xbe, 0x5b, 0xb8, 0x7a, 0xbd, 0x76, 0xb8, 0xae, 0xbc, 0x76,
+    0xb9, 0x14, 0xbb, 0xaa, 0xb9, 0x7a, 0xba, 0xde, 0x32, 0x32, 0xba, 0xde, 0xb9, 0x7a, 0xbb, 0xaa, 0xb9, 0x14, 0xbc, 0x76,
+    0xb8, 0xae, 0xbd, 0x76, 0xb8, 0x7a, 0xbe, 0x5b, 0xb8, 0x61, 0xbf, 0x40, 0xb8, 0x7a, 0xc0, 0x40, 0xb8, 0xae, 0xc1, 0x0c,
+    0xb9, 0x14, 0xc1, 0xd8, 0xb9, 0x7a, 0x47, 0x32, 0xc3, 0x3c, 0xba, 0xde, 0xc3, 0xa2, 0xbb, 0xaa, 0xc4, 0x08, 0xbc, 0x76,
+    0xc4, 0x3c, 0xbd, 0x76, 0x0a, 0x28, 0x49, 0x3e, 0xc3, 0x3c, 0xbf, 0xa6, 0xc3, 0x23, 0xc0, 0x59, 0xc2, 0xd6, 0x43, 0x47,
+    0xc1, 0x8b, 0xc2, 0x0a, 0xc2, 0x0a, 0xc1, 0x8b, 0x47, 0x43, 0xc2, 0xd6, 0xc0, 0x59, 0xc3, 0x23, 0xbf, 0xa6, 0xc3, 0x3c,
+    0x3e, 0x49, 0xbe, 0x42, 0xc3, 0x3c, 0xbd, 0x8f, 0xc3, 0x23, 0x39, 0xc2, 0xd6, 0xbc, 0x5d, 0x47, 0xbb, 0xde, 0xc2, 0x0a,
+    0x35, 0xc1, 0x8b, 0xbb, 0x12, 0x43, 0xba, 0xc5, 0xc0, 0x59, 0xba, 0xac, 0xbf, 0xa6, 0x33, 0x3e, 0xba, 0xac, 0xbe, 0x42,
+    0xba, 0xc5, 0xbd, 0x8f, 0xbb, 0x12, 0x39, 0x35, 0xbc, 0x5d, 0xbb, 0xde, 0xbb, 0xde, 0xbc, 0x5d, 0x35, 0x39, 0xbb, 0x12,
+    0xbd, 0x8f, 0xba, 0xc5, 0xbe, 0x42, 0xba, 0xac, 0x3e, 0x33, 0xbf, 0xa6, 0xba, 0xac, 0xc0, 0x59, 0xba, 0xc5, 0x43, 0xbb,
+    0x12, 0xc1, 0x8b, 0x35, 0xc2, 0x0a, 0xbb, 0xde, 0x47, 0xbc, 0x5d, 0xc2, 0xd6, 0x39, 0xc3, 0x23, 0xbd, 0x8f, 0xc3, 0x3c,
+    0xbe, 0x42, 0x0a, 0x04, 0xc5, 0x08, 0xba, 0x78, 0xc3, 0x0a, 0x40, 0x40, 0x40, 0x40, 0xbc, 0x76, 0x0a, 0x03, 0x4c, 0x34,
+    0x40, 0x40, 0x40, 0x39, 0x0a, 0x03, 0x4c, 0x34, 0x47, 0x40, 0x40, 0x40, 0x0a, 0x04, 0xc5, 0x08, 0xc5, 0x08, 0x40, 0xc3,
+    0x0a, 0x40, 0x40, 0xc3, 0x0a, 0x40, 0x0a, 0x03, 0x4c, 0x4c, 0x40, 0x40, 0x47, 0x40, 0x0a, 0x03, 0x4c, 0x4c, 0x40, 0x47,
+    0x40, 0x40, 0x0a, 0x04, 0xba, 0x78, 0xc5, 0x08, 0xbc, 0x76, 0x40, 0x40, 0x40, 0x40, 0xc3, 0x0a, 0x0a, 0x03, 0x34, 0x4c,
+    0x40, 0x40, 0x40, 0x47, 0x0a, 0x03, 0x34, 0x4c, 0x39, 0x40, 0x40, 0x40, 0x0a, 0x04, 0xba, 0x78, 0xba, 0x78, 0x40, 0xbc,
+    0x76, 0x40, 0x40, 0xbc, 0x76, 0x40, 0x0a, 0x03, 0x34, 0x34, 0x40, 0x40, 0x39, 0x40, 0x0a, 0x03, 0x34, 0x34, 0x40, 0x39,
+    0x40, 0x40, 0x0a, 0x04, 0x40, 0x26, 0xc2, 0x57, 0xbd, 0x29, 0x40, 0x40, 0xbd, 0x29, 0xbd, 0x29, 0x0a, 0x03, 0x40, 0xb5,
+    0xfd, 0x40, 0x40, 0xbd, 0x76, 0xbd, 0x76, 0x0a, 0x03, 0x40, 0xb5, 0xfd, 0xc2, 0x0a, 0xbd, 0x76, 0x40, 0x40, 0x0a, 0x04,
+    0x5a, 0x40, 0xc2, 0x57, 0xc2, 0x57, 0x40, 0x40, 0xc2, 0x57, 0xbd, 0x29, 0x0a, 0x03, 0xc9, 0x83, 0x40, 0x40, 0x40, 0xc2,
+    0x0a, 0xbd, 0x76, 0x0a, 0x03, 0xc9, 0x83, 0x40, 0xc2, 0x0a, 0xc2, 0x0a, 0x40, 0x40, 0x0a, 0x04, 0x40, 0x5a, 0xbd, 0x29,
+    0xc2, 0x57, 0x40, 0x40, 0xc2, 0x57, 0xc2, 0x57, 0x0a, 0x03, 0x40, 0xc9, 0x83, 0x40, 0x40, 0xc2, 0x0a, 0xc2, 0x0a, 0x0a,
+    0x03, 0x40, 0xc9, 0x83, 0xbd, 0x76, 0xc2, 0x0a, 0x40, 0x40, 0x0a, 0x04, 0x26, 0x40, 0xbd, 0x29, 0xbd, 0x29, 0x40, 0x40,
+    0xbd, 0x29, 0xc2, 0x57, 0x0a, 0x03, 0xb5, 0xfd, 0x40, 0x40, 0x40, 0xbd, 0x76, 0xc2, 0x0a, 0x0a, 0x03, 0xb5, 0xfd, 0x40,
+    0xbd, 0x76, 0xbd, 0x76, 0x40, 0x40, 0x0a, 0x18, 0xc1, 0xd8, 0x40, 0x45, 0xc0, 0x40, 0xc1, 0x8b, 0xc0, 0xbf, 0xc1, 0x3e,
+    0xc1, 0x3e, 0xc0, 0xbf, 0xc1, 0x8b, 0xc0, 0x40, 0x45, 0x40, 0xc1, 0xd8, 0xbf, 0x40, 0x45, 0xbe, 0xc1, 0xc1, 0x8b, 0xbe,
+    0x42, 0xc1, 0x3e, 0xbd, 0xf5, 0xc0, 0xbf, 0x3b, 0xc0, 0x40, 0xbd, 0xa8, 0x40, 0x3b, 0xbf, 0x40, 0xbd, 0xf5, 0xbe, 0xc1,
+    0xbe, 0x42, 0xbe, 0x42, 0xbe, 0xc1, 0xbd, 0xf5, 0xbf, 0x40, 0x3b, 0x40, 0xbd, 0xa8, 0xc0, 0x40, 0x3b, 0xc0, 0xbf, 0xbd,
+    0xf5, 0xc1, 0x3e, 0xbe, 0x42, 0xc1, 0x8b, 0xbe, 0xc1, 0x45, 0xbf, 0x40, 0x0a, 0x18, 0x44, 0x40, 0xc1, 0x3e, 0x41, 0xc1,
+    0x25, 0x42, 0xc0, 0xd8, 0xc0, 0xd8, 0x42, 0xc1, 0x25, 0x41, 0xc1, 0x3e, 0x40, 0x44, 0x3f, 0xc1, 0x3e, 0x3e, 0xc1, 0x25,
+    0xbe, 0xa8, 0xc0, 0xd8, 0xbe, 0x5b, 0x42, 0xbe, 0x42, 0x41, 0x3c, 0x40, 0xbe, 0x42, 0x3f, 0xbe, 0x5b, 0x3e, 0xbe, 0xa8,
+    0xbe, 0xa8, 0x3e, 0xbe, 0x5b, 0x3f, 0xbe, 0x42, 0x40, 0x3c, 0x41, 0xbe, 0x42, 0x42, 0xbe, 0x5b, 0xc0, 0xd8, 0xbe, 0xa8,
+    0xc1, 0x25, 0x3e, 0xc1, 0x3e, 0x3f, 0x0a, 0x0c, 0xbf, 0xf3, 0xbf, 0x40, 0xbf, 0xda, 0xbf, 0x8d, 0xbf, 0x8d, 0xbf, 0xda,
+    0xbf, 0x40, 0xbf, 0xf3, 0x3e, 0xbf, 0xda, 0xbe, 0xc1, 0xbf, 0x8d, 0xbe, 0xa8, 0xbf, 0x40, 0xbe, 0xc1, 0x3e, 0x3e, 0xbe,
+    0xc1, 0xbf, 0x40, 0xbe, 0xa8, 0xbf, 0x8d, 0xbe, 0xc1, 0xbf, 0xda, 0x3e, 0x0a, 0x28, 0x5f, 0x40, 0xcb, 0xe7, 0xc1, 0xa4,
+    0xcb, 0x81, 0xc3, 0x89, 0xca, 0xb5, 0x4e, 0x59, 0xc7, 0x06, 0x56, 0x56, 0xc7, 0x06, 0x59, 0x4e, 0xca, 0xb5, 0xc3, 0x89,
+    0xcb, 0x81, 0xc1, 0xa4, 0xcb, 0xe7, 0x40, 0x5f, 0xbd, 0xdc, 0xcb, 0xe7, 0xbb, 0xf7, 0xcb, 0x81, 0x32, 0xca, 0xb5, 0xb8,
+    0x7a, 0x59, 0x2a, 0x56, 0x27, 0xc7, 0x06, 0xb4, 0xcb, 0x4e, 0xb3, 0xff, 0xc3, 0x89, 0xb3, 0x99, 0xc1, 0xa4, 0x21, 0x40,
+    0xb3, 0x99, 0xbd, 0xdc, 0xb3, 0xff, 0xbb, 0xf7, 0xb4, 0xcb, 0x32, 0x27, 0xb8, 0x7a, 0x2a, 0x2a, 0xb8, 0x7a, 0x27, 0x32,
+    0xb4, 0xcb, 0xbb, 0xf7, 0xb3, 0xff, 0xbd, 0xdc, 0xb3, 0x99, 0x40, 0x21, 0xc1, 0xa4, 0xb3, 0x99, 0xc3, 0x89, 0xb3, 0xff,
+    0x4e, 0xb4, 0xcb, 0xc7, 0x06, 0x27, 0x56, 0x2a, 0x59, 0xb8, 0x7a, 0xca, 0xb5, 0x32, 0xcb, 0x81, 0xbb, 0xf7, 0xcb, 0xe7,
+    0xbd, 0xdc, 0x0a, 0x28, 0x5c, 0x40, 0xca, 0xce, 0xc1, 0x8b, 0xca, 0x68, 0xc3, 0x3c, 0x59, 0xc4, 0xd4, 0xc8, 0xd0, 0xc6,
+    0x53, 0xc7, 0x9e, 0xc7, 0x9e, 0xc6, 0x53, 0xc8, 0xd0, 0xc4, 0xd4, 0x59, 0xc3, 0x3c, 0xca, 0x68, 0xc1, 0x8b, 0xca, 0xce,
+    0x40, 0x5c, 0xbd, 0xf5, 0xca, 0xce, 0xbc, 0x44, 0xca, 0x68, 0xba, 0xac, 0x59, 0xb9, 0x2d, 0xc8, 0xd0, 0xb7, 0xe2, 0xc7,
+    0x9e, 0xb6, 0xb0, 0xc6, 0x53, 0x27, 0xc4, 0xd4, 0xb5, 0x18, 0xc3, 0x3c, 0xb4, 0xb2, 0xc1, 0x8b, 0x24, 0x40, 0xb4, 0xb2,
+    0xbd, 0xf5, 0xb5, 0x18, 0xbc, 0x44, 0x27, 0xba, 0xac, 0xb6, 0xb0, 0xb9, 0x2d, 0xb7, 0xe2, 0xb7, 0xe2, 0xb9, 0x2d, 0xb6,
+    0xb0, 0xba, 0xac, 0x27, 0xbc, 0x44, 0xb5, 0x18, 0xbd, 0xf5, 0xb4, 0xb2, 0x40, 0x24, 0xc1, 0x8b, 0xb4, 0xb2, 0xc3, 0x3c,
+    0xb5, 0x18, 0xc4, 0xd4, 0x27, 0xc6, 0x53, 0xb6, 0xb0, 0xc7, 0x9e, 0xb7, 0xe2, 0xc8, 0xd0, 0xb9, 0x2d, 0x59, 0xba, 0xac,
+    0xca, 0x68, 0xbc, 0x44, 0xca, 0xce, 0xbd, 0xf5, 0x0a, 0x28, 0x4c, 0x3b, 0xc4, 0x6e, 0xbe, 0xda, 0xc4, 0x3c, 0xbf, 0xda,
+    0xc3, 0xd6, 0xc0, 0xd8, 0xc3, 0x3c, 0x45, 0x47, 0x47, 0x45, 0xc3, 0x3c, 0xc0, 0xd8, 0xc3, 0xd6, 0xbf, 0xda, 0xc4, 0x3c,
+    0xbe, 0xda, 0xc4, 0x6e, 0x3b, 0x4c, 0xbc, 0xaa, 0xc4, 0x6e, 0xbb, 0xaa, 0xc4, 0x3c, 0xba, 0xac, 0xc3, 0xd6, 0x31, 0xc3,
+    0x3c, 0x2f, 0x47, 0xb8, 0x48, 0x45, 0xb7, 0xae, 0xc0, 0xd8, 0xb7, 0x48, 0xbf, 0xda, 0xb7, 0x16, 0xbe, 0xda, 0x2a, 0x3b,
+    0xb7, 0x16, 0xbc, 0xaa, 0xb7, 0x48, 0xbb, 0xaa, 0xb7, 0xae, 0xba, 0xac, 0xb8, 0x48, 0x31, 0x2f, 0x2f, 0x31, 0xb8, 0x48,
+    0xba, 0xac, 0xb7, 0xae, 0xbb, 0xaa, 0xb7, 0x48, 0xbc, 0xaa, 0xb7, 0x16, 0x3b, 0x2a, 0xbe, 0xda, 0xb7, 0x16, 0xbf, 0xda,
+    0xb7, 0x48, 0xc0, 0xd8, 0xb7, 0xae, 0x45, 0xb8, 0x48, 0x47, 0x2f, 0xc3, 0x3c, 0x31, 0xc3, 0xd6, 0xba, 0xac, 0xc4, 0x3c,
+    0xbb, 0xaa, 0xc4, 0x6e, 0xbc, 0xaa, 0x0a, 0x03, 0xc6, 0x3a, 0xb9, 0x46, 0x40, 0x40, 0x40, 0x34, 0x0a, 0x03, 0xc6, 0x3a,
+    0xb9, 0x46, 0x4c, 0x40, 0x40, 0x40, 0x0a, 0x03, 0xc6, 0x3a, 0xc6, 0x3a, 0x40, 0x40, 0x4c, 0x40, 0x0a, 0x03, 0xc6, 0x3a,
+    0xc6, 0x3a, 0x40, 0x4c, 0x40, 0x40, 0x0a, 0x03, 0xb9, 0x46, 0xc6, 0x3a, 0x40, 0x40, 0x40, 0x4c, 0x0a, 0x03, 0xb9, 0x46,
+    0xc6, 0x3a, 0x34, 0x40, 0x40, 0x40, 0x0a, 0x03, 0xb9, 0x46, 0xb9, 0x46, 0x40, 0x40, 0x34, 0x40, 0x0a, 0x03, 0xb9, 0x46,
+    0xb9, 0x46, 0x40, 0x34, 0x40, 0x40, 0x0a, 0x03, 0x40, 0x22, 0x40, 0x40, 0xbc, 0x10, 0xbc, 0x10, 0x0a, 0x03, 0x40, 0x22,
+    0xc3, 0x70, 0xbc, 0x10, 0x40, 0x40, 0x0a, 0x03, 0x5e, 0x40, 0x40, 0x40, 0xc3, 0x70, 0xbc, 0x10, 0x0a, 0x03, 0x5e, 0x40,
+    0xc3, 0x70, 0xc3, 0x70, 0x40, 0x40, 0x0a, 0x03, 0x40, 0x5e, 0x40, 0x40, 0xc3, 0x70, 0xc3, 0x70, 0x0a, 0x03, 0x40, 0x5e,
+    0xbc, 0x10, 0xc3, 0x70, 0x40, 0x40, 0x0a, 0x03, 0x22, 0x40, 0x40, 0x40, 0xbc, 0x10, 0xc3, 0x70, 0x0a, 0x03, 0x22, 0x40,
+    0xbc, 0x10, 0xbc, 0x10, 0x40, 0x40, 0x0a, 0x10, 0x46, 0x40, 0xc1, 0xf1, 0xc0, 0xa6, 0xc1, 0x72, 0xc1, 0x72, 0xc0, 0xa6,
+    0xc1, 0xf1, 0x40, 0x46, 0xbe, 0xda, 0xc1, 0xf1, 0xbe, 0x0e, 0xc1, 0x72, 0xbd, 0x8f, 0xc0, 0xa6, 0x3a, 0x40, 0xbd, 0x8f,
+    0xbe, 0xda, 0xbe, 0x0e, 0xbe, 0x0e, 0xbe, 0xda, 0xbd, 0x8f, 0x40, 0x3a, 0xc0, 0xa6, 0xbd, 0x8f, 0xc1, 0x72, 0xbe, 0x0e,
+    0xc1, 0xf1, 0xbe, 0xda, 0x0a, 0x0c, 0xc1, 0x0c, 0x40, 0xc0, 0xd8, 0xc0, 0x59, 0xc0, 0x59, 0xc0, 0xd8, 0x40, 0xc1, 0x0c,
+    0xbf, 0x27, 0xc0, 0xd8, 0xbe, 0xa8, 0xc0, 0x59, 0xbe, 0x74, 0x40, 0xbe, 0xa8, 0xbf, 0x27, 0xbf, 0x27, 0xbe, 0xa8, 0x40,
+    0xbe, 0x74, 0xc0, 0x59, 0xbe, 0xa8, 0xc0, 0xd8, 0xbf, 0x27, 0x38, 0x0a, 0x00, 0x01, 0x00, 0x08, 0x1a, 0xff, 0x0a, 0x01,
+    0x01, 0x01, 0x08, 0x1a, 0xff, 0x0a, 0x02, 0x01, 0x02, 0x08, 0x1a, 0xff, 0x0a, 0x03, 0x01, 0x03, 0x08, 0x1a, 0xff, 0x0a,
+    0x04, 0x01, 0x04, 0x08, 0x1a, 0xff, 0x0a, 0x05, 0x01, 0x05, 0x08, 0x1a, 0xff, 0x0a, 0x06, 0x01, 0x06, 0x08, 0x1a, 0xff,
+    0x0a, 0x07, 0x01, 0x07, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x08, 0x08, 0x1a, 0xff, 0x0a, 0x09, 0x01, 0x09, 0x08, 0x1a,
+    0xff, 0x0a, 0x0a, 0x01, 0x0a, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x0b, 0x08, 0x1a, 0xff, 0x0a, 0x09, 0x01, 0x0c, 0x08,
+    0x1a, 0xff, 0x0a, 0x0a, 0x01, 0x0d, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x0e, 0x08, 0x1a, 0xff, 0x0a, 0x09, 0x01, 0x0f,
+    0x08, 0x1a, 0xff, 0x0a, 0x0a, 0x01, 0x10, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x11, 0x08, 0x1a, 0xff, 0x0a, 0x09, 0x01,
+    0x12, 0x08, 0x1a, 0xff, 0x0a, 0x0a, 0x01, 0x13, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x14, 0x08, 0x1a, 0xff, 0x0a, 0x0b,
+    0x01, 0x15, 0x08, 0x1a, 0xff, 0x0a, 0x0c, 0x01, 0x16, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x17, 0x08, 0x1a, 0xff, 0x0a,
+    0x0b, 0x01, 0x18, 0x08, 0x1a, 0xff, 0x0a, 0x0c, 0x01, 0x19, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x1a, 0x08, 0x1a, 0xff,
+    0x0a, 0x0b, 0x01, 0x1b, 0x08, 0x1a, 0xff, 0x0a, 0x0c, 0x01, 0x1c, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x1d, 0x08, 0x1a,
+    0xff, 0x0a, 0x0b, 0x01, 0x1e, 0x08, 0x1a, 0xff, 0x0a, 0x0c, 0x01, 0x1f, 0x08, 0x1a, 0xff, 0x0a, 0x08, 0x01, 0x20, 0x08,
+    0x1a, 0xff, 0x0a, 0x0d, 0x01, 0x21, 0x08, 0x1a, 0xff, 0x0a, 0x0e, 0x01, 0x22, 0x08, 0x1a, 0xff, 0x0a, 0x01, 0x01, 0x23,
+    0x08, 0x00, 0x19, 0x0a, 0x0f, 0x01, 0x24, 0x08, 0x00, 0x19, 0x0a, 0x10, 0x01, 0x25, 0x08, 0x00, 0x19, 0x0a, 0x11, 0x01,
+    0x26, 0x08, 0x00, 0x19, 0x0a, 0x12, 0x01, 0x27, 0x08, 0x00, 0x19, 0x0a, 0x11, 0x01, 0x28, 0x08, 0x00, 0x19, 0x0a, 0x12,
+    0x01, 0x29, 0x08, 0x00, 0x19, 0x0a, 0x11, 0x01, 0x2a, 0x08, 0x00, 0x19, 0x0a, 0x12, 0x01, 0x2b, 0x08, 0x00, 0x19, 0x0a,
+    0x11, 0x01, 0x2c, 0x08, 0x00, 0x19, 0x0a, 0x12, 0x01, 0x2d, 0x08, 0x00, 0x19, 0x0a, 0x13, 0x01, 0x2e, 0x08, 0x00, 0x19,
+    0x0a, 0x14, 0x01, 0x2f, 0x08, 0x00, 0x19, 0x0a, 0x13, 0x01, 0x30, 0x08, 0x00, 0x19, 0x0a, 0x14, 0x01, 0x31, 0x08, 0x00,
+    0x19, 0x0a, 0x13, 0x01, 0x32, 0x08, 0x00, 0x19, 0x0a, 0x14, 0x01, 0x33, 0x08, 0x00, 0x19, 0x0a, 0x13, 0x01, 0x34, 0x08,
+    0x00, 0x19, 0x0a, 0x14, 0x01, 0x35, 0x08, 0x00, 0x19, 0x0a, 0x08, 0x01, 0x36, 0x08, 0x00, 0x19, 0x0a, 0x15, 0x01, 0x37,
+    0x08, 0x00, 0x19,
+};
+
+namespace qnx {
+
+static const float kShelfWidth = 150.0f;
+static const float kBarHeight = 28.0f;
+static const float kRowHeight = 24.0f;
+static const float kHeaderHeight = 19.0f;
+
+// The theme's colours, the light ones as they are at the start (see SetPalette()).
+static rgb_color kPanel, kPanelLight, kPanelDark, kEdge, kWell, kText, kHover, kMeter, kActive, kBlue, kCurrent, kMiniWindow,
+    kCellRim, kSelect, kTrayGround;
+
+// (set before the theme's windows are made)
+static void SetPalette(bool dark) {
+    const struct { rgb_color* colour; rgb_color light, night; } palette[] = {
+        { &kPanel, { 214, 214, 214, 255 }, { 52, 54, 58, 255 } },
+        { &kPanelLight, { 244, 244, 244, 255 }, { 88, 91, 97, 255 } },
+        { &kPanelDark, { 150, 150, 150, 255 }, { 24, 25, 28, 255 } },
+        { &kEdge, { 70, 70, 70, 255 }, { 6, 6, 8, 255 } },
+        { &kWell, { 190, 190, 190, 255 }, { 30, 31, 35, 255 } },
+        { &kText, { 0, 0, 0, 255 }, { 224, 226, 230, 255 } },
+        { &kHover, { 232, 232, 232, 255 }, { 68, 71, 78, 255 } },
+        { &kMeter, { 175, 196, 175, 255 }, { 58, 112, 74, 255 } },
+        { &kActive, { 255, 255, 255, 255 }, { 34, 36, 41, 255 } },
+        { &kBlue, { 66, 108, 150, 255 }, { 30, 50, 74, 255 } },
+        { &kCurrent, { 96, 140, 184, 255 }, { 54, 92, 134, 255 } },
+        { &kMiniWindow, { 244, 244, 244, 255 }, { 142, 148, 158, 255 } },
+        { &kCellRim, { 255, 255, 255, 255 }, { 150, 170, 196, 255 } },
+        { &kSelect, { 168, 182, 204, 255 }, { 62, 84, 120, 255 } },
+        // (the tray items draw light text and dark pictures)
+        { &kTrayGround, { 104, 118, 138, 255 }, { 78, 90, 108, 255 } },
+    };
+    for (const auto& entry : palette) *entry.colour = dark ? entry.night : entry.light;
+}
+
+// A view drawn whole into a picture of its own first and then put on the screen in one step, so that nothing flickers.
+class BufferedView : public BView {
+public:
+    BufferedView(BRect frame, const char* name)
+        : BView(frame, name, B_FOLLOW_ALL, B_WILL_DRAW | B_PULSE_NEEDED), fBuffer(nullptr), fCanvas(nullptr) {
+        SetViewColor(B_TRANSPARENT_COLOR);
+    }
+    ~BufferedView() override { delete fBuffer; }
+
+    void Draw(BRect) override { Redraw(); }
+
+    // (the window locked)
+    void Redraw() {
+        const BRect bounds = Bounds();
+        if (fBuffer == nullptr || fBuffer->Bounds() != bounds) {
+            delete fBuffer;
+            fBuffer = new BBitmap(bounds, B_RGBA32, true);
+            fCanvas = new BView(bounds, "canvas", B_FOLLOW_NONE, B_WILL_DRAW);
+            fBuffer->AddChild(fCanvas);
+        }
+        if (!fBuffer->Lock()) return;
+        fCanvas->SetDrawingMode(B_OP_COPY);
+        Paint(fCanvas);
+        fCanvas->Sync();
+        fBuffer->Unlock();
+        SetDrawingMode(B_OP_COPY);
+        DrawBitmap(fBuffer, bounds, bounds);
+        Sync();
+    }
+
+    virtual void Paint(BView* v) = 0;
+
+protected:
+    static void Raised(BView* v, BRect r, rgb_color fill, bool pressed = false) {
+        v->SetHighColor(fill);
+        v->FillRect(r);
+        v->SetHighColor(pressed ? kPanelDark : kPanelLight);
+        v->StrokeLine(r.LeftTop(), r.RightTop());
+        v->StrokeLine(r.LeftTop(), r.LeftBottom());
+        v->SetHighColor(pressed ? kPanelLight : kPanelDark);
+        v->StrokeLine(r.LeftBottom(), r.RightBottom());
+        v->StrokeLine(r.RightTop(), r.RightBottom());
+    }
+
+    static void Text(BView* v, const char* text, float x, float baseline, float width, rgb_color color, rgb_color ground,
+        bool bold = false, float size = 11.0f) {
+        BFont font(bold ? be_bold_font : be_plain_font);
+        font.SetSize(size);
+        v->SetFont(&font);
+        BString shown(text);
+        font.TruncateString(&shown, B_TRUNCATE_END, width);
+        v->SetHighColor(color);
+        v->SetLowColor(ground);
+        v->SetDrawingMode(B_OP_OVER);
+        v->DrawString(shown.String(), BPoint(std::floor(x), std::floor(baseline)));
+        v->SetDrawingMode(B_OP_COPY);
+    }
+
+    static void Icon(BView* v, const BBitmap* icon, BPoint at, float size = 16.0f) {
+        if (icon == nullptr) return;
+        v->SetDrawingMode(B_OP_ALPHA);
+        v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+        v->DrawBitmap(icon, icon->Bounds(), BRect(at.x, at.y, at.x + size - 1, at.y + size - 1), B_FILTER_BITMAP_BILINEAR);
+        v->SetDrawingMode(B_OP_COPY);
+    }
+
+private:
+    BBitmap* fBuffer;
+    BView* fCanvas;
+};
+
+// The 16 pixel icons, by file, kept: the lists are made again every few seconds.
+class IconStore {
+public:
+    ~IconStore() { for (auto& icon : fIcons) delete icon.second; }
+    const BBitmap* OfFile(const std::string& path) {
+        auto found = fIcons.find(path);
+        if (found != fIcons.end()) return found->second;
+        BBitmap* bitmap = nullptr;
+        entry_ref ref;
+        BEntry entry(path.c_str(), true);
+        if (entry.GetRef(&ref) == B_OK) {
+            bitmap = new BBitmap(BRect(0, 0, 15, 15), B_RGBA32);
+            if (BNodeInfo::GetTrackerIcon(&ref, bitmap, B_MINI_ICON) != B_OK) { delete bitmap; bitmap = nullptr; }
+        }
+        fIcons[path] = bitmap;
+        return bitmap;
+    }
+    // The icon of a docked or running app: the one the user chose, a Windows program's saved one, else the program's.
+    const BBitmap* OfApp(const std::string& key, const std::string& path, const std::string& wineIcon) {
+        const uint32 stamp = key.empty() ? 0 : AppIconStamp(key);
+        std::string name = "app:" + key + ":" + std::to_string(stamp) + ":" + wineIcon;
+        if (stamp == 0 && wineIcon.empty()) return OfFile(path);
+        auto found = fIcons.find(name);
+        if (found != fIcons.end()) return found->second;
+        BBitmap* bitmap = stamp != 0 ? BitmapFromIconData(AppIconData(key), 32) : nullptr;
+        if (bitmap == nullptr && !wineIcon.empty()) {
+            std::ifstream in(wineIcon.c_str(), std::ios::binary);
+            char magic[4];
+            int32 dims[2] = { 0, 0 };
+            if (in.read(magic, 4) && memcmp(magic, "WICN", 4) == 0 && in.read(reinterpret_cast<char*>(dims), 8)
+                && dims[0] > 0 && dims[1] > 0 && dims[0] <= 512 && dims[1] <= 512) {
+                bitmap = new BBitmap(BRect(0, 0, dims[0] - 1, dims[1] - 1), B_RGBA32);
+                for (int32 y = 0; y < dims[1]; ++y)
+                    in.read(static_cast<char*>(bitmap->Bits()) + y * bitmap->BytesPerRow(), dims[0] * 4);
+            }
+        }
+        if (bitmap == nullptr) return OfFile(path);
+        fIcons[name] = bitmap;
+        return bitmap;
+    }
+private:
+    std::map<std::string, BBitmap*> fIcons;
+};
+
+// -------------------------------------------------------------------------
+// The shelf
+// -------------------------------------------------------------------------
+struct ShelfItem {
+    std::string label;
+    std::string path;        // a program or a link to one (empty for a docked app)
+    std::string dockKey;     // a docked app
+    const BBitmap* icon = nullptr;
+};
+
+struct ShelfGroup {
+    std::string title;       // empty: the docked apps, with no header
+    std::vector<ShelfItem> items;
+};
+
+class ShelfView : public BufferedView {
+public:
+    explicit ShelfView(BRect frame) : BufferedView(frame, "qnx_shelf") {
+        system_info info;
+        if (get_system_info(&info) == B_OK) fCpus = info.cpu_count;
+    }
+
+    void AttachedToWindow() override {
+        Window()->SetPulseRate(500000);
+        ReadPrograms();
+        Sample();
+    }
+
+    void Pulse() override {
+        Sample();
+        if (system_time() - fRead > 3000000) ReadPrograms();
+        Redraw();
+    }
+
+    void Paint(BView* v) override {
+        const BRect b = Bounds();
+        v->SetHighColor(kPanel);
+        v->FillRect(b);
+        fHits.clear();
+
+        // the panels at the bottom, from the bottom up
+        float bottom = b.bottom;
+        bottom = PaintWorldView(v, bottom);
+        bottom = PaintPlayer(v, bottom);
+        bottom = PaintMonitor(v, bottom);
+        fListBottom = bottom;
+
+        // the programs, scrolled by the wheel when there are more than fit
+        BRegion clip(BRect(0, 0, b.right, bottom - 1));
+        v->ConstrainClippingRegion(&clip);
+        float y = -fScroll;
+        for (const ShelfGroup& group : fGroups) {
+            if (!group.title.empty()) {
+                const bool closed = Closed(group.title);
+                y = Header(v, y, group.title, closed, y < bottom);
+                if (closed) continue;
+            }
+            for (const ShelfItem& item : group.items) {
+                const BRect row(1, y, b.right, y + kRowHeight - 1);
+                if (row.bottom >= 0 && row.top < bottom) {
+                    const bool hover = row.Contains(fPointer) && fPointer.y < bottom;
+                    Raised(v, row, hover ? kHover : kPanel);
+                    Icon(v, item.icon, BPoint(7, y + 4));
+                    Text(v, item.label.c_str(), 32, y + 16, b.right - 36, kText, hover ? kHover : kPanel);
+                    Hit hit;
+                    hit.area = row & BRect(0, 0, b.right, bottom - 1);
+                    hit.what = Hit::kItem;
+                    hit.path = item.path;
+                    hit.text = item.dockKey;
+                    fHits.push_back(hit);
+                }
+                y += kRowHeight;
+            }
+        }
+        fContent = y + fScroll;
+        v->ConstrainClippingRegion(nullptr);
+        v->SetHighColor(kEdge);
+        v->StrokeLine(BPoint(0, 0), BPoint(0, b.bottom));
+    }
+
+    void MouseUp(BPoint where) override {
+        if (!fDrag.active) return;
+        const Drag drag = fDrag;
+        fDrag = Drag();
+        int32 to = -1;
+        for (const Hit& hit : fHits)
+            if (hit.what == Hit::kWorkspace && hit.area.Contains(where)) to = hit.number;
+        if (!drag.moved) {
+            activate_workspace(drag.from);
+        } else if (to >= 0 && drag.window.team >= 0) {
+            // where it was let go, in the screen's measure
+            BRect cell;
+            for (const Hit& hit : fHits)
+                if (hit.what == Hit::kWorkspace && hit.number == to) cell = hit.area;
+            const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+            // (the cells follow each other a cell and its line apart)
+            const float across = cell.Width() + 1.0f, down = cell.Height() + 1.0f;
+            BPoint moved(drag.window.frame.LeftTop());
+            float dx = where.x - drag.pressed.x, dy = where.y - drag.pressed.y;
+            if (to != drag.from) {     // from one cell to another: only the place within the cell counts
+                dx -= std::floor(dx / across + 0.5f) * across;
+                dy -= std::floor(dy / down + 0.5f) * down;
+            }
+            moved.x += dx * screen.Width() / across;
+            moved.y += dy * screen.Height() / down;
+            moved.x = std::floor(std::max(screen.left - drag.window.frame.Width() + 40, std::min(moved.x, screen.right - 40)));
+            moved.y = std::floor(std::max(screen.top + 24, std::min(moved.y, screen.bottom - 60)));
+            MoveRequest* request = new MoveRequest{ drag.window, drag.from, to, moved };
+            const thread_id thread = spawn_thread(MoveWindowThread, "world view move", B_NORMAL_PRIORITY, request);
+            if (thread < 0 || resume_thread(thread) != B_OK) delete request;
+        }
+        Redraw();
+    }
+
+    void MouseMoved(BPoint where, uint32 transit, const BMessage*) override {
+        if (fDrag.active) {
+            if (std::fabs(where.x - fDrag.pressed.x) + std::fabs(where.y - fDrag.pressed.y) > 3) fDrag.moved = true;
+            fDrag.now = where;
+            if (fDrag.moved && fDrag.window.team >= 0) Redraw();
+            return;
+        }
+        const BPoint now = (transit == B_EXITED_VIEW || transit == B_OUTSIDE_VIEW) ? BPoint(-1, -1) : where;
+        const int before = RowAt(fPointer), after = RowAt(now);
+        fPointer = now;
+        if (before != after) Redraw();
+    }
+
+    void MouseDown(BPoint where) override {
+        for (size_t i = fHits.size(); i-- > 0;) {
+            const Hit hit = fHits[i];
+            if (!hit.area.Contains(where)) continue;
+            switch (hit.what) {
+                case Hit::kHeader:
+                    ToggleClosed(hit.text);
+                    fScroll = 0;
+                    Redraw();
+                    break;
+                case Hit::kItem:
+                    if (!hit.text.empty()) {
+                        DockedApp app;
+                        {
+                            BAutolock lock(gDockedLock);
+                            for (const auto& docked : gDockedApps)
+                                if (docked.Key() == hit.text) app = docked;
+                        }
+                        if (!app.path.empty()) LaunchDockedApp(app);
+                    } else {
+                        entry_ref ref;
+                        BEntry entry(hit.path.c_str(), true);
+                        if (entry.GetRef(&ref) == B_OK) be_roster->Launch(&ref);
+                    }
+                    break;
+                case Hit::kPlayer:
+                    PlayerCommand(static_cast<uint32>(hit.number));
+                    break;
+                case Hit::kWorkspace:
+                    // a press on a window there may become a drag; a click goes to the workspace (see MouseUp())
+                    fDrag = Drag();
+                    fDrag.active = true;
+                    fDrag.from = hit.number;
+                    fDrag.pressed = fDrag.now = where;
+                    for (const MiniWindow& window : fMiniWindows)      // (the front one is the last)
+                        if (window.workspace == hit.number && window.area.Contains(where)) fDrag.window = window;
+                    SetMouseEventMask(B_POINTER_EVENTS, B_LOCK_WINDOW_FOCUS);
+                    break;
+            }
+            return;
+        }
+    }
+
+    void MessageReceived(BMessage* message) override {
+        if (message->what == B_MOUSE_WHEEL_CHANGED) {
+            float turn = 0;
+            if (message->FindFloat("be:wheel_delta_y", &turn) == B_OK) {
+                const float most = std::max(0.0f, fContent - fListBottom);
+                fScroll = std::max(0.0f, std::min(most, fScroll + turn * kRowHeight * 2));
+                Redraw();
+            }
+            return;
+        }
+        BView::MessageReceived(message);
+    }
+
+private:
+    struct Hit {
+        enum What { kHeader, kItem, kPlayer, kWorkspace };
+        BRect area;
+        What what = kItem;
+        std::string path, text;
+        int32 number = 0;
+    };
+
+    // A window shown small in the World View.
+    struct MiniWindow {
+        team_id team = -1;
+        int32 workspace = 0;
+        BRect area;          // in the shelf
+        BRect frame;         // the window's own
+        std::string title;
+    };
+    struct Drag {
+        bool active = false, moved = false;
+        int32 from = 0;
+        BPoint pressed, now;
+        MiniWindow window;   // team -1: none was pressed on
+    };
+    struct MoveRequest {
+        MiniWindow window;
+        int32 from, to;
+        BPoint at;
+    };
+
+    // Puts a program's window on another workspace and moves it, through the window's own scripting.
+    static int32 MoveWindowThread(void* data) {
+        MoveRequest* request = static_cast<MoveRequest*>(data);
+        BMessenger program(nullptr, request->window.team);
+        BMessage count(B_COUNT_PROPERTIES), counted;
+        count.AddSpecifier("Window");
+        int32 windows = 0, found = -1;
+        if (program.SendMessage(&count, &counted, 1000000, 1000000) == B_OK && counted.FindInt32("result", &windows) == B_OK) {
+            // the window of that title, the one at that place when several have it
+            for (int32 i = 0; i < windows; ++i) {
+                BMessage ask(B_GET_PROPERTY), answer;
+                ask.AddSpecifier("Title");
+                ask.AddSpecifier("Window", i);
+                const char* title = nullptr;
+                if (program.SendMessage(&ask, &answer, 500000, 500000) != B_OK || answer.FindString("result", &title) != B_OK
+                    || request->window.title != title) continue;
+                if (found < 0) found = i;
+                BMessage look(B_GET_PROPERTY), looked;
+                look.AddSpecifier("Frame");
+                look.AddSpecifier("Window", i);
+                BRect frame;
+                if (program.SendMessage(&look, &looked, 500000, 500000) == B_OK && looked.FindRect("result", &frame) == B_OK
+                    && frame == request->window.frame) { found = i; break; }
+            }
+        }
+        if (found >= 0) {
+            if (request->to != request->from) {
+                BMessage ask(B_GET_PROPERTY), answer;
+                ask.AddSpecifier("Workspaces");
+                ask.AddSpecifier("Window", found);
+                int32 on = 0;
+                if (program.SendMessage(&ask, &answer, 500000, 500000) == B_OK && answer.FindInt32("result", &on) == B_OK) {
+                    const uint32 now = (static_cast<uint32>(on) & ~(1u << request->from)) | (1u << request->to);
+                    BMessage set(B_SET_PROPERTY), done;
+                    set.AddSpecifier("Workspaces");
+                    set.AddSpecifier("Window", found);
+                    set.AddInt32("data", static_cast<int32>(now));
+                    program.SendMessage(&set, &done, 500000, 500000);
+                }
+            }
+            BMessage set(B_SET_PROPERTY), done;
+            set.AddSpecifier("Frame");
+            set.AddSpecifier("Window", found);
+            BRect frame = request->window.frame;
+            frame.OffsetTo(request->at);
+            set.AddRect("data", frame);
+            program.SendMessage(&set, &done, 500000, 500000);
+        }
+        delete request;
+        return 0;
+    }
+
+    static bool Closed(const std::string& title) {
+        BAutolock lock(gDockedLock);
+        return gQnxClosedGroups.count(title) != 0;
+    }
+
+    static void ToggleClosed(const std::string& title) {
+        {
+            BAutolock lock(gDockedLock);
+            if (gQnxClosedGroups.erase(title) == 0) gQnxClosedGroups.insert(title);
+        }
+        SaveConfiguration();
+    }
+
+    int RowAt(BPoint where) const {
+        for (size_t i = 0; i < fHits.size(); ++i)
+            if (fHits[i].what == Hit::kItem && fHits[i].area.Contains(where)) return static_cast<int>(i);
+        return -1;
+    }
+
+    float Header(BView* v, float y, const std::string& title, bool closed, bool take) {
+        const BRect row(1, y, Bounds().right, y + kHeaderHeight - 1);
+        Raised(v, row, kPanel);
+        v->SetHighColor(kText);
+        v->StrokeLine(BPoint(7, y + 9), BPoint(13, y + 9));
+        if (closed) v->StrokeLine(BPoint(10, y + 6), BPoint(10, y + 12));
+        Text(v, title.c_str(), 19, y + 14, Bounds().right - 22, kText, kPanel, true);
+        if (take) {
+            Hit hit;
+            hit.area = row;
+            hit.what = Hit::kHeader;
+            hit.text = title;
+            fHits.push_back(hit);
+        }
+        return y + kHeaderHeight;
+    }
+
+    // The folders of the Deskbar's menu, and the docked apps above them.
+    void ReadPrograms() {
+        fRead = system_time();
+        std::vector<ShelfGroup> groups;
+        ShelfGroup pinned;
+        {
+            std::vector<DockedApp> docked;
+            {
+                BAutolock lock(gDockedLock);
+                docked = gDockedApps;
+            }
+            for (const DockedApp& app : docked) {
+                ShelfItem item;
+                item.label = app.name;
+                item.dockKey = app.Key();
+                item.icon = fIcons.OfApp(app.Key(), app.path, app.wineIcon);
+                pinned.items.push_back(item);
+            }
+        }
+        if (!pinned.items.empty()) groups.push_back(pinned);
+        const struct { const char* folder; const char* title; } kinds[] = {
+            { "Applications", "Applications" }, { "Preferences", "Configure" }, { "Demos", "Demos" } };
+        const directory_which places[] = { B_SYSTEM_DATA_DIRECTORY, B_SYSTEM_NONPACKAGED_DATA_DIRECTORY,
+            B_USER_DATA_DIRECTORY, B_USER_NONPACKAGED_DATA_DIRECTORY };
+        for (const auto& kind : kinds) {
+            std::map<std::string, std::string> found;      // by name, in order
+            for (directory_which place : places) {
+                BPath path;
+                if (find_directory(place, &path) != B_OK || path.Append("deskbar/menu") != B_OK
+                    || path.Append(kind.folder) != B_OK) continue;
+                BDirectory folder(path.Path());
+                BEntry entry;
+                while (folder.GetNextEntry(&entry) == B_OK) {
+                    char name[B_FILE_NAME_LENGTH];
+                    BPath at;
+                    if (entry.GetName(name) == B_OK && entry.GetPath(&at) == B_OK) found[name] = at.Path();
+                }
+            }
+            if (found.empty()) continue;
+            ShelfGroup group;
+            group.title = kind.title;
+            for (const auto& program : found) {
+                ShelfItem item;
+                item.label = program.first;
+                item.path = program.second;
+                item.icon = fIcons.OfFile(program.second);
+                group.items.push_back(item);
+            }
+            groups.push_back(group);
+        }
+        fGroups.swap(groups);
+    }
+
+    void Sample() {
+        system_info info;
+        if (get_system_info(&info) != B_OK) return;
+        std::vector<cpu_info> cpus(info.cpu_count);
+        if (get_cpu_info(0, info.cpu_count, cpus.data()) == B_OK) {
+            bigtime_t active = 0;
+            for (const cpu_info& cpu : cpus) active += cpu.active_time;
+            const bigtime_t now = system_time();
+            if (fSampled != 0 && now > fSampled)
+                fCpu = std::max(0.0f, std::min(1.0f, static_cast<float>(active - fActive)
+                    / (static_cast<float>(now - fSampled) * info.cpu_count)));
+            fActive = active;
+            fSampled = now;
+        }
+        fMemory = info.max_pages > 0 ? static_cast<float>(info.used_pages) / info.max_pages : 0.0f;
+        fSwap = info.max_swap_pages > 0
+            ? static_cast<float>(info.max_swap_pages - info.free_swap_pages) / info.max_swap_pages : 0.0f;
+        BVolume boot;
+        BVolumeRoster().GetBootVolume(&boot);
+        if (boot.Capacity() > 0) fDisk = 1.0f - static_cast<float>(boot.FreeBytes()) / boot.Capacity();
+    }
+
+    float PaintMonitor(BView* v, float bottom) {
+        const bool closed = Closed("System Monitor");
+        const float height = kHeaderHeight + (closed ? 0.0f : 4 * 18.0f + 4.0f);
+        float y = bottom - height + 1;
+        y = Header(v, y, "System Monitor", closed, true);
+        if (!closed) {
+            const struct { const char* label; float level; } meters[] = {
+                { "CPU", fCpu }, { "Mem", fMemory }, { "Swap", fSwap }, { "Disk", fDisk } };
+            y += 3;
+            for (const auto& meter : meters) {
+                Text(v, meter.label, 7, y + 12, 30, kText, kPanel, false, 10.0f);
+                const BRect well(40, y + 2, Bounds().right - 6, y + 14);
+                Raised(v, well, kWell, true);
+                if (meter.level > 0.005f) {
+                    BRect fill = well.InsetByCopy(1, 1);
+                    fill.right = fill.left + std::floor(fill.Width() * meter.level);
+                    v->SetHighColor(kMeter);
+                    v->FillRect(fill);
+                }
+                BString share;
+                share << static_cast<int32>(meter.level * 100.0f + 0.5f) << "%";
+                Text(v, share.String(), well.right - 30, y + 12, 30, kText, kWell, false, 10.0f);
+                y += 18;
+            }
+        }
+        return bottom - height;
+    }
+
+    // The chosen program (Config > Themes). SuperMusicThingy is told what to do as the dock's own menu for it tells it;
+    // another is asked through the scripting of its window, which MediaPlayer has; one without it is only brought up.
+    static void PlayerCommand(uint32 command) {
+        const std::string signature = QnxMediaApp();
+        const bool superMusic = strcasecmp(signature.c_str(), kSuperMusicSignature) == 0;
+        const bool running = be_roster->IsRunning(signature.c_str());
+        if (!running && be_roster->Launch(signature.c_str()) != B_OK) return;
+        BMessenger player(signature.c_str());
+        if (!player.IsValid()) return;
+        if (superMusic) {
+            BMessage message(command);
+            if (command == 'atry') message.AddString("target_tab", "radio");
+            player.SendMessage(&message);
+            return;
+        }
+        if (!running) return;      // (it has only just started, with nothing to play yet)
+        const char* property = command == 'paus' ? "TogglePlaying" : command == 'stop' ? "Stop"
+            : command == 'next' ? "Next" : nullptr;
+        if (property != nullptr) {
+            BMessage message(B_EXECUTE_PROPERTY), reply;
+            message.AddSpecifier(property);
+            message.AddSpecifier("Window", static_cast<int32>(0));
+            int32 error = B_OK;
+            if (player.SendMessage(&message, &reply, 300000, 300000) == B_OK && reply.what != B_MESSAGE_NOT_UNDERSTOOD
+                && (reply.FindInt32("error", &error) != B_OK || error == B_OK)) return;
+        }
+        be_roster->ActivateApp(be_roster->TeamFor(signature.c_str()));
+    }
+
+    float PaintPlayer(BView* v, float bottom) {
+        const bool closed = Closed("CD Player");
+        const float height = kHeaderHeight + (closed ? 0.0f : 30.0f);
+        float y = bottom - height + 1;
+        y = Header(v, y, "CD Player", closed, true);
+        if (!closed) {
+            // (the third button: shuffle for SuperMusicThingy, the next track for another program)
+            const bool superMusic = strcasecmp(QnxMediaApp().c_str(), kSuperMusicSignature) == 0;
+            const uint32 commands[] = { 'paus', 'stop', static_cast<uint32>(superMusic ? 'shuf' : 'next'), 'atry' };
+            const float width = std::floor((Bounds().right - 12) / 4);
+            for (int i = 0; i < 4; ++i) {
+                const BRect button(6 + i * width, y + 4, 6 + (i + 1) * width - 3, y + 25);
+                Raised(v, button, kPanel);
+                const float cx = std::floor((button.left + button.right) / 2), cy = std::floor((button.top + button.bottom) / 2);
+                v->SetHighColor(kText);
+                if (i == 0) {             // play / pause
+                    v->FillTriangle(BPoint(cx - 8, cy - 5), BPoint(cx - 2, cy), BPoint(cx - 8, cy + 5));
+                    v->FillRect(BRect(cx + 1, cy - 5, cx + 3, cy + 5));
+                    v->FillRect(BRect(cx + 6, cy - 5, cx + 8, cy + 5));
+                } else if (i == 1) {      // stop
+                    v->FillRect(BRect(cx - 5, cy - 5, cx + 5, cy + 5));
+                } else if (i == 2 && !superMusic) {      // next track
+                    v->FillTriangle(BPoint(cx - 7, cy - 5), BPoint(cx - 2, cy), BPoint(cx - 7, cy + 5));
+                    v->FillTriangle(BPoint(cx - 1, cy - 5), BPoint(cx + 4, cy), BPoint(cx - 1, cy + 5));
+                    v->FillRect(BRect(cx + 5, cy - 5, cx + 7, cy + 5));
+                } else if (i == 2) {      // shuffle
+                    v->StrokeLine(BPoint(cx - 7, cy - 4), BPoint(cx + 5, cy + 4));
+                    v->StrokeLine(BPoint(cx - 7, cy + 4), BPoint(cx + 5, cy - 4));
+                    v->FillTriangle(BPoint(cx + 4, cy - 7), BPoint(cx + 8, cy - 4), BPoint(cx + 4, cy - 1));
+                    v->FillTriangle(BPoint(cx + 4, cy + 1), BPoint(cx + 8, cy + 4), BPoint(cx + 4, cy + 7));
+                } else {                  // open the player
+                    v->FillTriangle(BPoint(cx - 6, cy + 1), BPoint(cx, cy - 6), BPoint(cx + 6, cy + 1));
+                    v->FillRect(BRect(cx - 6, cy + 4, cx + 6, cy + 5));
+                }
+                Hit hit;
+                hit.area = button;
+                hit.what = Hit::kPlayer;
+                hit.number = commands[i];
+                fHits.push_back(hit);
+            }
+        }
+        return bottom - height;
+    }
+
+    // The workspaces, small, with the windows that are on them.
+    float PaintWorldView(BView* v, float bottom) {
+        const bool closed = Closed("World View");
+        uint32 columns = 0, rows = 0;
+        BPrivate::get_workspaces_layout(&columns, &rows);
+        if (columns == 0 || rows == 0) return bottom;
+        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const float cellWidth = std::floor((Bounds().right - 10) / columns);
+        const float cellHeight = std::floor(cellWidth * (screen.Height() + 1) / (screen.Width() + 1));
+        const float height = kHeaderHeight + (closed ? 0.0f : rows * cellHeight + 9.0f);
+        float y = bottom - height + 1;
+        y = Header(v, y, "World View", closed, true);
+        if (closed) return bottom - height;
+        const int32 current = current_workspace();
+        fMiniWindows.clear();
+        for (int32 i = 0; i < static_cast<int32>(columns * rows) && i < count_workspaces(); ++i) {
+            const float left = 5 + (i % columns) * cellWidth, top = y + 4 + (i / columns) * cellHeight;
+            const BRect cell(left, top, left + cellWidth - 1, top + cellHeight - 1);
+            v->SetHighColor(i == current ? kCurrent : kBlue);
+            v->FillRect(cell);
+            int32* tokens = nullptr;
+            int32 count = 0;
+            BPrivate::get_window_order(i, &tokens, &count);
+            for (int32 w = count - 1; tokens != nullptr && w >= 0; --w) {
+                client_window_info* info = get_window_info(tokens[w]);
+                if (info == nullptr) continue;
+                if (info->feel == B_NORMAL_WINDOW_FEEL && !info->is_mini && info->show_hide_level <= 0) {
+                    const float across = cell.Width() / screen.Width(), down = cell.Height() / screen.Height();
+                    BRect window(left + info->window_left * across, top + info->window_top * down,
+                        left + info->window_right * across, top + info->window_bottom * down);
+                    window = window & cell;
+                    const bool dragged = fDrag.active && fDrag.moved && fDrag.window.team == info->team
+                        && fDrag.from == i && fDrag.window.title == info->name;
+                    if (window.IsValid() && !dragged) {
+                        // (only a program's own windows can be taken: not those of this one)
+                        if (info->team != be_app->Team()) {
+                            MiniWindow mini;
+                            mini.team = info->team;
+                            mini.workspace = i;
+                            mini.area = window;
+                            mini.frame.Set(info->window_left, info->window_top, info->window_right, info->window_bottom);
+                            mini.title = info->name;
+                            fMiniWindows.push_back(mini);
+                        }
+                        v->SetHighColor(kMiniWindow);
+                        v->FillRect(window);
+                        v->SetHighColor(kEdge);
+                        v->StrokeRect(window);
+                    }
+                }
+                free(info);
+            }
+            free(tokens);
+            v->SetHighColor(i == current ? kCellRim : kEdge);
+            v->StrokeRect(cell);
+            Hit hit;
+            hit.area = cell;
+            hit.what = Hit::kWorkspace;
+            hit.number = i;
+            fHits.push_back(hit);
+        }
+        // the window being dragged goes with the pointer
+        if (fDrag.active && fDrag.moved && fDrag.window.team >= 0) {
+            const BRect held = fDrag.window.area.OffsetByCopy(fDrag.now.x - fDrag.pressed.x, fDrag.now.y - fDrag.pressed.y);
+            v->SetHighColor(kMiniWindow);
+            v->FillRect(held);
+            v->SetHighColor(kText);
+            v->StrokeRect(held);
+        }
+        return bottom - height;
+    }
+
+    std::vector<MiniWindow> fMiniWindows;
+    Drag fDrag;
+    IconStore fIcons;
+    std::vector<ShelfGroup> fGroups;
+    std::vector<Hit> fHits;
+    BPoint fPointer = BPoint(-1, -1);
+    float fScroll = 0, fContent = 0, fListBottom = 0;
+    bigtime_t fRead = 0, fSampled = 0, fActive = 0;
+    uint32 fCpus = 1;
+    float fCpu = 0, fMemory = 0, fSwap = 0, fDisk = 0;
+};
+
+// -------------------------------------------------------------------------
+// Menus, in Photon's look (hDesktop's own: Haiku's would be drawn in whatever look is installed for menus)
+// -------------------------------------------------------------------------
+static const float kMenuRow = 20.0f, kMenuGap = 8.0f;
+
+struct MenuEntry {
+    std::string label;
+    std::string folder;     // a folder: its content is a submenu
+    std::string program;    // a program (or a link to one) to start
+    uint32 command = 0;     // or a message for the taskbar ...
+    int32 value = 0;        // ... with this number
+    bool separator = false;
+    const BBitmap* icon = nullptr;
+};
+
+// The entries of a folder of the Deskbar's menu, by name.
+static std::vector<MenuEntry> FolderEntries(const std::string& path, IconStore& icons) {
+    std::map<std::string, MenuEntry> found;
+    BDirectory folder(path.c_str());
+    BEntry entry;
+    while (folder.GetNextEntry(&entry) == B_OK) {
+        char name[B_FILE_NAME_LENGTH];
+        BPath at;
+        if (entry.GetName(name) != B_OK || entry.GetPath(&at) != B_OK) continue;
+        MenuEntry item;
+        item.label = name;
+        BEntry target(at.Path(), true);
+        if (target.IsDirectory()) item.folder = at.Path();
+        else item.program = at.Path();
+        item.icon = icons.OfFile(at.Path());
+        found[name] = item;
+    }
+    std::vector<MenuEntry> entries;
+    for (const auto& item : found) entries.push_back(item.second);
+    return entries;
+}
+
+class MenuPanel : public BufferedView {
+public:
+    MenuPanel(BRect frame, const std::vector<MenuEntry>& entries)
+        : BufferedView(frame, "qnx_menu"), fEntries(entries) {}
+
+    static float HeightOf(const std::vector<MenuEntry>& entries) {
+        float height = 6.0f;
+        for (const MenuEntry& entry : entries) height += entry.separator ? kMenuGap : kMenuRow;
+        return height;
+    }
+
+    static float WidthOf(const std::vector<MenuEntry>& entries) {
+        BFont font(be_plain_font);
+        font.SetSize(11.0f);
+        float widest = 120.0f;
+        for (const MenuEntry& entry : entries) widest = std::max(widest, font.StringWidth(entry.label.c_str()) + 56.0f);
+        return std::ceil(std::min(widest, 360.0f));
+    }
+
+    void Paint(BView* v) override {
+        const BRect b = Bounds();
+        Raised(v, b, kPanel);
+        v->SetHighColor(kEdge);
+        v->StrokeRect(b);
+        float y = 3.0f - fScroll;
+        for (size_t i = 0; i < fEntries.size(); ++i) {
+            const MenuEntry& entry = fEntries[i];
+            if (entry.separator) {
+                v->SetHighColor(kPanelDark);
+                v->StrokeLine(BPoint(4, y + 3), BPoint(b.right - 4, y + 3));
+                v->SetHighColor(kPanelLight);
+                v->StrokeLine(BPoint(4, y + 4), BPoint(b.right - 4, y + 4));
+                y += kMenuGap;
+                continue;
+            }
+            const bool lit = static_cast<int32>(i) == fLit;
+            if (lit) {
+                v->SetHighColor(kSelect);
+                v->FillRect(BRect(2, y, b.right - 2, y + kMenuRow - 1));
+            }
+            Icon(v, entry.icon, BPoint(8, y + 2));
+            Text(v, entry.label.c_str(), 30, y + 14, b.right - 46, kText, lit ? kSelect : kPanel);
+            if (!entry.folder.empty()) {
+                v->SetHighColor(kText);
+                v->FillTriangle(BPoint(b.right - 11, y + 6), BPoint(b.right - 6, y + 10), BPoint(b.right - 11, y + 14));
+            }
+            y += kMenuRow;
+        }
+    }
+
+    // The entry at a point of the view, -1: none.
+    int32 EntryAt(BPoint where) const {
+        float y = 3.0f - fScroll;
+        for (size_t i = 0; i < fEntries.size(); ++i) {
+            const float height = fEntries[i].separator ? kMenuGap : kMenuRow;
+            if (where.y >= y && where.y < y + height) return fEntries[i].separator ? -1 : static_cast<int32>(i);
+            y += height;
+        }
+        return -1;
+    }
+
+    float TopOf(int32 entry) const {
+        float y = 3.0f - fScroll;
+        for (int32 i = 0; i < entry; ++i) y += fEntries[i].separator ? kMenuGap : kMenuRow;
+        return y;
+    }
+
+    // (the window locked)
+    void SetLit(int32 entry) {
+        if (entry == fLit) return;
+        fLit = entry;
+        Redraw();
+    }
+
+    void Scroll(float by) {
+        const float most = std::max(0.0f, HeightOf(fEntries) - Bounds().Height() - 1);
+        fScroll = std::max(0.0f, std::min(most, fScroll + by));
+        Redraw();
+    }
+
+    const MenuEntry& Entry(int32 i) const { return fEntries[i]; }
+
+private:
+    std::vector<MenuEntry> fEntries;
+    int32 fLit = -1;
+    float fScroll = 0;
+};
+
+static BMessenger gOpenMenu;
+static bigtime_t gMenuClosed = 0;
+
+// The first menu's window runs the whole menu: its view is given every move and click of the pointer, wherever it is, and
+// opens and closes the submenus' windows, which only show.
+class MenuRoot : public MenuPanel {
+public:
+    MenuRoot(BRect frame, const std::vector<MenuEntry>& entries, const BMessenger& target, IconStore* icons)
+        : MenuPanel(frame, entries), fTarget(target), fIcons(icons) {}
+
+    void AttachedToWindow() override {
+        SetEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+        fOpened = system_time();
+    }
+
+    void MouseMoved(BPoint where, uint32, const BMessage*) override {
+        const BPoint screen = ConvertToScreen(where);
+        int32 level = -1, entry = -1;
+        MenuPanel* panel = Find(screen, level, entry);
+        if (panel == nullptr || entry < 0) return;
+        Lit(panel, entry);
+        // the submenu of this entry, in place of any that were open further on
+        if (level < static_cast<int32>(fSubs.size()) && fSubs[level].entry == entry) return;
+        CloseAfter(level);
+        const MenuEntry& chosen = panel->Entry(entry);
+        if (chosen.folder.empty()) return;
+        const std::vector<MenuEntry> entries = FolderEntries(chosen.folder, *fIcons);
+        if (entries.empty()) return;
+        BRect parent = level == 0 ? Window()->Frame() : fSubs[level - 1].window->Frame();
+        float top = parent.top + 0.0f;
+        if (panel->LockLooper()) { top += panel->TopOf(entry) - 3.0f; panel->UnlockLooper(); }
+        const BRect screenFrame = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const float width = WidthOf(entries);
+        const float height = std::min(HeightOf(entries), screenFrame.Height() - kBarHeight - 8);
+        float left = parent.right - 2;
+        if (left + width > screenFrame.right) left = parent.left - width + 2;
+        top = std::max(screenFrame.top + 2, std::min(top, screenFrame.bottom - kBarHeight - height - 2));
+        const BRect frame(left, top, left + width - 1, top + height - 1);
+        Sub sub;
+        sub.entry = entry;
+        sub.window = NewWindow(frame);
+        sub.view = new MenuPanel(frame.OffsetToCopy(B_ORIGIN), entries);
+        sub.window->AddChild(sub.view);
+        sub.window->Show();
+        fSubs.push_back(sub);
+    }
+
+    void MouseDown(BPoint where) override {
+        int32 level = -1, entry = -1;
+        if (Find(ConvertToScreen(where), level, entry) == nullptr) Close();    // a click elsewhere
+        else fPressed = true;
+    }
+
+    void MouseUp(BPoint where) override {
+        // (the release of the click that opened the menu chooses nothing)
+        if (!fPressed && system_time() - fOpened < 400000) return;
+        fPressed = false;
+        int32 level = -1, entry = -1;
+        MenuPanel* panel = Find(ConvertToScreen(where), level, entry);
+        if (panel == nullptr || entry < 0) return;
+        const MenuEntry chosen = panel->Entry(entry);
+        if (!chosen.folder.empty()) return;
+        if (!chosen.program.empty()) {
+            entry_ref ref;
+            BEntry program(chosen.program.c_str(), true);
+            if (program.GetRef(&ref) == B_OK) be_roster->Launch(&ref);
+        } else if (chosen.command != 0) {
+            BMessage message(chosen.command);
+            message.AddInt32("team", chosen.value);
+            fTarget.SendMessage(&message);
+        }
+        Close();
+    }
+
+    void MessageReceived(BMessage* message) override {
+        if (message->what == B_MOUSE_WHEEL_CHANGED) {
+            float turn = 0;
+            BPoint where;
+            uint32 buttons = 0;
+            GetMouse(&where, &buttons, false);
+            int32 level = -1, entry = -1;
+            MenuPanel* panel = Find(ConvertToScreen(where), level, entry);
+            if (panel != nullptr && message->FindFloat("be:wheel_delta_y", &turn) == B_OK && panel->LockLooper()) {
+                CloseAfter(level);
+                panel->Scroll(turn * kMenuRow * 3);
+                panel->UnlockLooper();
+            }
+            return;
+        }
+        MenuPanel::MessageReceived(message);
+    }
+
+    void DetachedFromWindow() override { CloseAfter(0); }
+
+    static BWindow* NewWindow(BRect frame) {
+        return new BWindow(frame, "hDesktop menu", B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
+            B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES);
+    }
+
+private:
+    struct Sub { int32 entry; BWindow* window; MenuPanel* view; };
+
+    // The menu under a point of the screen, the last opened first: its place in the row of menus and the entry there.
+    MenuPanel* Find(BPoint screen, int32& level, int32& entry) {
+        for (int32 i = static_cast<int32>(fSubs.size()) - 1; i >= -1; --i) {
+            BWindow* window = i < 0 ? Window() : fSubs[i].window;
+            MenuPanel* panel = i < 0 ? static_cast<MenuPanel*>(this) : fSubs[i].view;
+            if (!window->Lock()) continue;
+            const bool there = window->Frame().Contains(screen);
+            if (there) entry = panel->EntryAt(panel->ConvertFromScreen(screen));
+            window->Unlock();
+            if (there) {
+                level = i + 1;
+                return panel;
+            }
+        }
+        return nullptr;
+    }
+
+    void Lit(MenuPanel* panel, int32 entry) {
+        if (panel->LockLooper()) {
+            panel->SetLit(entry);
+            panel->UnlockLooper();
+        }
+    }
+
+    // Closes the submenus opened from the menu at that level and further on.
+    void CloseAfter(int32 level) {
+        while (static_cast<int32>(fSubs.size()) > level) {
+            if (fSubs.back().window->Lock()) fSubs.back().window->Quit();
+            fSubs.pop_back();
+        }
+    }
+
+    void Close() {
+        gMenuClosed = system_time();
+        Window()->PostMessage(B_QUIT_REQUESTED);
+    }
+
+    std::vector<Sub> fSubs;
+    BMessenger fTarget;
+    IconStore* fIcons;
+    bigtime_t fOpened = 0;
+    bool fPressed = false;
+};
+
+static void CloseMenu() {
+    if (gOpenMenu.IsValid()) gOpenMenu.SendMessage(B_QUIT_REQUESTED);
+    gOpenMenu = BMessenger();
+}
+
+// Opens a menu above the taskbar, its left edge at x.
+static void OpenMenu(const std::vector<MenuEntry>& entries, float x, float bottom, const BMessenger& target, IconStore* icons) {
+    CloseMenu();
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const float width = MenuPanel::WidthOf(entries), height = MenuPanel::HeightOf(entries);
+    x = std::max(screen.left, std::min(x, screen.right - width));
+    const BRect frame(x, bottom - height, x + width - 1, bottom - 1);
+    BWindow* window = MenuRoot::NewWindow(frame);
+    window->AddChild(new MenuRoot(frame.OffsetToCopy(B_ORIGIN), entries, target, icons));
+    gOpenMenu = BMessenger(window);
+    window->Show();
+}
+
+// -------------------------------------------------------------------------
+// The taskbar
+// -------------------------------------------------------------------------
+struct Task {
+    team_id team;
+    std::string name;
+    const BBitmap* icon;
+    bool active;
+};
+
+struct TrayPicture {
+    int32 id;
+    std::string name;
+    BRect area;
+};
+
+class TaskbarView : public BufferedView {
+public:
+    explicit TaskbarView(BRect frame) : BufferedView(frame, "qnx_taskbar") {}
+
+    void AttachedToWindow() override {
+        Window()->SetPulseRate(500000);
+        ReadTasks();
+    }
+
+    void Pulse() override {
+        ReadTasks();
+        Redraw();
+    }
+
+    void Paint(BView* v) override {
+        const BRect b = Bounds();
+        v->SetHighColor(kPanel);
+        v->FillRect(b);
+        v->SetHighColor(kEdge);
+        v->StrokeLine(BPoint(0, 0), BPoint(b.right, 0));
+
+        // the Launch button
+        fLaunch.Set(2, 3, 84, b.bottom - 2);
+        Raised(v, fLaunch, fMenuOpen ? kActive : kPanel, fMenuOpen);
+        Icon(v, LaunchIcon(), BPoint(6, 5), 20.0f);
+        Text(v, "Launch", 31, 18, 51, kText, kPanel, false, 12.0f);
+
+        // the clock and the tray, from the right
+        time_t now = time(nullptr);
+        struct tm when;
+        localtime_r(&now, &when);
+        char clock[64];
+        strftime(clock, sizeof(clock), "%a-%d %I:%M%p", &when);
+        BFont font(be_plain_font);
+        font.SetSize(11.0f);
+        const float clockWidth = std::ceil(font.StringWidth(clock)) + 14;
+        fClock.Set(b.right - clockWidth, 3, b.right - 2, b.bottom - 2);
+        Raised(v, fClock, kPanel, true);
+        Text(v, clock, fClock.left + 6, 18, clockWidth, kText, kPanel);
+        const float trayRight = PaintTray(v, fClock.left - 4);
+
+        // a button for each program
+        const float from = fLaunch.right + 6, room = trayRight - 6 - from;
+        const float width = fTasks.empty() ? 0 : std::floor(std::min(150.0f, room / fTasks.size()));
+        for (size_t i = 0; i < fTasks.size(); ++i) {
+            const Task& task = fTasks[i];
+            const BRect button(from + i * width, 3, from + (i + 1) * width - 3, b.bottom - 2);
+            Raised(v, button, task.active ? kActive : kPanel, task.active);
+            if (width >= 24) Icon(v, task.icon, BPoint(button.left + 5, 6));
+            if (width >= 50)
+                Text(v, task.name.c_str(), button.left + 27, 18, button.Width() - 31, kText, task.active ? kActive : kPanel);
+        }
+        fTaskFrom = from;
+        fTaskWidth = width;
+    }
+
+    void MouseDown(BPoint where) override {
+        int32 buttons = 0;
+        if (Window()->CurrentMessage() != nullptr) Window()->CurrentMessage()->FindInt32("buttons", &buttons);
+        const BPoint screen = ConvertToScreen(where);
+        if (fLaunch.Contains(where)) {
+            OpenLaunchMenu();
+            return;
+        }
+        if (fClock.Contains(where)) {      // the Deskbar clock's calendar and menu
+            Forward(kDeskbarClockItemId, buttons, ConvertToScreen(BPoint(fClock.left + fClock.Width() / 2, 0)), 0);
+            return;
+        }
+        for (const TrayPicture& item : fTray) {
+            if (!item.area.Contains(where)) continue;
+            Forward(item.id, buttons, screen, 0);
+            return;
+        }
+        if (fTaskWidth > 0 && where.x >= fTaskFrom) {
+            const size_t i = static_cast<size_t>((where.x - fTaskFrom) / fTaskWidth);
+            if (i >= fTasks.size()) return;
+            const Task task = fTasks[i];
+            if ((buttons & B_SECONDARY_MOUSE_BUTTON) != 0) {
+                MenuEntry close;
+                close.label = "Close " + task.name;
+                close.command = 'qxcl';
+                close.value = task.team;
+                close.icon = task.icon;
+                OpenMenu(std::vector<MenuEntry>(1, close), screen.x, Window()->Frame().top, BMessenger(this), &fIcons);
+            } else if (task.active) {
+                do_minimize_team(BRect(), task.team, false);
+            } else {
+                do_bring_to_front_team(BRect(), task.team, false);
+                be_roster->ActivateApp(task.team);
+            }
+        }
+    }
+
+    void MessageReceived(BMessage* message) override {
+        if (message->what == 'qxcl') {
+            int32 team = -1;
+            if (message->FindInt32("team", &team) == B_OK) BMessenger(nullptr, team).SendMessage(B_QUIT_REQUESTED);
+        } else if (message->what == 'qxcf') {
+            OpenSettingsWindow();
+        } else if (message->what == B_MOUSE_WHEEL_CHANGED) {
+            float turn = 0;
+            BPoint where;
+            uint32 buttons = 0;
+            GetMouse(&where, &buttons, false);
+            if (message->FindFloat("be:wheel_delta_y", &turn) != B_OK || turn == 0) return;
+            for (const TrayPicture& item : fTray)
+                if (item.area.Contains(where)) Forward(item.id, 0, ConvertToScreen(where), turn < 0 ? 1 : -1);
+        } else {
+            BView::MessageReceived(message);
+        }
+    }
+
+private:
+    struct Click { int32 id, buttons, wheel; BPoint at; };
+
+    static void Forward(int32 id, int32 buttons, BPoint at, int32 wheel) {
+        Click* click = new Click{ id, buttons, wheel, at };
+        const thread_id thread = spawn_thread([](void* data) -> int32 {
+            Click* c = static_cast<Click*>(data);
+            ForwardClickToTrayItem(c->id, c->buttons, c->at.x, c->at.y, c->wheel);
+            if (c->id == kDeskbarClockItemId && c->buttons != 0)
+                BringClockCalendar(c->at.x, c->at.y - 8.0f, c->buttons == 1 ? 2000000 : 20000000);
+            delete c;
+            return 0;
+        }, "qnx tray click", B_NORMAL_PRIORITY, click);
+        if (thread < 0 || resume_thread(thread) != B_OK) delete click;
+    }
+
+    // The pictures of the Deskbar's tray items (the ones the dock shows too); returns where they start.
+    float PaintTray(BView* v, float right) {
+        fTray.clear();
+        std::vector<std::pair<int32, std::string> > items = AllDeskbarItems();
+        std::vector<std::pair<TrayPicture, LiveTrayPicture> > shown;
+        float total = 0;
+        {
+            BAutolock locked(gLiveTrayLock);
+            for (const auto& item : items) {
+                if (TrayItemIsLeftOut(item.second) || IsEyesItem(item.second)) continue;
+                const auto found = gLiveTrayPictures.find(item.second);
+                if (found == gLiveTrayPictures.end() || found->second.height <= 0) continue;
+                TrayPicture picture{ item.first, item.second, BRect() };
+                total += std::floor(16.0f * found->second.width / found->second.height) + 5;
+                shown.push_back(std::make_pair(picture, found->second));
+            }
+        }
+        if (shown.empty()) return right;
+        const float left = right - total - 7;
+        Raised(v, BRect(left, 3, right, Bounds().bottom - 2), kTrayGround, true);
+        float x = left + 5;
+        for (auto& item : shown) {
+            const LiveTrayPicture& p = item.second;
+            const float width = std::floor(16.0f * p.width / p.height);
+            BBitmap bitmap(BRect(0, 0, p.width - 1, p.height - 1), B_RGBA32);
+            for (int32 row = 0; row < p.height; ++row)
+                memcpy(static_cast<uint8*>(bitmap.Bits()) + row * bitmap.BytesPerRow(), p.pixels.data() + row * p.width,
+                    p.width * 4);
+            item.first.area.Set(x, 6, x + width - 1, 21);
+            v->SetDrawingMode(B_OP_ALPHA);
+            v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+            v->DrawBitmap(&bitmap, bitmap.Bounds(), item.first.area, B_FILTER_BITMAP_BILINEAR);
+            v->SetDrawingMode(B_OP_COPY);
+            fTray.push_back(item.first);
+            x += width + 5;
+        }
+        return left;
+    }
+
+    const BBitmap* LaunchIcon() {
+        if (fLaunchIcon == nullptr) {
+            fLaunchIcon = BitmapFromIconData(std::vector<uint8>(kQnxLaunchIcon, kQnxLaunchIcon + sizeof(kQnxLaunchIcon)), 20);
+        }
+        return fLaunchIcon;
+    }
+
+    void ReadTasks() {
+        std::vector<Task> tasks;
+        BList teams;
+        be_roster->GetAppList(&teams);
+        app_info active;
+        const team_id front = be_roster->GetActiveAppInfo(&active) == B_OK ? active.team : -1;
+        for (int32 i = 0; i < teams.CountItems(); ++i) {
+            const team_id team = static_cast<team_id>(reinterpret_cast<addr_t>(teams.ItemAt(i)));
+            app_info info;
+            if (team == be_app->Team() || be_roster->GetRunningAppInfo(team, &info) != B_OK
+                || (info.flags & B_BACKGROUND_APP) != 0 || strcmp(info.signature, "application/x-vnd.Be-TSKB") == 0
+                || !TeamHasUserWindow(team)) continue;
+            BPath path(&info.ref);
+            if (path.InitCheck() != B_OK) continue;
+            Task task;
+            task.team = team;
+            task.name = info.ref.name;
+            task.active = team == front;
+            std::string key = std::string("sig:") + info.signature, wineIcon;
+            DockedApp windows;
+            if (IsWineSignature(info.signature)) {
+                BPath saved;
+                if (find_directory(B_USER_CACHE_DIRECTORY, &saved) == B_OK) {
+                    BString file;
+                    file.SetToFormat("%s/wine-icons/%d.wicn", saved.Path(), static_cast<int>(team));
+                    if (BEntry(file.String()).Exists()) wineIcon = file.String();
+                }
+                if (ReadWineLaunch(team, windows)) {
+                    key = windows.Key();
+                    task.name = windows.name;
+                } else {
+                    key.clear();
+                    int32 count = 0;
+                    int32* tokens = get_token_list(team, &count);
+                    for (int32 w = 0; tokens != nullptr && w < count; ++w) {
+                        client_window_info* window = get_window_info(tokens[w]);
+                        if (window == nullptr) continue;
+                        const bool named = window->feel == B_NORMAL_WINDOW_FEEL && window->name[0] != '\0'
+                            && window->show_hide_level <= 0;
+                        if (named) task.name = window->name;
+                        free(window);
+                        if (named) break;
+                    }
+                    free(tokens);
+                }
+            }
+            task.icon = fIcons.OfApp(key, path.Path(), wineIcon);
+            tasks.push_back(task);
+        }
+        fTasks.swap(tasks);
+    }
+
+    // The Launch menu: the Deskbar menu's folders and the settings.
+    void OpenLaunchMenu() {
+        // (the click that has just closed the menu does not open it again)
+        if (system_time() - gMenuClosed < 250000) return;
+        std::vector<MenuEntry> entries;
+        const struct { const char* folder; const char* title; } kinds[] = { { "Applications", "Applications" },
+            { "Demos", "Demos" }, { "Desktop applets", "Desktop applets" }, { "Preferences", "Configure" } };
+        for (const auto& kind : kinds) {
+            MenuEntry entry;
+            entry.folder = std::string("/boot/system/data/deskbar/menu/") + kind.folder;
+            if (!BEntry(entry.folder.c_str()).Exists()) continue;
+            entry.label = kind.title;
+            entry.icon = fIcons.OfFile(entry.folder);
+            entries.push_back(entry);
+        }
+        MenuEntry line;
+        line.separator = true;
+        entries.push_back(line);
+        MenuEntry about;
+        about.label = "About this system";
+        about.program = "/boot/system/apps/AboutSystem";
+        about.icon = fIcons.OfFile(about.program);
+        entries.push_back(about);
+        MenuEntry settings;
+        settings.label = "hDesktop settings" B_UTF8_ELLIPSIS;
+        settings.command = 'qxcf';
+        settings.icon = LaunchIcon();
+        entries.push_back(settings);
+        const BRect bar = Window()->Frame();
+        OpenMenu(entries, bar.left + fLaunch.left, bar.top, BMessenger(this), &fIcons);
+    }
+
+    IconStore fIcons;
+    std::vector<Task> fTasks;
+    std::vector<TrayPicture> fTray;
+    BBitmap* fLaunchIcon = nullptr;
+    BRect fLaunch, fClock;
+    float fTaskFrom = 0, fTaskWidth = 0;
+    bool fMenuOpen = false;
+};
+
+class EdgeWindow : public BWindow {
+public:
+    EdgeWindow(BRect frame, const char* title)
+        : BWindow(frame, title, B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
+            B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_AVOID_FOCUS
+            | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES) {}
+    bool QuitRequested() override { return false; }
+};
+
+static EdgeWindow* gShelf = nullptr;
+static EdgeWindow* gTaskbar = nullptr;
+
+} // namespace qnx
+
+// (the Deskbar takes SetAutoHide() as "switch", whatever is asked for: only asked when it is the other way)
+static void QnxSetDeskbarAutoHide(BDeskbar& deskbar, bool hide) {
+    if (deskbar.IsAutoHide() != hide) deskbar.SetAutoHide(hide);
+}
+
+// "Hide the Deskbar": it goes to the top left corner and hides; how it was is kept (in the settings too, for a start after
+// hDesktop went away without putting it back) and given back when the choice is off, and when hDesktop quits.
+static bool QnxMoveDeskbarAway() {
+    BDeskbar deskbar;
+    if (!deskbar.IsRunning()) return false;
+    if (gQnxDeskbar.location < 0) {
+        bool expanded = false;
+        gQnxDeskbar.location = deskbar.Location(&expanded);
+        gQnxDeskbar.expanded = expanded;
+        gQnxDeskbar.autoHide = deskbar.IsAutoHide();
+        SaveConfiguration();
+    }
+    deskbar.SetLocation(B_DESKBAR_LEFT_TOP, false);
+    QnxSetDeskbarAutoHide(deskbar, true);
+    return true;
+}
+
+static void QnxPutDeskbarBack() {
+    if (gQnxDeskbar.location < 0) return;
+    BDeskbar deskbar;
+    if (!deskbar.IsRunning()) return;
+    // (somewhere else first: set to the place it is already at, it would stay off the screen)
+    if (deskbar.Location() == static_cast<deskbar_location>(gQnxDeskbar.location)) deskbar.SetLocation(B_DESKBAR_TOP, false);
+    deskbar.SetLocation(static_cast<deskbar_location>(gQnxDeskbar.location), gQnxDeskbar.expanded);
+    QnxSetDeskbarAutoHide(deskbar, gQnxDeskbar.autoHide);
+    gQnxDeskbar.location = -1;
+    SaveConfiguration();
+}
+
+// Called all the time by the main loop: does what the shown theme's choice asks for.
+static void UpdateDeskbarHiding() {
+    static bool hidden = false;
+    static bigtime_t last = 0;
+    const bool wanted = gHideDeskbar[gTheme];
+    const bool change = wanted ? !hidden : hidden || gQnxDeskbar.location >= 0;
+    if ((!change && !hidden) || system_time() - last < 250000) return;   // (often: it comes back when a program starts)
+    last = system_time();
+    if (!change) QnxKeepDeskbarOutOfSight();
+    else if (wanted) hidden = QnxMoveDeskbarAway();
+    else {
+        QnxPutDeskbarBack();      // (also one left hidden by a run that ended without putting it back)
+        hidden = false;
+    }
+}
+
+static void QnxThemeStart() {
+    if (qnx::gShelf != nullptr) return;
+    qnx::SetPalette(gTheme == kThemeQnxDark);
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);
+    const BRect bar(screen.left, screen.bottom - qnx::kBarHeight + 1, screen.right, screen.bottom);
+    qnx::gShelf = new qnx::EdgeWindow(shelf, "hDesktop shelf");
+    qnx::gShelf->AddChild(new qnx::ShelfView(shelf.OffsetToCopy(B_ORIGIN)));
+    qnx::gTaskbar = new qnx::EdgeWindow(bar, "hDesktop taskbar");
+    qnx::gTaskbar->AddChild(new qnx::TaskbarView(bar.OffsetToCopy(B_ORIGIN)));
+    qnx::gShelf->Show();
+    qnx::gTaskbar->Show();
+}
+
+static void QnxThemeStop() {
+    qnx::CloseMenu();
+    snooze(50000);     // (it uses the taskbar's icons)
+    for (qnx::EdgeWindow** window : { &qnx::gShelf, &qnx::gTaskbar }) {
+        if (*window != nullptr && (*window)->Lock()) (*window)->Quit();
+        *window = nullptr;
+    }
+}
+
+#endif // HDESKTOP_QNX_THEME_H

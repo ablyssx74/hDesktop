@@ -1,0 +1,3 @@
+resource app_signature "application/x-vnd.hdesktop-decorhelper";
+
+resource app_flags B_SINGLE_LAUNCH;
