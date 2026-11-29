@@ -133,6 +133,8 @@ static inline uint32 hdTransparentPopupFlag() { return gCompositor ? (uint32)B_T
 #include <Volume.h>
 #include <VolumeRoster.h>
 #include "tray_helper.h"
+#include "wallpaper_color.h"
+#include "Bitmaps.h"          // (Tracker's own pictures of the Trash)
 #include <Window.h>
 #include <NavMenu.h>
 #include <WindowInfo.h>
@@ -342,13 +344,28 @@ rgb_color gDrawerColor = {185, 200, 234, 255};
 int gDrawerTransparency = 0;
 inline bool DrawerIsTranslucent() { return gCompositor && gDrawerTransparency > 0; }
 
-// The selector's colour in use: the chosen one, or Haiku's menu selection colour.
+// "Selector/Deskbar Follow Current Wallpaper": the selector takes a colour from the wallpaper of the workspace shown (see
+// wallpaper_color.h; SnakeTracker's Deskbar follows it too, with the wallpaper behind it). A wallpaper nearly without colour
+// leaves the chosen one. On unless Haiku's own colours are asked for.
+bool gNavFollowWallpaper = true;
+rgb_color gWallpaperAccent = {70, 110, 200, 255};
+volatile bool gHaveWallpaperAccent = false;
+// "Dock Background Follows Current Wallpaper": the dock's panel is the wallpaper behind it, softly blurred under a light or
+// dark veil (as SnakeTracker's Deskbar is), in place of the colour of Haiku's Appearance settings.
+bool gDockFollowWallpaper = false;
+// Config > Look > Dock Style: the dock's panel stands upright behind the icons (the vertical shelf), or lies flat as a shelf
+// the icons stand on, which mirrors them (the horizontal shelf; a dock at the top of the screen keeps the upright panel).
+enum { kShelfVertical = 0, kShelfHorizontal = 1 };
+int32 gDockShelf = kShelfHorizontal;
+
+// The selector's colour in use: Haiku's menu selection colour, the wallpaper's, or the chosen one.
 inline rgb_color NavAccentColor() {
     if (gNavUseSystemColors) {
         rgb_color c = ui_color(B_MENU_SELECTION_BACKGROUND_COLOR);
         c.alpha = 255;
         return c;
     }
+    if (gNavFollowWallpaper && gHaveWallpaperAccent) return gWallpaperAccent;
     return gNavAccent;
 }
 
@@ -4448,19 +4465,123 @@ public:
 // The settings window has tabs (as the Linux build's): Dock, Widgets, Look, Effects, Thumbnails. The window is as tall as its tallest
 // tab (Dock), so that it does not change size when the tab changes; each tab's controls are in a pane of their own.
 // =========================================================================
-// THE LEAF MENU'S AND TRACKER'S ICONS, AS CHOSEN IN THE SETTINGS
+// THE LEAF MENU'S, TRACKER'S AND THE TRASH'S ICONS, AS CHOSEN IN THE SETTINGS
 // =========================================================================
-enum { kDockIconLeaf = 0, kDockIconTracker = 1 };
+// (the Trash has two: one for when it is empty and one for when it holds something)
+enum { kDockIconLeaf = 0, kDockIconTracker = 1, kDockIconTrashEmpty = 2, kDockIconTrashFull = 3, kDockIconCount = 4 };
 
 static std::string CustomIconPath(int which) {
+    static const char* const kFiles[kDockIconCount] = { "hdesktop_leaf_icon", "hdesktop_tracker_icon",
+        "hdesktop_trash_empty_icon", "hdesktop_trash_full_icon" };
     BPath path;
-    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
-        || path.Append(which == kDockIconLeaf ? "hdesktop_leaf_icon" : "hdesktop_tracker_icon") != B_OK) return std::string();
+    if (which < 0 || which >= kDockIconCount || find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK
+        || path.Append(kFiles[which]) != B_OK) return std::string();
     return path.Path();
 }
 
-// A picture from the bytes of a file: an HVIF icon (as Icon-O-Matic exports one), or an image the translators know, at
-// size x size.
+// Whether the Trash of any disk holds something.
+static bool TrashHasItems() {
+    BVolumeRoster roster;
+    BVolume volume;
+    while (roster.GetNextVolume(&volume) == B_OK) {
+        BPath path;
+        if (!volume.IsPersistent() || volume.IsReadOnly()
+            || find_directory(B_TRASH_DIRECTORY, &path, false, &volume) != B_OK) continue;
+        BDirectory trash(path.Path());
+        BEntry entry;
+        if (trash.InitCheck() == B_OK && trash.GetNextEntry(&entry) == B_OK) return true;
+    }
+    return false;
+}
+
+// SVG pictures are drawn by librsvg, which is loaded when one is there to draw: the package is not required.
+struct SvgLibrary {
+    bool tried = false, ok = false;
+    void* (*newFromData)(const unsigned char*, size_t, void**) = nullptr;
+    int (*renderDocument)(void*, void*, const double*, void**) = nullptr;
+    void (*unref)(void*) = nullptr;
+    void* (*surfaceCreate)(int, int, int) = nullptr;
+    void* (*create)(void*) = nullptr;
+    void (*destroy)(void*) = nullptr;
+    void (*surfaceDestroy)(void*) = nullptr;
+    void (*surfaceFlush)(void*) = nullptr;
+    unsigned char* (*surfaceData)(void*) = nullptr;
+    int (*surfaceStride)(void*) = nullptr;
+};
+
+static const SvgLibrary* LoadSvgLibrary() {
+    static SvgLibrary library;
+    static BLocker lock("hDesktop svg");
+    BAutolock locked(lock);
+    if (!library.tried) {
+        void* rsvg = dlopen("librsvg-2.so.2", RTLD_NOW | RTLD_GLOBAL);
+        void* cairo = dlopen("libcairo.so.2", RTLD_NOW | RTLD_GLOBAL);
+        void* gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_GLOBAL);
+        // (not installed yet: looked for again the next time, so that installing it is enough)
+        if (rsvg == nullptr || cairo == nullptr || gobject == nullptr) return nullptr;
+        library.tried = true;
+        auto find = [](void* image, const char* name) { return dlsym(image, name); };
+        library.newFromData = reinterpret_cast<void* (*)(const unsigned char*, size_t, void**)>(find(rsvg, "rsvg_handle_new_from_data"));
+        library.renderDocument = reinterpret_cast<int (*)(void*, void*, const double*, void**)>(find(rsvg, "rsvg_handle_render_document"));
+        library.unref = reinterpret_cast<void (*)(void*)>(find(gobject, "g_object_unref"));
+        library.surfaceCreate = reinterpret_cast<void* (*)(int, int, int)>(find(cairo, "cairo_image_surface_create"));
+        library.create = reinterpret_cast<void* (*)(void*)>(find(cairo, "cairo_create"));
+        library.destroy = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_destroy"));
+        library.surfaceDestroy = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_surface_destroy"));
+        library.surfaceFlush = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_surface_flush"));
+        library.surfaceData = reinterpret_cast<unsigned char* (*)(void*)>(find(cairo, "cairo_image_surface_get_data"));
+        library.surfaceStride = reinterpret_cast<int (*)(void*)>(find(cairo, "cairo_image_surface_get_stride"));
+        library.ok = library.newFromData && library.renderDocument && library.unref && library.surfaceCreate && library.create
+            && library.destroy && library.surfaceDestroy && library.surfaceFlush && library.surfaceData && library.surfaceStride;
+    }
+    return library.ok ? &library : nullptr;
+}
+
+static bool LooksLikeSvg(const std::vector<uint8>& data) {
+    if (data.empty() || data[0] == 0) return false;
+    const std::string start(reinterpret_cast<const char*>(data.data()), std::min<size_t>(data.size(), 4096));
+    const size_t first = start.find_first_not_of(" \t\r\n\xef\xbb\xbf");
+    return first != std::string::npos && start[first] == '<' && start.find("<svg") != std::string::npos;
+}
+
+// An SVG picture drawn into the bitmap (B_RGBA32, square), keeping its shape.
+static bool DrawSvg(const std::vector<uint8>& data, BBitmap* bitmap, int size) {
+    const SvgLibrary* svg = LoadSvgLibrary();
+    if (svg == nullptr) return false;
+    void* handle = svg->newFromData(data.data(), data.size(), nullptr);
+    if (handle == nullptr) return false;
+    void* surface = svg->surfaceCreate(0 /* ARGB32 */, size, size);
+    void* cairo = surface != nullptr ? svg->create(surface) : nullptr;
+    bool drawn = false;
+    if (cairo != nullptr) {
+        const double viewport[4] = { 0, 0, static_cast<double>(size), static_cast<double>(size) };
+        drawn = svg->renderDocument(handle, cairo, viewport, nullptr) != 0;
+        svg->destroy(cairo);
+    }
+    if (drawn) {
+        svg->surfaceFlush(surface);
+        const unsigned char* from = svg->surfaceData(surface);
+        const int stride = svg->surfaceStride(surface);
+        drawn = from != nullptr && stride >= size * 4;
+        for (int y = 0; drawn && y < size; ++y) {
+            const uint8* in = from + y * stride;
+            uint8* out = static_cast<uint8*>(bitmap->Bits()) + y * bitmap->BytesPerRow();
+            for (int x = 0; x < size; ++x, in += 4, out += 4) {
+                // (cairo's colours are multiplied by their opacity, a BBitmap's are not)
+                const unsigned alpha = in[3];
+                for (int c = 0; c < 3; ++c)
+                    out[c] = alpha == 0 ? 0 : static_cast<uint8>(std::min(255u, (in[c] * 255u + alpha / 2) / alpha));
+                out[3] = static_cast<uint8>(alpha);
+            }
+        }
+    }
+    if (surface != nullptr) svg->surfaceDestroy(surface);
+    svg->unref(handle);
+    return drawn;
+}
+
+// A picture from the bytes of a file: an HVIF icon (as Icon-O-Matic exports one), an SVG picture, or an image the
+// translators know (PNG and others), at size x size.
 static BBitmap* BitmapFromIconData(const std::vector<uint8>& data, int size) {
     if (data.size() < 4) return nullptr;
     BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
@@ -4473,9 +4594,24 @@ static BBitmap* BitmapFromIconData(const std::vector<uint8>& data, int size) {
         delete bitmap;
         return nullptr;
     }
+    if (LooksLikeSvg(data)) {
+        if (DrawSvg(data, bitmap, size)) return bitmap;
+        delete bitmap;
+        return nullptr;
+    }
     BMemoryIO stream(data.data(), data.size());
     BBitmap* image = BTranslationUtils::GetBitmap(&stream);
-    if (image == nullptr || (image->ColorSpace() != B_RGBA32 && image->ColorSpace() != B_RGB32)) {
+    // (a picture with a palette or in shades of grey, as some PNG files are, is turned into full colours)
+    if (image != nullptr && image->ColorSpace() != B_RGBA32 && image->ColorSpace() != B_RGB32) {
+        BBitmap* full = new BBitmap(image->Bounds(), B_RGBA32);
+        if (full->InitCheck() != B_OK || full->ImportBits(image) != B_OK) {
+            delete full;
+            full = nullptr;
+        }
+        delete image;
+        image = full;
+    }
+    if (image == nullptr) {
         delete image;
         delete bitmap;
         return nullptr;
@@ -4527,6 +4663,15 @@ static BBitmap* DockIconBitmap(int which, int size) {
             bitmap = BitmapFromIconFile(path.Path(), size);
     }
     if (bitmap != nullptr) return bitmap;
+    if (which == kDockIconTrashEmpty || which == kDockIconTrashFull) {     // Tracker's own pictures of it
+        bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
+        if (BPrivate::GetTrackerResources()->GetIconResource(which == kDockIconTrashFull ? R_TrashFullIcon
+                : R_TrashIcon, static_cast<icon_size>(size), bitmap) != B_OK) {
+            delete bitmap;
+            return nullptr;
+        }
+        return bitmap;
+    }
     entry_ref ref;
     if (which == kDockIconTracker ? be_roster->FindApp("application/x-vnd.Be-TRAK", &ref) != B_OK
         : get_ref_for_path("/boot/system/apps/AboutSystem", &ref) != B_OK) return nullptr;
@@ -4539,6 +4684,22 @@ static BBitmap* DockIconBitmap(int which, int size) {
 }
 
 // The picture of a chosen file: the file's own bytes if it is an icon or an image, else the icon the file has.
+// Why no icon could be had from a file, for the user.
+static const char* NoIconText(const entry_ref& ref) {
+    BPath path(&ref);
+    BString name(path.InitCheck() == B_OK ? path.Leaf() : "");
+    if (name.IFindLast(".svg") == name.Length() - 4 && name.Length() > 4 && LoadSvgLibrary() == nullptr)
+        return "SVG pictures need the librsvg package, which is not installed. Install it with HaikuDepot (or "
+#ifdef IS_HAIKU_32BIT
+            "\"pkgman install librsvg_x86\""
+#else
+            "\"pkgman install librsvg\""
+#endif
+            " in Terminal), then choose the file again.";
+    return "No icon could be read from that file. Choose an HVIF icon (as Icon-O-Matic exports it), a PNG or SVG picture or "
+        "another image, or a file that has an icon of its own.";
+}
+
 static status_t PictureOfFile(const entry_ref& ref, std::vector<uint8>& data) {
     BPath source(&ref);
     if (source.InitCheck() != B_OK) return source.InitCheck();
@@ -4600,7 +4761,7 @@ public:
         const float width = frame.Width();
         fChoose = new BButton(BRect(110.0f, 48.0f, width - 15.0f, 72.0f), "choose", "Choose Icon" B_UTF8_ELLIPSIS,
             new BMessage('eich'));
-        fChoose->SetToolTip("Choose an HVIF icon, an image, or any file whose icon you want.");
+        fChoose->SetToolTip("Choose an HVIF icon, a PNG or SVG picture, or any file whose icon you want.");
         fRestore = new BButton(BRect(110.0f, 80.0f, width - 15.0f, 104.0f), "restore", "Restore Original",
             new BMessage('eirs'));
         BButton* close = new BButton(BRect(width - 95.0f, 122.0f, width - 15.0f, 146.0f), "close", "Close",
@@ -4656,8 +4817,7 @@ public:
             std::vector<uint8> data;
             if (message->FindRef("refs", &ref) != B_OK) return;
             if (PictureOfFile(ref, data) != B_OK) {
-                BAlert* alert = new BAlert("hDesktop", "No icon could be read from that file. Choose an HVIF icon (as "
-                    "Icon-O-Matic exports it), an image, or a file that has an icon of its own.", "OK", nullptr, nullptr,
+                BAlert* alert = new BAlert("hDesktop", NoIconText(ref), "OK", nullptr, nullptr,
                     B_WIDTH_AS_USUAL, B_WARNING_ALERT);
                 alert->Go(nullptr);
                 return;
@@ -4741,7 +4901,7 @@ static void AnnounceDockIcon(int which) {
     SDL_Event event;
     SDL_zero(event);
     event.type = SDL_EVENT_WALLPAPER_CHANGED;
-    event.user.code = which == kDockIconLeaf ? 6 : 4;
+    event.user.code = which == kDockIconLeaf ? 6 : which == kDockIconTracker ? 4 : 8;
     SDL_PushEvent(&event);
 }
 
@@ -4755,6 +4915,10 @@ static BRect ConfigTabRect(int tab, float w) {
     const float left = 25.0f, width = (w - 50.0f) / kConfigTabCount;
     return BRect(left + tab * width, kConfigTabBarTop, left + (tab + 1) * width - 3.0f, kConfigTabBarBottom);
 }
+// the buttons of the bottom margin: Back up settings, Close, Restore settings
+static BRect ConfigBackupRect(float, float h) { return BRect(25.0f, h - 45.0f, 185.0f, h - 18.0f); }
+static BRect ConfigCloseRect(float w, float h) { return BRect((w - 100.0f) / 2.0f, h - 45.0f, (w + 100.0f) / 2.0f, h - 18.0f); }
+static BRect ConfigRestoreRect(float w, float h) { return BRect(w - 185.0f, h - 45.0f, w - 25.0f, h - 18.0f); }
 static float ConfigContentBottom() { return kConfigPaneTop + kConfigPaneHeight + 8.0f; }
 static float ConfigWindowHeight() { return ConfigContentBottom() + 82.0f; }
 
@@ -4928,6 +5092,8 @@ private:
 // The controls of one tab of the settings window sit on a pane that paints the backing colour and the tab's labels (the controls
 // are children of it, so the window's own drawing would be under them).
 #include "qnx_decor.h"
+#include "update_helper.h"
+#include "settings_backup.h"
 
 // the decorator that goes with a theme
 static const char* ThemeDecoratorName(int32 theme) {
@@ -4954,8 +5120,8 @@ static void MatchWindowDecorator(int32 theme) {
     if (!other.empty()) BPrivate::set_decorator(BString(other.c_str()));
 }
 
-// The offer to fetch it is a program of its own, beside hDesktop (a build that is not installed) or in a data directory.
-static bool FindDecorHelper(entry_ref& ref) {
+// hDesktop's helper programs lie beside hDesktop (a build that is not installed) or in a data directory.
+static bool FindHelper(const char* name, entry_ref& ref) {
     std::vector<std::string> paths;
     image_info info;
     int32 cookie = 0;
@@ -4963,13 +5129,13 @@ static bool FindDecorHelper(entry_ref& ref) {
         if (info.type != B_APP_IMAGE) continue;
         const std::string path(info.name);
         const size_t slash = path.rfind('/');
-        if (slash != std::string::npos) paths.push_back(path.substr(0, slash + 1) + HDESKTOP_DECOR_HELPER_NAME);
+        if (slash != std::string::npos) paths.push_back(path.substr(0, slash + 1) + name);
         break;
     }
     for (directory_which which : { B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY,
             B_SYSTEM_NONPACKAGED_DATA_DIRECTORY, B_SYSTEM_DATA_DIRECTORY }) {
         BPath path;
-        if (find_directory(which, &path) == B_OK && path.Append("hdesktop/" HDESKTOP_DECOR_HELPER_NAME) == B_OK)
+        if (find_directory(which, &path) == B_OK && path.Append("hdesktop") == B_OK && path.Append(name) == B_OK)
             paths.push_back(path.Path());
     }
     for (const std::string& path : paths) {
@@ -4988,7 +5154,7 @@ static void ShowQnxDecorWindow() {
     }
     entry_ref ref;
     const char* arguments[] = { ThemeDecoratorName(gTheme) };
-    if (!FindDecorHelper(ref) || be_roster->Launch(&ref, 1, arguments) != B_OK) {
+    if (!FindHelper(HDESKTOP_DECOR_HELPER_NAME, ref) || be_roster->Launch(&ref, 1, arguments) != B_OK) {
         BAlert* alert = new BAlert("hDesktop", "The program that fetches the window frames could not be started. Install "
             "xfwm_decorators from its releases on GitHub instead.", "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
         alert->Go(nullptr);
@@ -5097,6 +5263,9 @@ private:
     BButton*   fDrawerColorButton;
     BSlider*   fDrawerTransparencySlider = nullptr;
     BCheckBox* fNavSystemColorsCheckbox;
+    BCheckBox* fNavWallpaperCheckbox = nullptr;
+    BCheckBox* fDockWallpaperCheckbox = nullptr;
+    BMenuField* fDockShelfField = nullptr;
     BCheckBox* fDrawerSystemColorsCheckbox;
     BCheckBox* fThumbnailsCheckbox;
     BCheckBox* fAdvancedCheckbox;
@@ -5126,9 +5295,51 @@ private:
     BSlider*   fIconSizeSlider;
     BSlider*   fIconZoomSlider;
     BSlider*   fTraySizeSlider;
-    BButton*   fIconChooseButton[2] = { nullptr, nullptr };    // Look: the leaf's and Tracker's icons
-    BButton*   fIconDefaultButton[2] = { nullptr, nullptr };
+    BButton*   fIconChooseButton[kDockIconCount] = {};    // Look: the leaf's, Tracker's and the Trash's icons
+    BButton*   fIconDefaultButton[kDockIconCount] = {};
     BFilePanel* fIconPanel = nullptr;
+    BFilePanel* fBackupPanel = nullptr;      // saving a backup of the settings, or choosing one to restore
+
+    void ChooseBackupFile(bool save) {
+        delete fBackupPanel;
+        BMessenger self(this);
+        BMessage chosen(save ? 'bkto' : 'rsfr');
+        fBackupPanel = new BFilePanel(save ? B_SAVE_PANEL : B_OPEN_PANEL, &self, nullptr, B_FILE_NODE, false, &chosen);
+        if (save) {
+            char name[80];
+            const time_t now = time(nullptr);
+            strftime(name, sizeof(name), "hDesktop settings %Y-%m-%d.hdbackup", localtime(&now));
+            fBackupPanel->SetSaveText(name);
+        }
+        if (fBackupPanel->Window()->Lock()) {
+            fBackupPanel->Window()->SetTitle(save ? "Back up hDesktop's settings" : "Restore hDesktop's settings");
+            fBackupPanel->Window()->Unlock();
+        }
+        fBackupPanel->Show();
+    }
+
+    static BAlert* BackupAlert(const char* text, const char* first, const char* second = nullptr) {
+        return new BAlert("hDesktop", text, first, second, nullptr, B_WIDTH_AS_USUAL, B_INFO_ALERT);
+    }
+
+    // Starts hDesktop anew: the new one waits for this one to be gone.
+    bool RestartHDesktop() {
+        image_info info;
+        int32 cookie = 0;
+        while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
+            if (info.type != B_APP_IMAGE) continue;
+            thread_info self;
+            if (get_thread_info(find_thread(nullptr), &self) != B_OK) return false;
+            char team[16];
+            snprintf(team, sizeof(team), "%d", static_cast<int>(self.team));
+            const char* arguments[] = { info.name, "--after", team, gDebugEnabled ? "--debug" : nullptr, nullptr };
+            const thread_id next = load_image(gDebugEnabled ? 4 : 3, arguments, const_cast<const char**>(environ));
+            if (next < 0 || resume_thread(next) != B_OK) return false;
+            be_app->PostMessage(B_QUIT_REQUESTED);
+            return true;
+        }
+        return false;
+    }
     BMenuField* fMediaField = nullptr;
     BMenuField* fThemeStyleField[2] = { nullptr, nullptr };   // the theme's CPU indicator and workspace switcher: whose
     BMenuField* fWorldViewField = nullptr;                     // the QNX themes' World View: whose
@@ -5450,16 +5661,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fWorkspaceSwitcherCheckbox->SetValue(fShowWorkspaceSwitcher ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fWorkspaceSwitcherCheckbox);
 
-        for (int which = 0; which < 2; ++which) {   // Look: the leaf's and Tracker's icons
+        for (int which = 0; which < kDockIconCount; ++which) {   // Look: the leaf's, Tracker's and the Trash's icons
             BMessage* choose = new BMessage('icch');
             choose->AddInt32("which", which);
-            fIconChooseButton[which] = new BButton(BRect(76.0f, 300.0f, 216.0f, 324.0f), "icon_choose_btn",
-                which == kDockIconLeaf ? "Leaf Icon" B_UTF8_ELLIPSIS : "Tracker Icon" B_UTF8_ELLIPSIS, choose);
-            fIconChooseButton[which]->SetToolTip("Choose an HVIF icon, an image, or any file whose icon you want.");
+            static const char* const kLabels[kDockIconCount] = { "Leaf Icon" B_UTF8_ELLIPSIS, "Tracker Icon" B_UTF8_ELLIPSIS,
+                "Empty Trash Icon" B_UTF8_ELLIPSIS, "Full Trash Icon" B_UTF8_ELLIPSIS };
+            fIconChooseButton[which] = new BButton(BRect(76.0f, 300.0f, 200.0f, 324.0f), "icon_choose_btn", kLabels[which],
+                choose);
+            fIconChooseButton[which]->SetToolTip("Choose an HVIF icon, a PNG or SVG picture, or any file whose icon you want.");
             AddChild(fIconChooseButton[which]);
             BMessage* reset = new BMessage('icdf');
             reset->AddInt32("which", which);
-            fIconDefaultButton[which] = new BButton(BRect(230.0f, 300.0f, 320.0f, 324.0f), "icon_default_btn",
+            fIconDefaultButton[which] = new BButton(BRect(230.0f, 300.0f, 292.0f, 324.0f), "icon_default_btn",
                 "Default", reset);
             fIconDefaultButton[which]->SetEnabled(BEntry(CustomIconPath(which).c_str()).Exists());
             AddChild(fIconDefaultButton[which]);
@@ -5473,7 +5686,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         AddChild(fRoundedEdgesCheckbox);
         // The two colours, a row each: a swatch that shows the colour in use (it follows the colour as it is chosen), the button
         // that opens the colour control, and Use System Colors (Haiku's own menu colours instead).
-        fDrawerColorButton = new BButton(BRect(76.0f, 264.0f, 216.0f, 288.0f), "drawer_color_btn",
+        fDrawerColorButton = new BButton(BRect(76.0f, 264.0f, 232.0f, 288.0f), "drawer_color_btn",
             "Drawer Color" B_UTF8_ELLIPSIS, new BMessage(MSG_DRAWER_COLOR_OPEN));
         fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors);
         AddChild(fDrawerColorButton);
@@ -5494,15 +5707,43 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             if (!gCompositor) fDrawerTransparencySlider->Hide();
         }
 
-        fSelectorColorButton = new BButton(BRect(76.0f, 300.0f, 216.0f, 324.0f), "selector_color_btn",
-            "Selector Color" B_UTF8_ELLIPSIS, new BMessage(MSG_SELECTOR_COLOR_OPEN));
-        fSelectorColorButton->SetEnabled(!gNavUseSystemColors);
+        fSelectorColorButton = new BButton(BRect(76.0f, 300.0f, 232.0f, 324.0f), "selector_color_btn",
+            "Selector/Deskbar Color" B_UTF8_ELLIPSIS, new BMessage(MSG_SELECTOR_COLOR_OPEN));
+        fSelectorColorButton->SetEnabled(!gNavUseSystemColors && !gNavFollowWallpaper);
         AddChild(fSelectorColorButton);
         fNavSystemColorsCheckbox = new BCheckBox(BRect(230.0f, 304.0f, 250.0f, 320.0f), "nav_system_cb", nullptr,
             new BMessage(MSG_NAV_SYSTEM_COLORS_TOGGLED));
         fNavSystemColorsCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fNavSystemColorsCheckbox->SetValue(gNavUseSystemColors ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fNavSystemColorsCheckbox);
+
+        fNavWallpaperCheckbox = new BCheckBox(BRect(76.0f, 336.0f, 96.0f, 352.0f), "nav_wallpaper_cb", nullptr,
+            new BMessage('nvwp'));
+        fNavWallpaperCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fNavWallpaperCheckbox->SetValue(gNavFollowWallpaper ? B_CONTROL_ON : B_CONTROL_OFF);
+        AddChild(fNavWallpaperCheckbox);
+
+        fDockWallpaperCheckbox = new BCheckBox(BRect(76.0f, 360.0f, 96.0f, 376.0f), "dock_wallpaper_cb", nullptr,
+            new BMessage('dkwp'));
+        fDockWallpaperCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fDockWallpaperCheckbox->SetValue(gDockFollowWallpaper ? B_CONTROL_ON : B_CONTROL_OFF);
+        AddChild(fDockWallpaperCheckbox);
+
+        {   // the dock's style: its panel upright, or a shelf the icons stand on
+            BPopUpMenu* menu = new BPopUpMenu("dock_shelf_menu");
+            for (int32 style = kShelfVertical; style <= kShelfHorizontal; ++style) {
+                BMessage* choice = new BMessage('shlf');
+                choice->AddInt32("style", style);
+                BMenuItem* item = new BMenuItem(style == kShelfVertical ? "Vertical Shelf" : "Horizontal Shelf", choice);
+                item->SetMarked(gDockShelf == style);
+                menu->AddItem(item);
+            }
+            fDockShelfField = new BMenuField(BRect(150.0f, 880.0f, frame.Width() - 60.0f, 905.0f), "dock_shelf_field",
+                nullptr, menu);
+            fDockShelfField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fDockShelfField);
+            AddChild(new PillMenuFieldOverlay(fDockShelfField));
+        }
 
         // The [?] marks (their explanations show as tool tips)
         BFont plain12(be_plain_font);
@@ -5515,7 +5756,14 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             "Drawer Color."));
         AddChild(new HelpMark(BPoint(256.0f + plain12.StringWidth("Use System Colors") + 6.0f, 304.0f),
             "The dock's menus take the colors of Haiku's Appearance preferences\n(the menu background and the menu selection) in "
-            "place of Selector Color."));
+            "place of Selector/Deskbar Color."));
+        AddChild(new HelpMark(BPoint(102.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f, 340.0f),
+            "The selector takes a colour from the wallpaper, one that stands out in it. With SnakeTracker, the Deskbar\n"
+            "takes the wallpaper behind it, softly blurred, while hDesktop runs. A wallpaper nearly without colour\n"
+            "leaves Selector/Deskbar Color."));
+        AddChild(new HelpMark(BPoint(102.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f, 364.0f),
+            "The dock's panel takes the wallpaper behind it, softly blurred, in place of the color of Haiku's\n"
+            "Appearance settings. The Dock Transparency slider still sets how solid it is."));
 
         // Row 6: Window Preview Thumbnails
         BRect thumbnailsCheckboxRect(35.0f, 637.0f, 55.0f, 653.0f);
@@ -5801,13 +6049,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         // Look
         put(fRoundedEdgesCheckbox, 2, 35.0f, 14.0f);
         put(fDrawerColorButton, 2, 76.0f, 52.0f);
-        put(fDrawerSystemColorsCheckbox, 2, 230.0f, 56.0f);
+        put(fDrawerSystemColorsCheckbox, 2, 240.0f, 56.0f);
         put(fDrawerTransparencySlider, 2, 395.0f, 38.0f);
         put(fSelectorColorButton, 2, 76.0f, 88.0f);
-        put(fNavSystemColorsCheckbox, 2, 230.0f, 92.0f);
-        for (int which = 0; which < 2; ++which) {
-            put(fIconChooseButton[which], 2, 76.0f, 124.0f + which * 36.0f);
-            put(fIconDefaultButton[which], 2, 230.0f, 124.0f + which * 36.0f);
+        put(fNavSystemColorsCheckbox, 2, 240.0f, 92.0f);
+        put(fNavWallpaperCheckbox, 2, 76.0f, 124.0f);
+        put(fDockWallpaperCheckbox, 2, 76.0f, 148.0f);
+        putField(fDockShelfField, 2, 360.0f, 9.0f);
+        // (two to a row: the leaf and Tracker, then the Trash's two under them)
+        for (int which = 0; which < kDockIconCount; ++which) {
+            const float x = (which % 2) * 248.0f, y = 178.0f + (which / 2) * 36.0f;
+            put(fIconChooseButton[which], 2, 70.0f + x, y);
+            put(fIconDefaultButton[which], 2, 198.0f + x, y);
         }
         {   // the [?] marks, by where they were
             BFont plain12(be_plain_font);
@@ -5815,10 +6068,12 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             std::vector<HelpMark*> marks;
             for (int32 i = 0; i < CountChildren(); ++i)
                 if (HelpMark* mark = dynamic_cast<HelpMark*>(ChildAt(i))) marks.push_back(mark);
-            const float ys[3] = { 14.0f, 56.0f, 92.0f };
-            const float xs[3] = { 62.0f + plain12.StringWidth("Rounded Edges") + 6.0f,
-                256.0f + plain12.StringWidth("Use System Colors") + 6.0f, 256.0f + plain12.StringWidth("Use System Colors") + 6.0f };
-            for (size_t i = 0; i < marks.size() && i < 3; ++i) put(marks[i], 2, xs[i], ys[i]);
+            const float ys[5] = { 14.0f, 56.0f, 92.0f, 124.0f, 148.0f };
+            const float xs[5] = { 62.0f + plain12.StringWidth("Rounded Edges") + 6.0f,
+                266.0f + plain12.StringWidth("Use System Colors") + 6.0f, 266.0f + plain12.StringWidth("Use System Colors") + 6.0f,
+                102.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f,
+                102.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f };
+            for (size_t i = 0; i < marks.size() && i < 5; ++i) put(marks[i], 2, xs[i], ys[i]);
         }
         // Effects
         putField(fEffectsMenuField, 3, 145.0f, 12.0f);
@@ -5878,6 +6133,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             case 2: {
                 text("Rounded Edges", 62.0f, 26.0f);
+                text("Dock Style:", 280.0f, 26.0f);
                 // the two colours in use, beside their buttons (they follow a colour as it is chosen)
                 const rgb_color rim = rgb_color{110, 115, 130, 255};
                 BRect drawerSwatch(30.0f + dx, 50.0f, 62.0f + dx, 78.0f), selectorSwatch(30.0f + dx, 86.0f, 62.0f + dx, 114.0f);
@@ -5891,15 +6147,17 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 v->SetHighColor(rim);
                 v->StrokeRoundRect(selectorSwatch, 5.0f, 5.0f);
                 v->SetHighColor(rgb_color{220, 225, 235, 255});
-                text("Use System Colors", 256.0f, 68.0f);
-                text("Use System Colors", 256.0f, 104.0f);
-                for (int which = 0; which < 2; ++which) {   // the leaf's and Tracker's icons, as they are now
+                text("Use System Colors", 266.0f, 68.0f);
+                text("Use System Colors", 266.0f, 104.0f);
+                text("Selector/Deskbar Follow Current Wallpaper", 102.0f, 136.0f);
+                text("Dock Background Follows Current Wallpaper", 102.0f, 160.0f);
+                for (int which = 0; which < kDockIconCount; ++which) {   // the icons, as they are now
                     BBitmap* icon = DockIconBitmap(which, 32);
                     if (icon == nullptr) continue;
                     v->SetDrawingMode(B_OP_ALPHA);
                     v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-                    const float top = 122.0f + which * 36.0f;
-                    v->DrawBitmap(icon, BRect(30.0f + dx, top, 61.0f + dx, top + 31.0f));
+                    const float top = 176.0f + (which / 2) * 36.0f, left = 30.0f + (which % 2) * 248.0f;
+                    v->DrawBitmap(icon, BRect(left + dx, top, left + 31.0f + dx, top + 31.0f));
                     delete icon;
                 }
                 break;
@@ -6048,29 +6306,29 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         SetFont(be_plain_font);
         SetFontSize(12.0f);
 
-        // Close button at the bottom margin
-        BRect closeBtnRect((canvasWidth - 100.0f) / 2.0f, canvasHeight - 45.0f,
-                           (canvasWidth + 100.0f) / 2.0f, canvasHeight - 18.0f);
-
-        if (closeBtnRect.Contains(cursorPoint)) {
-            SetHighColor(rgb_color{100, 120, 160, 45});
-            FillRect(closeBtnRect);
-            SetHighColor(rgb_color{140, 175, 230, 255});
-        } else {
-            SetHighColor(rgb_color{40, 42, 48, 255});
-            FillRect(closeBtnRect);
-            SetHighColor(rgb_color{150, 160, 175, 255});
+        // The buttons at the bottom margin
+        {
+            font_height fh;
+            GetFontHeight(&fh);
+            const BRect rects[3] = { ConfigBackupRect(canvasWidth, canvasHeight), ConfigCloseRect(canvasWidth, canvasHeight),
+                ConfigRestoreRect(canvasWidth, canvasHeight) };
+            const char* const names[3] = { "Back up settings" B_UTF8_ELLIPSIS, "Close", "Restore settings" B_UTF8_ELLIPSIS };
+            for (int i = 0; i < 3; ++i) {
+                const BRect& rect = rects[i];
+                if (rect.Contains(cursorPoint)) {
+                    SetHighColor(rgb_color{100, 120, 160, 45});
+                    FillRect(rect);
+                    SetHighColor(rgb_color{140, 175, 230, 255});
+                } else {
+                    SetHighColor(rgb_color{40, 42, 48, 255});
+                    FillRect(rect);
+                    SetHighColor(rgb_color{150, 160, 175, 255});
+                }
+                StrokeRect(rect);
+                DrawString(names[i], BPoint(floorf(rect.left + (rect.Width() - StringWidth(names[i])) / 2.0f),
+                    rect.top + (rect.Height() + fh.ascent - fh.descent) / 2.0f));
+            }
         }
-        StrokeRect(closeBtnRect);
-
-        BString btnText("Close");
-        float btnTextW = StringWidth(btnText.String());
-
-        font_height fh;
-        GetFontHeight(&fh);
-        float textY = closeBtnRect.top + (closeBtnRect.Height() + fh.ascent - fh.descent) / 2.0f;
-
-        DrawString(btnText.String(), BPoint((canvasWidth - btnTextW) / 2.0f, textY));
     }
 
 
@@ -6078,14 +6336,14 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
     // drawn, and only those buttons: repainting the whole window at every movement made it flash on a composited desktop.
     virtual void MouseMoved(BPoint point, uint32 transit, const BMessage* message) {
         const float w = Bounds().Width(), h = Bounds().Height();
-        const BRect buttons[3] = {
+        const BRect buttons[5] = {
             ConfigShutdownRect(w),                                                   // Shutdown hDesktop
             ConfigAboutRect(w),                                                      // About hdesktop
-            BRect((w - 100.0f) / 2.0f, h - 45.0f, (w + 100.0f) / 2.0f, h - 18.0f)    // Close
+            ConfigCloseRect(w, h), ConfigBackupRect(w, h), ConfigRestoreRect(w, h)
         };
         int32 now = -1;
         if (transit != B_EXITED_VIEW && transit != B_OUTSIDE_VIEW)
-            for (int32 i = 0; i < 3; ++i)
+            for (int32 i = 0; i < 5; ++i)
                 if (buttons[i].Contains(point)) { now = i; break; }
         if (now == fHoverButton) return;
         if (fHoverButton >= 0) Invalidate(buttons[fHoverButton].InsetByCopy(-3.0f, -3.0f));
@@ -6111,8 +6369,16 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
         BRect shutdownBtnRect = ConfigShutdownRect(canvasWidth);
         BRect aboutBtnRect = ConfigAboutRect(canvasWidth);
-        BRect closeBtnRect((canvasWidth - 100.0f) / 2.0f, canvasHeight - 45.0f,
-                           (canvasWidth + 100.0f) / 2.0f, canvasHeight - 18.0f);
+        const BRect closeBtnRect = ConfigCloseRect(canvasWidth, canvasHeight);
+
+        if (ConfigBackupRect(canvasWidth, canvasHeight).Contains(point)) {
+            ChooseBackupFile(true);
+            return;
+        }
+        if (ConfigRestoreRect(canvasWidth, canvasHeight).Contains(point)) {
+            ChooseBackupFile(false);
+            return;
+        }
 
         // a tab of the tab bar
         for (int t = 0; t < kConfigTabCount; ++t) {
@@ -6176,6 +6442,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fSelectorColorButton->SetTarget(this);
         fDrawerColorButton->SetTarget(this);
         fNavSystemColorsCheckbox->SetTarget(this);
+        fNavWallpaperCheckbox->SetTarget(this);
+        fDockWallpaperCheckbox->SetTarget(this);
+        fDockShelfField->Menu()->SetTargetForItems(this);
         fDrawerSystemColorsCheckbox->SetTarget(this);
         fDrawerTransparencySlider->SetTarget(this);
         fClockCheckbox->SetTarget(this);
@@ -6197,7 +6466,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fIconSizeSlider->SetTarget(this);
         fIconZoomSlider->SetTarget(this);
         fTraySizeSlider->SetTarget(this);
-        for (int which = 0; which < 2; ++which) {
+        for (int which = 0; which < kDockIconCount; ++which) {
             fIconChooseButton[which]->SetTarget(this);
             fIconDefaultButton[which]->SetTarget(this);
         }
@@ -6373,9 +6642,49 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             }
 
+            case 'nvwp': {   // follow the wallpaper's colour (not Haiku's own colours then)
+                gNavFollowWallpaper = (fNavWallpaperCheckbox->Value() == B_CONTROL_ON);
+                if (gNavFollowWallpaper) {
+                    gNavUseSystemColors = false;
+                    fNavSystemColorsCheckbox->SetValue(B_CONTROL_OFF);
+                }
+                fSelectorColorButton->SetEnabled(!gNavUseSystemColors && !gNavFollowWallpaper);
+                SaveConfiguration();
+                Invalidate();
+                break;
+            }
+
+            case 'shlf': {   // the dock's style
+                int32 style = 0;
+                if (message->FindInt32("style", &style) != B_OK) break;
+                gDockShelf = style == kShelfHorizontal ? kShelfHorizontal : kShelfVertical;
+                SaveConfiguration();
+                SDL_Event event;
+                SDL_zero(event);
+                event.type = SDL_EVENT_WALLPAPER_CHANGED;
+                event.user.code = 7;      // (drawn again)
+                SDL_PushEvent(&event);
+                break;
+            }
+
+            case 'dkwp': {   // the dock's panel from the wallpaper
+                gDockFollowWallpaper = (fDockWallpaperCheckbox->Value() == B_CONTROL_ON);
+                SaveConfiguration();
+                SDL_Event event;
+                SDL_zero(event);
+                event.type = SDL_EVENT_WALLPAPER_CHANGED;
+                event.user.code = 7;
+                SDL_PushEvent(&event);
+                break;
+            }
+
             case MSG_NAV_SYSTEM_COLORS_TOGGLED: {
                 gNavUseSystemColors = (fNavSystemColorsCheckbox->Value() == B_CONTROL_ON);
-                fSelectorColorButton->SetEnabled(!gNavUseSystemColors);
+                if (gNavUseSystemColors) {
+                    gNavFollowWallpaper = false;
+                    fNavWallpaperCheckbox->SetValue(B_CONTROL_OFF);
+                }
+                fSelectorColorButton->SetEnabled(!gNavUseSystemColors && !gNavFollowWallpaper);
                 SaveConfiguration();
                 Invalidate();
                 break;
@@ -6942,6 +7251,60 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             }
 
+            case 'bkto': {   // save a backup of the settings
+                entry_ref folder;
+                const char* name = nullptr;
+                if (message->FindRef("directory", &folder) != B_OK || message->FindString("name", &name) != B_OK) break;
+                SaveConfiguration();
+                BPath path(&folder);
+                status_t result = path.InitCheck();
+                if (result == B_OK) result = path.Append(name);
+                if (result == B_OK) result = SettingsBackup::Save(path.Path());
+                BString text;
+                if (result == B_OK) text.SetToFormat("hDesktop's settings and chosen icons were saved in \"%s\".", path.Path());
+                else text.SetToFormat("The backup could not be saved: %s", strerror(result));
+                BackupAlert(text.String(), "OK")->Go(nullptr);
+                break;
+            }
+
+            case 'rsfr': {   // a backup was chosen: ask before it is put back
+                entry_ref ref;
+                if (message->FindRef("refs", &ref) != B_OK) break;
+                BPath path(&ref);
+                BMessage backup;
+                if (path.InitCheck() != B_OK || SettingsBackup::Load(path.Path(), backup) != B_OK) {
+                    BackupAlert("That file is not a backup of hDesktop's settings.", "OK")->Go(nullptr);
+                    break;
+                }
+                BMessage* answer = new BMessage('rsok');
+                answer->AddString("path", path.Path());
+                BAlert* alert = BackupAlert("Replace hDesktop's settings and chosen icons with those of this backup?\n\n"
+                    "The present ones are kept first, in config/settings/hdesktop_before_restore.hdbackup. hDesktop "
+                    "restarts.", "Cancel", "Restore");
+                alert->SetShortcut(0, B_ESCAPE);
+                alert->Go(new BInvoker(answer, BMessenger(this)));
+                break;
+            }
+
+            case 'rsok': {
+                const char* path = nullptr;
+                if (message->GetInt32("which", 0) != 1 || message->FindString("path", &path) != B_OK) break;
+                BMessage backup;
+                status_t result = SettingsBackup::Load(path, backup);
+                if (result == B_OK) {
+                    SaveConfiguration();
+                    result = SettingsBackup::LeaveWaiting(backup);
+                }
+                if (result != B_OK) {
+                    BString text;
+                    text.SetToFormat("The backup could not be restored: %s", strerror(result));
+                    BackupAlert(text.String(), "OK")->Go(nullptr);
+                } else if (!RestartHDesktop()) {
+                    BackupAlert("Quit hDesktop and start it again to finish restoring the backup.", "OK")->Go(nullptr);
+                }
+                break;
+            }
+
             case 'icch': {   // choose the leaf's or Tracker's icon
                 int32 which = 0;
                 if (message->FindInt32("which", &which) != B_OK) break;
@@ -6951,7 +7314,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 BMessenger self(this);
                 fIconPanel = new BFilePanel(B_OPEN_PANEL, &self, nullptr, B_FILE_NODE, false, &chosen);
                 if (fIconPanel->Window()->Lock()) {
-                    fIconPanel->Window()->SetTitle(which == kDockIconLeaf ? "Choose the leaf icon" : "Choose the Tracker icon");
+                    fIconPanel->Window()->SetTitle(which == kDockIconLeaf ? "Choose the leaf icon"
+                        : which == kDockIconTracker ? "Choose the Tracker icon"
+                        : which == kDockIconTrashEmpty ? "Choose the empty Trash's icon" : "Choose the full Trash's icon");
                     fIconPanel->Window()->Unlock();
                 }
                 fIconPanel->Show();
@@ -6961,11 +7326,10 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case 'icfp': {
                 int32 which = 0;
                 entry_ref ref;
-                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which >= kDockIconCount
                     || message->FindRef("refs", &ref) != B_OK) break;
                 if (SetCustomIcon(which, ref) != B_OK) {
-                    BAlert* alert = new BAlert("hDesktop", "No icon could be read from that file. Choose an HVIF icon (as "
-                        "Icon-O-Matic exports it), an image, or a file that has an icon of its own.", "OK", nullptr, nullptr,
+                    BAlert* alert = new BAlert("hDesktop", NoIconText(ref), "OK", nullptr, nullptr,
                         B_WIDTH_AS_USUAL, B_WARNING_ALERT);
                     alert->Go(nullptr);
                     break;
@@ -6978,7 +7342,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
             case 'icdf': {
                 int32 which = 0;
-                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1) break;
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which >= kDockIconCount) break;
                 BEntry(CustomIconPath(which).c_str()).Remove();
                 fIconDefaultButton[which]->SetEnabled(false);
                 AnnounceDockIcon(which);
@@ -10918,6 +11282,149 @@ HaikuWallpaperInfo GetActiveHaikuWallpaperInfo() {
 }
 
 
+// The blurred picture the dock's panel is drawn with: the whole screen as the wallpaper covers it, small (drawn large
+// again, smoothly). Made by the thread below, taken over by the engine when its number changes.
+struct DockBackdrop {
+    std::vector<uint8> pixels;      // BGRA, width * height
+    int width = 0, height = 0;
+    rgb_color mean = {0, 0, 0, 255};     // of the strip at the dock's edge of the screen
+};
+static DockBackdrop gDockBackdrop;
+static BLocker gDockBackdropLock("hDesktop dock backdrop");
+static volatile int32 gDockBackdropSerial = 0;     // 0: none yet
+
+static void MakeDockBackdrop(const HaikuWallpaperInfo& info, const BBitmap* picture, rgb_color ground) {
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
+    const int shrink = 12;
+    const int width = std::max(2, static_cast<int>(screenW) / shrink), height = std::max(2, static_cast<int>(screenH) / shrink);
+    const bool usable = picture != nullptr && picture->InitCheck() == B_OK
+        && (picture->ColorSpace() == B_RGB32 || picture->ColorSpace() == B_RGBA32);
+    const float imageW = usable ? picture->Bounds().Width() + 1.0f : 0.0f;
+    const float imageH = usable ? picture->Bounds().Height() + 1.0f : 0.0f;
+    std::vector<float> small(static_cast<size_t>(width) * height * 3), smooth;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float sum[3] = { 0.0f, 0.0f, 0.0f };
+            for (int j = 0; j < 3; ++j) {
+                for (int i = 0; i < 3; ++i) {
+                    const float sx = (x + (i + 0.5f) / 3.0f) * screenW / width;
+                    const float sy = (y + (j + 0.5f) / 3.0f) * screenH / height;
+                    float ix = -1.0f, iy = -1.0f;
+                    if (usable) {     // (the places of the picture as DrawWallpaperLayer() puts it)
+                        if (info.mode == kWallpaperCentered) {
+                            ix = sx - (screenW - imageW) / 2.0f;
+                            iy = sy - (screenH - imageH) / 2.0f;
+                        } else if (info.mode == kWallpaperAtOffset) {
+                            ix = sx - info.offset.x;
+                            iy = sy - info.offset.y;
+                        } else if (info.mode == kWallpaperTiled) {
+                            ix = std::fmod(sx - (screenW - imageW) / 2.0f, imageW);
+                            iy = std::fmod(sy - (screenH - imageH) / 2.0f, imageH);
+                            if (ix < 0.0f) ix += imageW;
+                            if (iy < 0.0f) iy += imageH;
+                        } else {
+                            const float scale = std::max(screenW / imageW, screenH / imageH);
+                            ix = (sx - (screenW - imageW * scale) / 2.0f) / scale;
+                            iy = (sy - (screenH - imageH * scale) / 2.0f) / scale;
+                        }
+                    }
+                    if (ix >= 0.0f && iy >= 0.0f && ix < imageW && iy < imageH) {
+                        const uint8* pixel = static_cast<const uint8*>(picture->Bits())
+                            + static_cast<size_t>(iy) * picture->BytesPerRow() + static_cast<size_t>(ix) * 4;
+                        sum[0] += pixel[0]; sum[1] += pixel[1]; sum[2] += pixel[2];
+                    } else {
+                        sum[0] += ground.blue; sum[1] += ground.green; sum[2] += ground.red;
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) small[(static_cast<size_t>(y) * width + x) * 3 + c] = sum[c] / 9.0f;
+        }
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        smooth = small;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    float sum = 0.0f;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            sum += small[(static_cast<size_t>(std::max(0, std::min(height - 1, y + dy))) * width
+                                + std::max(0, std::min(width - 1, x + dx))) * 3 + c];
+                    smooth[(static_cast<size_t>(y) * width + x) * 3 + c] = sum / 9.0f;
+                }
+            }
+        }
+        small.swap(smooth);
+    }
+    // the veil, darker over a dark picture and lighter over a light one, as judged where the dock is
+    const int strip = std::max(1, height / 7);
+    const int first = (gDockLocation == kDockLocationTop) ? 0 : height - strip;
+    float mean[3] = { 0.0f, 0.0f, 0.0f };
+    for (int y = first; y < first + strip; ++y)
+        for (int x = 0; x < width; ++x)
+            for (int c = 0; c < 3; ++c) mean[c] += small[(static_cast<size_t>(y) * width + x) * 3 + c];
+    for (int c = 0; c < 3; ++c) mean[c] /= static_cast<float>(strip) * width;
+    const bool dark = 0.0722f * mean[0] + 0.7152f * mean[1] + 0.2126f * mean[2] < 135.0f;
+    const float veil = dark ? 0.0f : 255.0f, strength = dark ? 0.35f : 0.40f;
+
+    BAutolock lock(gDockBackdropLock);
+    gDockBackdrop.width = width;
+    gDockBackdrop.height = height;
+    gDockBackdrop.pixels.assign(static_cast<size_t>(width) * height * 4, 255);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+        for (int c = 0; c < 3; ++c)
+            gDockBackdrop.pixels[i * 4 + c] = static_cast<uint8>(small[i * 3 + c] + (veil - small[i * 3 + c]) * strength + 0.5f);
+    gDockBackdrop.mean = rgb_color{static_cast<uint8>(mean[2] + (veil - mean[2]) * strength),
+        static_cast<uint8>(mean[1] + (veil - mean[1]) * strength), static_cast<uint8>(mean[0] + (veil - mean[0]) * strength), 255};
+    atomic_add(const_cast<int32*>(&gDockBackdropSerial), 1);
+}
+
+// Follows the wallpaper of the workspace shown: when another one is there, takes the selector's colour from it, and makes
+// the picture for the dock's panel (each while its setting is on).
+static int32 WallpaperColorThread(void*) {
+    BString seen;
+    for (;; snooze(500000)) {
+        const bool selector = gNavFollowWallpaper, panel = gDockFollowWallpaper;
+        if (!selector && !panel) {
+            seen = "";
+            continue;
+        }
+        const HaikuWallpaperInfo info = GetActiveHaikuWallpaperInfo();
+        const rgb_color ground = BScreen(B_MAIN_SCREEN_ID).DesktopColor(current_workspace());
+        BString key(info.path);
+        time_t changed = 0;
+        if (info.path.Length() > 0) BEntry(info.path.String()).GetModificationTime(&changed);
+        key << "|" << static_cast<int64>(changed) << "|" << info.mode << "|" << info.offset.x << "," << info.offset.y
+            << "|" << static_cast<int32>((ground.red << 16) | (ground.green << 8) | ground.blue) << "|" << selector
+            << panel << "|" << static_cast<int32>(gDockLocation);
+        if (key == seen) continue;
+        seen = key;
+        BBitmap* picture = info.path.Length() > 0 ? BTranslationUtils::GetBitmap(info.path.String()) : nullptr;
+        if (panel) {
+            MakeDockBackdrop(info, picture, ground);
+            SDL_Event event;     // (the dock is to be drawn again)
+            SDL_zero(event);
+            event.type = SDL_EVENT_WALLPAPER_CHANGED;
+            event.user.code = 7;
+            SDL_PushEvent(&event);
+        }
+        if (selector) {
+            rgb_color color = {0, 0, 0, 255};
+            const bool found = picture != nullptr && SnakeWallpaperColor::Suggest(picture, &color);
+            if (found != gHaveWallpaperAccent || (found && (color.red != gWallpaperAccent.red
+                    || color.green != gWallpaperAccent.green || color.blue != gWallpaperAccent.blue))) {
+                if (found) gWallpaperAccent = color;
+                gHaveWallpaperAccent = found;
+                SaveConfiguration();       // (SnakeTracker reads the colour there)
+                gConfigViewMessenger.SendMessage(MSG_SELECTOR_COLOR_UPDATED);
+            }
+        }
+        delete picture;
+    }
+    return 0;
+}
+
 // =========================================================================
 // THE HAIKU DESKTOP DRAW ENGINE RENDERING INTERFACE CLASS
 // =========================================================================
@@ -11858,7 +12365,7 @@ public:
 
 
         fHaikuMenuIcon = LoadLeafTexture();
-        fHaikuTrashIcon = LoadIconFromNode("/boot/trash", 128);
+        fHaikuTrashIcon = LoadTrashTexture();
 
         HaikuWallpaperInfo capturedWallpaper = GetActiveHaikuWallpaperInfo();
         fWallpaperTexture = LoadWallpaperViaTranslationKit(capturedWallpaper.path.String());
@@ -14958,6 +15465,15 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    fBgColorR = systemBg.red   / 255.0f;
 	    fBgColorG = systemBg.green / 255.0f;
 	    fBgColorB = systemBg.blue  / 255.0f;
+	    // (or the wallpaper's picture: its mean at the dock's edge stands for it where one colour is wanted)
+	    if (gDockFollowWallpaper) {
+	        TakeDockBackdrop();
+	        if (fBackdropTexture != 0) {
+	            fBgColorR = fBackdropMean.red / 255.0f;
+	            fBgColorG = fBackdropMean.green / 255.0f;
+	            fBgColorB = fBackdropMean.blue / 255.0f;
+	        }
+	    }
 
 	    // Clear the canvas with transparency (0.0f alpha)
 	    // This allows wallpaper to show through properly!
@@ -15403,9 +15919,20 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
         //DrawFilledRoundedRect(dockPlate, cornerRadius, 0.95f, 0.95f, 0.95f, fDockAlpha);
 
-        DrawFilledRoundedRect(dockPlate, cornerRadius, fBgColorR, fBgColorG, fBgColorB, fDockAlpha);
+        if (HorizontalShelf()) {
+            // (on a composited desktop the shelf goes under everything when all of it is drawn: see DrawShelfUnder())
+            if (!gCompositor) {
+                DrawShelf(dockPlate, false);
+                KeepShelfPicture(dockPlate);     // for the mirror images: see DrawShelfMirror()
+            }
+        } else {
+            if (gDockFollowWallpaper && fBackdropTexture != 0)
+                DrawBackdropRoundedRect(dockPlate, cornerRadius, fDockAlpha);
+            else
+                DrawFilledRoundedRect(dockPlate, cornerRadius, fBgColorR, fBgColorG, fBgColorB, fDockAlpha);
 
-        DrawOutlineRoundedRect(dockPlate, cornerRadius, 0.15f, 0.15f, 0.15f, fDockAlpha);
+            DrawOutlineRoundedRect(dockPlate, cornerRadius, 0.15f, 0.15f, 0.15f, fDockAlpha);
+        }
 
         glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
@@ -15733,8 +16260,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 		        glLineWidth(2.0f);
 		        glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
 		        glBegin(GL_LINES);
-		            glVertex2f(lineLeftSnappedX, dockPlate.top + 8.0f);
-		            glVertex2f(lineLeftSnappedX, dockPlate.bottom - 8.0f);
+		            glVertex2f(lineLeftSnappedX, SeparatorTop(dockPlate));
+		            glVertex2f(lineLeftSnappedX, SeparatorBottom(dockPlate));
 		        glEnd();
 		        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
 
@@ -16265,8 +16792,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         glColor4f(0.15f, 0.15f, 0.15f, SeparatorShown("trash") ? fDockAlpha * 0.5f : 0.0f);
 
         glBegin(GL_LINES);
-            glVertex2f(lineLeftSnappedX, dockPlate.top + 8.0f);
-            glVertex2f(lineLeftSnappedX, dockPlate.bottom - 8.0f);
+            glVertex2f(lineLeftSnappedX, SeparatorTop(dockPlate));
+            glVertex2f(lineLeftSnappedX, SeparatorBottom(dockPlate));
         glEnd();
 
         glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
@@ -16278,11 +16805,16 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         uint32 currentTicks = SDL_GetTicks();
         if (currentTicks - fLastTrashCheckTime > 500) {
             fLastTrashCheckTime = currentTicks;
-            if (fHaikuTrashIcon.id != 0) {
-                glDeleteTextures(1, &fHaikuTrashIcon.id);
-                fHaikuTrashIcon.id = 0;
+            // (a chosen picture only when another is wanted, or its file changed: drawing an SVG takes a while)
+            const std::string wanted = ChosenTrashIconKey();
+            if (wanted.empty() || wanted != fTrashIconKey || fHaikuTrashIcon.id == 0) {
+                fTrashIconKey = wanted;
+                if (fHaikuTrashIcon.id != 0) {
+                    glDeleteTextures(1, &fHaikuTrashIcon.id);
+                    fHaikuTrashIcon.id = 0;
+                }
+                fHaikuTrashIcon = LoadTrashTexture();
             }
-            fHaikuTrashIcon = LoadIconFromNode("/boot/trash", 128);
         }
 
         // The room of the separator before the trash, while it is there
@@ -16891,6 +17423,10 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         }
 
         FinishDockSeparators(dockPlate);
+        if (HorizontalShelf()) {
+            if (gCompositor) DrawShelfUnder(dockPlate);
+            else DrawShelfMirror(dockPlate);
+        }
 
         fLastCalculatedWidth = totalCalculatedWidth;
 
@@ -17233,6 +17769,317 @@ private:
         glEnd();
     }
 
+    // The picture made by WallpaperColorThread(), as a texture (the GL calls are this thread's).
+    void TakeDockBackdrop() {
+        if (fBackdropSerial == gDockBackdropSerial) return;
+        BAutolock lock(gDockBackdropLock);
+        fBackdropSerial = gDockBackdropSerial;
+        if (gDockBackdrop.pixels.empty()) return;
+        if (fBackdropTexture == 0) glGenTextures(1, &fBackdropTexture);
+        glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, gDockBackdrop.width, gDockBackdrop.height, 0, GL_BGRA, GL_UNSIGNED_BYTE,
+            gDockBackdrop.pixels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+        fBackdropMean = gDockBackdrop.mean;
+    }
+
+    // The panel filled with the part of that picture that is behind it (the dock's coordinates are the screen's).
+    void DrawBackdropRoundedRect(const HaikuRect& rect, float radius, float a) {
+        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+        glColor4f(1.0f, 1.0f, 1.0f, a);
+        const float corners[4][3] = { { rect.right - radius, rect.top + radius, 270.0f },
+            { rect.right - radius, rect.bottom - radius, 0.0f }, { rect.left + radius, rect.bottom - radius, 90.0f },
+            { rect.left + radius, rect.top + radius, 180.0f } };
+        glBegin(GL_POLYGON);
+        for (const auto& corner : corners) {
+            for (float angle = corner[2]; angle <= corner[2] + 90.0f; angle += 10.0f) {
+                const float rad = angle * 3.14159265f / 180.0f;
+                const float x = corner[0] + radius * std::cos(rad), y = corner[1] + radius * std::sin(rad);
+                glTexCoord2f(x / screenW, y / screenH);
+                glVertex2f(x, y);
+            }
+        }
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+
+    bool HorizontalShelf() const { return gDockShelf == kShelfHorizontal && gDockLocation != kDockLocationTop; }
+
+    // the shelf's far and near edges: the icons stand a little behind the near one
+    float ShelfBack(const HaikuRect& plate) const { return plate.bottom - 10.0f - fBaseIconSize * 0.26f; }
+    float ShelfFront(const HaikuRect& plate) const { return plate.bottom + 2.0f; }
+    float SeparatorTop(const HaikuRect& plate) const { return HorizontalShelf() ? ShelfBack(plate) + 2.0f : plate.top + 8.0f; }
+    float SeparatorBottom(const HaikuRect& plate) const {
+        return HorizontalShelf() ? ShelfFront(plate) - 2.0f : plate.bottom - 8.0f;
+    }
+
+    // The horizontal shelf: a paper-thin sheet seen from a little above, narrower at its far edge, with rounded corners and
+    // a fine light line round it, brightest at the near edge. Its colour is the panel's (or the wallpaper's picture, when
+    // the panel follows it), lighter towards the near edge.
+    // `under`: drawn behind what the buffer already holds (its colours are multiplied by their opacity there).
+    void DrawShelf(const HaikuRect& plate, bool under) {
+        auto paint = [under](float r, float g, float b, float a) {
+            if (under) glColor4f(r * a, g * a, b * a, a);
+            else glColor4f(r, g, b, a);
+        };
+        if (under) gHdBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_ONE, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+        // (its straight edges run through the middle of a row or column of pixels: on a boundary between two, the fine line
+        // round it came out a pixel higher in the corners than along the edge)
+        auto onPixel = [](float v) { return std::floor(v) + 0.5f; };
+        const float back = onPixel(ShelfBack(plate)), front = onPixel(ShelfFront(plate));
+        const float slant = fBaseIconSize * 0.45f;
+        const float frontLeft = onPixel(plate.left - slant * 0.35f), frontRight = onPixel(plate.right + slant * 0.35f);
+        const float alpha = std::max(fDockAlpha, 0.30f);
+        const bool pictured = gDockFollowWallpaper && fBackdropTexture != 0;
+
+        // the outline, each corner a curve that starts and ends a little way along its two edges
+        const float corners[4][2] = { { frontLeft + slant, back }, { frontRight - slant, back }, { frontRight, front },
+            { frontLeft, front } };
+        const float radius = std::min((front - back) * 0.5f, 12.0f);
+        std::vector<std::pair<float, float>> outline;
+        for (int i = 0; i < 4; ++i) {
+            const float* corner = corners[i];
+            auto towards = [&](const float* other) {
+                const float dx = other[0] - corner[0], dy = other[1] - corner[1];
+                const float part = std::min(0.5f, radius / std::max(1.0f, std::sqrt(dx * dx + dy * dy)));
+                return std::make_pair(corner[0] + dx * part, corner[1] + dy * part);
+            };
+            const auto from = towards(corners[(i + 3) % 4]), to = towards(corners[(i + 1) % 4]);
+            for (int step = 0; step <= 8; ++step) {
+                const float t = step / 8.0f, u = 1.0f - t;
+                outline.push_back({ u * u * from.first + 2.0f * u * t * corner[0] + t * t * to.first,
+                    u * u * from.second + 2.0f * u * t * corner[1] + t * t * to.second });
+            }
+        }
+        auto nearness = [back, front](float y) { return std::max(0.0f, std::min(1.0f, (y - back) / (front - back))); };
+        auto sheet = [&outline](const std::function<void(float, float)>& colour, bool textured) {
+            const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+            glBegin(GL_POLYGON);
+            for (const auto& point : outline) {
+                colour(point.first, point.second);
+                if (textured) glTexCoord2f(point.first / (screen.Width() + 1.0f), point.second / (screen.Height() + 1.0f));
+                glVertex2f(point.first, point.second);
+            }
+            glEnd();
+        };
+        auto outlineStroke = [&]() {
+            glEnable(GL_LINE_SMOOTH);
+            glLineWidth(1.0f);
+            glBegin(GL_LINE_LOOP);
+            for (const auto& point : outline) {
+                paint(1.0f, 1.0f, 1.0f, 0.14f + 0.46f * nearness(point.second));
+                glVertex2f(point.first, point.second);
+            }
+            glEnd();
+            glDisable(GL_LINE_SMOOTH);
+        };
+        if (under) outlineStroke();
+        if (pictured) {
+            // (behind, the sheen goes first: it is the nearer of the two)
+            auto sheen = [&]() { sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, 0.02f + 0.14f * nearness(y)); }, false); };
+            if (under) sheen();
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+            sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, alpha * (0.6f + 0.4f * nearness(y))); }, true);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDisable(GL_TEXTURE_2D);
+            if (!under) sheen();
+        } else {
+            sheet([&](float, float y) {
+                const float t = nearness(y), light = 0.30f * t;
+                paint(fBgColorR + (1.0f - fBgColorR) * light, fBgColorG + (1.0f - fBgColorG) * light,
+                    fBgColorB + (1.0f - fBgColorB) * light, alpha * (0.55f + 0.45f * t));
+            }, false);
+        }
+        if (!under) outlineStroke();
+        else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    // The system's views over the tray (Workspaces, ProcessController) are windows of their own, not in the dock's picture:
+    // for the mirror image they are taken from the screen, twice a second.
+    struct HostedPicture {
+        BBitmap* picture = nullptr;
+        BRect frame;
+        bigtime_t when = 0;
+    };
+    HostedPicture fHostedPictures[2];
+
+    const HostedPicture* HostedPictureOf(int which) {
+        BWindow* window = which == 0 ? static_cast<BWindow*>(gWorkspacesWindow) : static_cast<BWindow*>(gProcessControllerWindow);
+        HostedPicture& held = fHostedPictures[which];
+        if (window == nullptr || !window->Lock()) return nullptr;
+        const bool hidden = window->IsHidden();
+        const BRect frame = window->Frame();
+        window->Unlock();
+        if (hidden) return nullptr;
+        if (held.picture == nullptr || held.frame != frame || system_time() - held.when > 500000) {
+            if (held.picture == nullptr || held.frame != frame) {
+                delete held.picture;
+                held.picture = new BBitmap(frame.OffsetToCopy(B_ORIGIN), B_RGB32);
+                held.frame = frame;
+            }
+            BRect part = frame;
+            if (held.picture->InitCheck() != B_OK || BScreen(B_MAIN_SCREEN_ID).ReadBitmap(held.picture, false, &part) != B_OK)
+                return nullptr;
+            held.when = system_time();
+        }
+        return &held;
+    }
+
+    // What stands on the horizontal shelf (icons, tray items, widgets) is mirrored below the foot of each, fading away.
+    // The part of the buffer they stand in:
+    static const int kMirrorHigh = 22, kMirrorStanding = 46;    // the mirror's height, how far up an item's foot is looked for
+    struct ShelfPicture {
+        float left = 0, top = 0;
+        int width = 0, rows = 0;
+        std::vector<uint8> pixels;      // RGBA, the top row first
+    };
+    ShelfPicture fShelfBefore;          // without a compositor: the shelf before anything stood on it
+
+    float MirrorLine(const HaikuRect& plate) const { return plate.bottom - 10.0f; }
+
+    bool ReadShelfPicture(const HaikuRect& plate, ShelfPicture& picture) {
+        const float line = MirrorLine(plate);
+        GLdouble modelview[16], projection[16];
+        GLint viewport[4];
+        glGetDoublev(GL_MODELVIEW_MATRIX, modelview);
+        glGetDoublev(GL_PROJECTION_MATRIX, projection);
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        picture.left = std::floor(std::max(0.0f, plate.left - 20.0f));
+        picture.top = std::floor(line - kMirrorStanding);
+        GLdouble ax, ay, az;
+        if (gluProject(picture.left, picture.top, 0.0, modelview, projection, viewport, &ax, &ay, &az) != GL_TRUE) return false;
+        const int x = static_cast<int>(ax + 0.5), topRow = static_cast<int>(ay + 0.5);     // (rows count upwards)
+        const int width = std::min(static_cast<int>(plate.right - plate.left) + 40, viewport[0] + viewport[2] - x);
+        const int rows = std::min(static_cast<int>(line - picture.top) + 4, topRow - viewport[1]);
+        if (width <= 4 || rows <= 4 || x < viewport[0]) return false;
+        std::vector<uint8> read(static_cast<size_t>(width) * rows * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(x, topRow - rows, width, rows, GL_RGBA, GL_UNSIGNED_BYTE, read.data());
+        picture.width = width;
+        picture.rows = rows;
+        picture.pixels.resize(read.size());
+        for (int y = 0; y < rows; ++y)
+            memcpy(&picture.pixels[static_cast<size_t>(y) * width * 4], &read[static_cast<size_t>(rows - 1 - y) * width * 4],
+                static_cast<size_t>(width) * 4);
+        return true;
+    }
+
+    // `above`: what stands on the shelf, see-through where nothing does (its colours multiplied by their opacity). The
+    // system's widgets are added to it, and the mirror images drawn over what the buffer holds.
+    void DrawMirrorImages(const HaikuRect& plate, ShelfPicture& above) {
+        const float line = MirrorLine(plate), left = above.left, top = above.top;
+        const int width = above.width, rows = above.rows;
+        for (int which = 0; which < 2; ++which) {
+            const HostedPicture* hosted = HostedPictureOf(which);
+            if (hosted == nullptr) continue;
+            const uint8* bits = static_cast<const uint8*>(hosted->picture->Bits());
+            for (int y = 0; y <= hosted->frame.IntegerHeight(); ++y) {
+                const int row = static_cast<int>(hosted->frame.top - top) + y;
+                if (row < 0 || row >= rows) continue;
+                for (int column = 0; column <= hosted->frame.IntegerWidth(); ++column) {
+                    const int at = static_cast<int>(hosted->frame.left - left) + column;
+                    if (at < 0 || at >= width) continue;
+                    const uint8* from = bits + y * hosted->picture->BytesPerRow() + column * 4;
+                    uint8* to = &above.pixels[(static_cast<size_t>(row) * width + at) * 4];
+                    to[0] = from[2]; to[1] = from[1]; to[2] = from[0]; to[3] = 255;
+                }
+            }
+        }
+        // each item (a run of columns with something to be seen, apart from the next by a few empty ones)
+        const int outRows = rows + kMirrorHigh;
+        std::vector<uint8> mirror(static_cast<size_t>(width) * outRows * 4, 0);
+        std::vector<int> foot(width, -1);
+        for (int column = 0; column < width; ++column)
+            for (int row = rows - 1; row >= 0; --row)
+                if (above.pixels[(static_cast<size_t>(row) * width + column) * 4 + 3] > 60) {
+                    foot[column] = row;
+                    break;
+                }
+        for (int column = 0; column < width;) {
+            if (foot[column] < 0) { ++column; continue; }
+            int end = column, empty = 0, lowest = foot[column];
+            for (int next = column + 1; next < width && empty < 3; ++next) {
+                if (foot[next] < 0) { ++empty; continue; }
+                empty = 0;
+                end = next;
+                lowest = std::max(lowest, foot[next]);
+            }
+            // (what stands higher than the icons, a widget in the middle of the dock, has its mirror image on the shelf
+            // like theirs, not in the air under it)
+            const int start = std::max(lowest, static_cast<int>(line - top) - 5);
+            for (int k = 0; k < kMirrorHigh && lowest - k >= 0 && start + 1 + k < outRows; ++k) {
+                const float strength = 0.45f * (1.0f - static_cast<float>(k) / kMirrorHigh);
+                for (int at = column; at <= end; ++at) {
+                    const uint8* from = &above.pixels[(static_cast<size_t>(lowest - k) * width + at) * 4];
+                    uint8* to = &mirror[(static_cast<size_t>(start + 1 + k) * width + at) * 4];
+                    for (int c = 0; c < 4; ++c) to[c] = static_cast<uint8>(from[c] * strength);
+                }
+            }
+            column = end + 1;
+        }
+        if (fMirrorTexture == 0) glGenTextures(1, &fMirrorTexture);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, fMirrorTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, outRows, 0, GL_RGBA, GL_UNSIGNED_BYTE, mirror.data());
+        if (gCompositor) gHdBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        else glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        glBegin(GL_QUADS);
+            glTexCoord2f(0.0f, 0.0f); glVertex2f(left, top);
+            glTexCoord2f(1.0f, 0.0f); glVertex2f(left + width, top);
+            glTexCoord2f(1.0f, 1.0f); glVertex2f(left + width, top + outRows);
+            glTexCoord2f(0.0f, 1.0f); glVertex2f(left, top + outRows);
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+        if (!gCompositor) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    }
+
+    // On a composited desktop the buffer holds only what stands on the shelf: it is mirrored, and the shelf is then drawn
+    // behind all of it.
+    void DrawShelfUnder(const HaikuRect& plate) {
+        glEnable(GL_BLEND);     // (the last thing drawn may have switched it off)
+        ShelfPicture above;
+        if (ReadShelfPicture(plate, above)) DrawMirrorImages(plate, above);
+        DrawShelf(plate, true);
+    }
+
+    // Without one the buffer holds the picture of the screen behind the dock too: what stands on the shelf is what has
+    // changed since the shelf was drawn.
+    void KeepShelfPicture(const HaikuRect& plate) {
+        if (!ReadShelfPicture(plate, fShelfBefore)) fShelfBefore.width = 0;
+    }
+
+    void DrawShelfMirror(const HaikuRect& plate) {
+        glEnable(GL_BLEND);
+        ShelfPicture above;
+        if (!ReadShelfPicture(plate, above) || above.width != fShelfBefore.width || above.rows != fShelfBefore.rows) return;
+        for (size_t i = 0; i < above.pixels.size(); i += 4) {
+            uint8* now = &above.pixels[i];
+            const uint8* was = &fShelfBefore.pixels[i];
+            const int change = std::max({ std::abs(now[0] - was[0]), std::abs(now[1] - was[1]), std::abs(now[2] - was[2]) });
+            // (a slight change, a soft shadow or the edge of a shape, counts for less)
+            const int opacity = std::min(255, change * 10);
+            for (int c = 0; c < 3; ++c) now[c] = static_cast<uint8>(now[c] * opacity / 255);
+            now[3] = static_cast<uint8>(opacity);
+        }
+        DrawMirrorImages(plate, above);
+    }
+
     void DrawOutlineRoundedRect(const HaikuRect& rect, float radius, float r, float g, float b, float a) {
         glColor4f(r, g, b, a);
         glLineWidth(1.0f);
@@ -17482,6 +18329,22 @@ private:
         return texture;
     }
 
+    // The Trash's picture as it is now, empty or not: the one chosen for that, else the system's (Tracker changes it).
+    HaikuTexture LoadTrashTexture() {
+        HaikuTexture custom = LoadChosenIconTexture(TrashHasItems() ? kDockIconTrashFull : kDockIconTrashEmpty, 128);
+        if (custom.id != 0) return custom;
+        return LoadIconFromNode("/boot/trash", 128);
+    }
+
+    // Which chosen picture the Trash is to show now (empty: none, the system's).
+    static std::string ChosenTrashIconKey() {
+        const int which = TrashHasItems() ? kDockIconTrashFull : kDockIconTrashEmpty;
+        BEntry entry(CustomIconPath(which).c_str());
+        time_t changed = 0;
+        if (!entry.Exists() || entry.GetModificationTime(&changed) != B_OK) return std::string();
+        return std::to_string(which) + ":" + std::to_string(static_cast<long long>(changed));
+    }
+
     HaikuTexture LoadLeafTexture() {
         HaikuTexture custom = LoadChosenIconTexture(kDockIconLeaf, 128);
         return custom.id != 0 ? custom : LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
@@ -17694,8 +18557,8 @@ private:
             glLineWidth(2.0f);
             glColor4f(0.15f, 0.15f, 0.15f, fDockAlpha * 0.5f);
             glBegin(GL_LINES);
-                glVertex2f(at, plate.top + 8.0f);
-                glVertex2f(at, plate.bottom - 8.0f);
+                glVertex2f(at, SeparatorTop(plate));
+                glVertex2f(at, SeparatorBottom(plate));
             glEnd();
             glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
         }
@@ -17781,6 +18644,9 @@ public:
         SaveConfiguration();
         SyncDockWithRunningDeskbarApps();
     }
+
+    // (loaded anew at the next drawing)
+    void ReloadTrashIcon() { fLastTrashCheckTime = 0; fTrashIconKey.clear(); }
 
     void ReloadLeafIcon() {
         HaikuTexture fresh = LoadLeafTexture();
@@ -17905,6 +18771,10 @@ private:
 
     int fWidth, fHeight;
     float fBgColorR, fBgColorG, fBgColorB;
+    GLuint fMirrorTexture = 0;
+    GLuint fBackdropTexture = 0;          // the wallpaper's picture for the panel, and which one it is
+    int32 fBackdropSerial = 0;
+    rgb_color fBackdropMean = {0, 0, 0, 255};
     HaikuRect fDeskbarBounds;
 
     // Vector list array tracking real system files dynamically
@@ -17943,6 +18813,7 @@ private:
     bool         fHasStencil = false;
     HaikuTexture fHaikuMenuIcon;
     HaikuTexture fHaikuTrashIcon;
+    std::string fTrashIconKey;      // see ChosenTrashIconKey()
 
     bool      fShowMainMenu = false;
     HaikuRect fMainMenuBounds = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -18153,6 +19024,12 @@ void SaveConfiguration() {
                 (static_cast<int32>(gNavAccent.green) << 8) | static_cast<int32>(gNavAccent.blue));
             settingsMsg.AddBool("nav_rounded_edges", gNavRoundedEdges);
             settingsMsg.AddBool("nav_use_system_colors", gNavUseSystemColors);
+            settingsMsg.AddBool("nav_follow_wallpaper", gNavFollowWallpaper);
+            settingsMsg.AddBool("dock_follow_wallpaper", gDockFollowWallpaper);
+            settingsMsg.AddInt32("dock_shelf", gDockShelf);
+            if (gHaveWallpaperAccent)
+                settingsMsg.AddInt32("nav_wallpaper_accent", (static_cast<int32>(gWallpaperAccent.red) << 16) |
+                    (static_cast<int32>(gWallpaperAccent.green) << 8) | static_cast<int32>(gWallpaperAccent.blue));
             settingsMsg.AddBool("drawer_use_system_colors", gDrawerUseSystemColors);
             settingsMsg.AddBool("drawer_color_auto", gDrawerColorAuto);
             settingsMsg.AddInt32("drawer_color", (static_cast<int32>(gDrawerColor.red) << 16) |
@@ -18277,6 +19154,18 @@ void LoadConfiguration() {
                 }
                 if (settingsMsg.FindBool("nav_rounded_edges", &valBool) == B_OK) gNavRoundedEdges = valBool;
                 if (settingsMsg.FindBool("nav_use_system_colors", &valBool) == B_OK) gNavUseSystemColors = valBool;
+                if (settingsMsg.FindBool("nav_follow_wallpaper", &valBool) == B_OK) gNavFollowWallpaper = valBool;
+                else gNavFollowWallpaper = !gNavUseSystemColors;     // (new: on, unless Haiku's own colours are chosen)
+                if (settingsMsg.FindBool("dock_follow_wallpaper", &valBool) == B_OK) gDockFollowWallpaper = valBool;
+                int32 shelf;
+                if (settingsMsg.FindInt32("dock_shelf", &shelf) == B_OK)
+                    gDockShelf = shelf == kShelfHorizontal ? kShelfHorizontal : kShelfVertical;
+                int32 wallpaperColor;
+                if (settingsMsg.FindInt32("nav_wallpaper_accent", &wallpaperColor) == B_OK) {
+                    gWallpaperAccent = rgb_color{static_cast<uint8>((wallpaperColor >> 16) & 0xFF),
+                        static_cast<uint8>((wallpaperColor >> 8) & 0xFF), static_cast<uint8>(wallpaperColor & 0xFF), 255};
+                    gHaveWallpaperAccent = true;
+                }
                 if (settingsMsg.FindBool("drawer_use_system_colors", &valBool) == B_OK) gDrawerUseSystemColors = valBool;
                 if (settingsMsg.FindBool("drawer_color_auto", &valBool) == B_OK) gDrawerColorAuto = valBool;
                 if (settingsMsg.FindInt32("drawer_color", &valInt32) == B_OK) {
@@ -18611,6 +19500,30 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* use
     return size * nmemb;
 }
 
+// The window that offers to download and install an update is a program of its own. It replaces itself along with the rest
+// of the package, so a copy in the cache folder is run.
+static bool StartUpdateHelper(const char* newVersion, const char* runningVersion) {
+    entry_ref ref;
+    if (!FindHelper(HDESKTOP_UPDATE_HELPER_NAME, ref)) return false;
+    BPath installed(&ref), copy;
+    if (find_directory(B_USER_CACHE_DIRECTORY, &copy) != B_OK || copy.Append("hdesktop") != B_OK
+        || create_directory(copy.Path(), 0755) != B_OK || copy.Append(HDESKTOP_UPDATE_HELPER_NAME) != B_OK) return false;
+    unlink(copy.Path());                 // (one still open keeps its own file)
+    {
+        BFile from(installed.Path(), B_READ_ONLY);
+        BFile to(copy.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+        if (from.InitCheck() != B_OK || to.InitCheck() != B_OK) return false;
+        char buffer[16384];
+        ssize_t read;
+        while ((read = from.Read(buffer, sizeof(buffer))) > 0)
+            if (to.Write(buffer, read) != read) return false;
+        if (read < 0 || to.SetPermissions(0755) != B_OK) return false;
+    }
+    const char* arguments[] = { copy.Path(), newVersion, runningVersion, nullptr };
+    const thread_id helper = load_image(3, arguments, const_cast<const char**>(environ));
+    return helper >= 0 && resume_thread(helper) == B_OK;
+}
+
 static int32 BackgroundUpdateChecker(void* data) {
     DebugLog("[hdesktop update] checker thread started, local version = '%s'\n", APP_LOCAL_VERSION);
 
@@ -18686,7 +19599,14 @@ static int32 BackgroundUpdateChecker(void* data) {
         (int)remMajor, (int)remMinor, (int)remRevision, (int)remoteFlattened);
 
     if (remoteFlattened > currentFlattened) {
-        DebugLog("[hdesktop update] update available -- sending notification\n");
+        char newVersion[40], runningVersion[40];
+        snprintf(newVersion, sizeof(newVersion), "%d.%d.%d", (int)remMajor, (int)remMinor, (int)remRevision);
+        snprintf(runningVersion, sizeof(runningVersion), "%d.%d.%d", (int)curMajor, (int)curMinor, (int)curRevision);
+        if (StartUpdateHelper(newVersion, runningVersion)) {
+            DebugLog("[hdesktop update] update available -- " HDESKTOP_UPDATE_HELPER_NAME " started\n");
+            return B_OK;
+        }
+        DebugLog("[hdesktop update] update available, no helper -- sending notification\n");
 
         BNotification updateAlert(B_INFORMATION_NOTIFICATION);
         updateAlert.SetGroup("hDesktop");
@@ -18785,6 +19705,19 @@ int main(int argc, char* argv[]) {
     // global init racing with the dock's other background threads later.
     curl_global_init(CURL_GLOBAL_DEFAULT);
 
+    // Started by the one before (to put back a backup of the settings): that one has to be gone first.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--after") != 0) continue;
+        const team_id before = static_cast<team_id>(atoi(argv[i + 1]));
+        const bigtime_t until = system_time() + 20000000;
+        team_info info;
+        while (before > 0 && get_team_info(before, &info) == B_OK) {
+            if (system_time() > until) return 1;
+            snooze(100000);
+        }
+        snooze(500000);
+    }
+
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     setenv("MESA_GLSL_CACHE_DISABLE", "true", 1); // older Mesa versions' name for the same switch
 
@@ -18829,7 +19762,12 @@ int main(int argc, char* argv[]) {
     // Load settings (including the dock's screen edge) before computing any
     // geometry that depends on it.
     dockAlwaysOnTop = gCompositor;      // Auto-Raise, until the settings say otherwise
+    SettingsBackup::ApplyWaiting();
     LoadConfiguration();
+    {
+        const thread_id watcher = spawn_thread(WallpaperColorThread, "wallpaper color", B_LOW_PRIORITY, nullptr);
+        if (watcher >= 0) resume_thread(watcher);
+    }
     AvoidDeskbarEdge();
     WallpaperWatcher wallpaperWatcher;
     if (be_app != nullptr && be_app->Lock()) {
@@ -19056,6 +19994,13 @@ int main(int argc, char* argv[]) {
                 else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 2) {
                     desktopEngine.TrackerFadeStarted(gTrackerFadeStart, gTrackerFadeMs, gTrackerFadeEffect);
                     needsRender = true;
+                }
+                else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 8) {
+                    desktopEngine.ReloadTrashIcon();
+                    needsRender = true;
+                }
+                else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED && incomingEventPackage.user.code == 7) {
+                    needsRender = true;     // (a new picture for the dock's panel)
                 }
                 else if (incomingEventPackage.type == SDL_EVENT_WALLPAPER_CHANGED) {
                     desktopEngine.ReloadWallpaperBackground(incomingEventPackage.user.code == 1 || incomingEventPackage.user.code == 3,

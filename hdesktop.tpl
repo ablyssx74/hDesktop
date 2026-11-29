@@ -18,6 +18,7 @@ requires {
 	haiku
 	libsdl2$(is32bit)
 	curl$(is32bit)
+	librsvg$(is32bit)
 }	
 urls {
 	"https://github.com/ablyssx74/hdesktop"

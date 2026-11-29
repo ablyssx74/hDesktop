@@ -1,0 +1,3 @@
+resource app_signature "application/x-vnd.hdesktop-updatehelper";
+
+resource app_flags B_SINGLE_LAUNCH;

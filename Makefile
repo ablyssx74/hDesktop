@@ -53,6 +53,9 @@ endif
 # The window that fetches the QNX themes' window decorators: a program of its own.
 DECOR_TARGET = hDesktopDecorHelper
 
+# The window that offers an update of hDesktop, downloads and installs it.
+UPDATE_TARGET = hDesktopUpdateHelper
+
 # Shared linking assets
 # -lgame: BDirectWindow's own symbols live in Haiku's separate Game Kit lib,
 # not libbe itself -- needed for SetupDirectCaptureIfNeeded()'s DirectCaptureWindow.
@@ -63,7 +66,7 @@ LIBS = -L./lib -lbe -lgame -ltracker -ltranslation -lmedia -lSDL2 -lGL -lGLU -ll
 LDFLAGS = $(INCLUDE) -Wl,--gc-sections -s $(SNAKE_RPATH)
 
 # Master target execution rule
-all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET)
+all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET)
 
 $(HELPER_TARGET): tray_helper.cpp tray_helper.h tray_helper.rdef
 	$(HELPER_CXX) -O2 -Wall -I/boot/system/develop/headers/private/interface -o $(HELPER_TARGET) tray_helper.cpp -lbe
@@ -77,7 +80,13 @@ $(DECOR_TARGET): decor_helper.cpp qnx_decor.h decor_helper.rdef
 	xres -o $(DECOR_TARGET) decor_helper.rsrc
 	mimeset -f $(DECOR_TARGET)
 
-hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h
+$(UPDATE_TARGET): update_helper.cpp update_helper.h update_helper.rdef
+	$(CXX) -O2 -Wall $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(UPDATE_TARGET) update_helper.cpp -lbe -lshared -lcurl
+	rc -o update_helper.rsrc update_helper.rdef
+	xres -o $(UPDATE_TARGET) update_helper.rsrc
+	mimeset -f $(UPDATE_TARGET)
+
+hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)
@@ -101,7 +110,7 @@ $(GUI_OBJS): VERSION
 
 # Deep system cleaning target
 clean:
-	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET)
+	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET)
 	rm -f $(NAME) *.hpkg
 	rm -rf build
 
@@ -122,6 +131,7 @@ release: all
 	mkdir -p $(PACKAGE_DIR)/data/$(GUI_TARGET)
 	cp -a $(HELPER_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(HELPER_TARGET)
 	cp -a $(DECOR_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(DECOR_TARGET)
+	cp -a $(UPDATE_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(UPDATE_TARGET)
 	ln -s /boot/system/apps/$(GUI_TARGET) $(PACKAGE_DIR)/bin/$(GUI_TARGET)
 	ln -s /boot/system/apps/$(GUI_TARGET) $(PACKAGE_DIR)/data/deskbar/menu/Applications/$(GUI_TARGET)
 	package create -C $(PACKAGE_DIR) $(GUI_TARGET)-$(VERSION)-$(REVISION)-$(ARCH).hpkg	
