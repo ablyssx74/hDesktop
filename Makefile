@@ -77,7 +77,7 @@ $(DECOR_TARGET): decor_helper.cpp qnx_decor.h decor_helper.rdef
 	xres -o $(DECOR_TARGET) decor_helper.rsrc
 	mimeset -f $(DECOR_TARGET)
 
-hdesktop.o: tray_helper.h qnx_theme.h qnx_decor.h
+hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)

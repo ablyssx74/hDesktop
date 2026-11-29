@@ -1,4 +1,4 @@
-// The window decorator made to go with the QNX theme, "qnx" and "qnx-dark" in the xfwm_decorators package: what hDesktop
+// The window decorators made to go with the themes, "qnx", "xp" and "11" with their "-dark" ones, in the xfwm_decorators package: what hDesktop
 // and the program that fetches it (decor_helper.cpp) both need to know about it.
 #ifndef HDESKTOP_QNX_DECOR_H
 #define HDESKTOP_QNX_DECOR_H
@@ -31,8 +31,15 @@ static std::string FindDecorator(const char* name, const char* near = nullptr) {
     return std::string();
 }
 
-static bool QnxDecoratorsInstalled() {
-    return !FindDecorator("Xfwm-qnx").empty() && !FindDecorator("Xfwm-qnx-dark").empty();
+// Both of a theme's two, "<name>" and "<name>-dark".
+static bool DecoratorPairInstalled(const char* name) {
+    return !FindDecorator(name).empty() && !FindDecorator((std::string(name) + "-dark").c_str()).empty();
+}
+
+static bool IsThemeDecorator(const char* name) {
+    for (const char* ours : { "Xfwm-qnx", "Xfwm-qnx-dark", "Xfwm-xp", "Xfwm-xp-dark", "Xfwm-11", "Xfwm-11-dark" })
+        if (strcmp(name, ours) == 0) return true;
+    return false;
 }
 
 #endif // HDESKTOP_QNX_DECOR_H

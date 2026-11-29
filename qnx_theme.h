@@ -169,7 +169,7 @@ static const uint8 kQnxLaunchIcon[] = {
 namespace qnx {
 
 static const float kShelfWidth = 150.0f;
-static const float kBarHeight = 28.0f;
+static float kBarHeight = 28.0f;       // (the XP style's taskbar is higher: set when a theme starts)
 static const float kRowHeight = 24.0f;
 static const float kHeaderHeight = 19.0f;
 
@@ -178,7 +178,7 @@ static rgb_color kPanel, kPanelLight, kPanelDark, kEdge, kWell, kText, kHover, k
     kCellRim, kSelect, kTrayGround;
 
 // (set before the theme's windows are made)
-static void SetPalette(bool dark) {
+static void SetPalette(bool dark, bool xp = false, bool eleven = false) {
     const struct { rgb_color* colour; rgb_color light, night; } palette[] = {
         { &kPanel, { 214, 214, 214, 255 }, { 52, 54, 58, 255 } },
         { &kPanelLight, { 244, 244, 244, 255 }, { 88, 91, 97, 255 } },
@@ -198,6 +198,23 @@ static void SetPalette(bool dark) {
         { &kTrayGround, { 104, 118, 138, 255 }, { 78, 90, 108, 255 } },
     };
     for (const auto& entry : palette) *entry.colour = dark ? entry.night : entry.light;
+    if (eleven) {      // the 11 style's menus (its taskbar draws itself)
+        kPanel = dark ? rgb_color{ 38, 40, 47, 255 } : rgb_color{ 243, 246, 250, 255 };
+        kPanelLight = dark ? rgb_color{ 60, 63, 74, 255 } : rgb_color{ 255, 255, 255, 255 };
+        kPanelDark = dark ? rgb_color{ 24, 26, 31, 255 } : rgb_color{ 205, 210, 220, 255 };
+        kEdge = dark ? rgb_color{ 74, 77, 88, 255 } : rgb_color{ 190, 196, 208, 255 };
+        kText = dark ? rgb_color{ 238, 240, 244, 255 } : rgb_color{ 24, 26, 30, 255 };
+        kSelect = dark ? rgb_color{ 62, 66, 80, 255 } : rgb_color{ 218, 228, 242, 255 };
+        return;
+    }
+    if (!xp) return;
+    // the XP style's menus (the taskbar draws itself)
+    kPanel = dark ? rgb_color{ 36, 36, 38, 255 } : rgb_color{ 252, 252, 248, 255 };
+    kPanelLight = dark ? rgb_color{ 70, 70, 74, 255 } : rgb_color{ 255, 255, 255, 255 };
+    kPanelDark = dark ? rgb_color{ 18, 18, 20, 255 } : rgb_color{ 172, 168, 153, 255 };
+    kEdge = dark ? rgb_color{ 88, 88, 92, 255 } : rgb_color{ 10, 80, 200, 255 };
+    kText = dark ? rgb_color{ 232, 232, 232, 255 } : rgb_color{ 0, 0, 0, 255 };
+    kSelect = dark ? rgb_color{ 54, 118, 52, 255 } : rgb_color{ 176, 204, 248, 255 };
 }
 
 // A view drawn whole into a picture of its own first and then put on the screen in one step, so that nothing flickers.
@@ -231,6 +248,22 @@ public:
     }
 
     virtual void Paint(BView* v) = 0;
+
+    // Painted whole into the picture, only `area` of it put on the screen (for what moves often).
+    void RedrawArea(BRect area) {
+        if (fBuffer == nullptr || fBuffer->Bounds() != Bounds()) {
+            Redraw();
+            return;
+        }
+        if (!fBuffer->Lock()) return;
+        fCanvas->SetDrawingMode(B_OP_COPY);
+        Paint(fCanvas);
+        fCanvas->Sync();
+        fBuffer->Unlock();
+        SetDrawingMode(B_OP_COPY);
+        DrawBitmap(fBuffer, area, area);
+        Sync();
+    }
 
 protected:
     static void Raised(BView* v, BRect r, rgb_color fill, bool pressed = false) {
@@ -1170,10 +1203,11 @@ static void CloseMenu() {
 }
 
 // Opens a menu above the taskbar, its left edge at x.
-static void OpenMenu(const std::vector<MenuEntry>& entries, float x, float bottom, const BMessenger& target, IconStore* icons) {
+static void OpenMenu(const std::vector<MenuEntry>& entries, float x, float bottom, const BMessenger& target, IconStore* icons,
+    float most = 100000.0f) {
     CloseMenu();
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
-    const float width = MenuPanel::WidthOf(entries), height = MenuPanel::HeightOf(entries);
+    const float width = MenuPanel::WidthOf(entries), height = std::min(MenuPanel::HeightOf(entries), most);
     x = std::max(screen.left, std::min(x, screen.right - width));
     const BRect frame(x, bottom - height, x + width - 1, bottom - 1);
     BWindow* window = MenuRoot::NewWindow(frame);
@@ -1190,6 +1224,7 @@ struct Task {
     std::string name;
     const BBitmap* icon;
     bool active;
+    std::string key;         // what a docked app of this program is known by
 };
 
 struct TrayPicture {
@@ -1198,16 +1233,157 @@ struct TrayPicture {
     BRect area;
 };
 
+// -------------------------------------------------------------------------
+// Title overlays: a program's windows listed over its button, to pick the one to bring up
+// -------------------------------------------------------------------------
+struct TitleRow {
+    int32 token;
+    std::string title;
+    bool minimized;
+    uint32 workspaces;
+};
+
+static std::vector<TitleRow> WindowsOf(team_id team) {
+    std::vector<TitleRow> rows;
+    int32 count = 0;
+    int32* tokens = get_token_list(team, &count);
+    for (int32 i = 0; tokens != nullptr && i < count; ++i) {
+        client_window_info* window = get_window_info(tokens[i]);
+        if (window == nullptr) continue;
+        if (window->feel == B_NORMAL_WINDOW_FEEL && window->name[0] != '\0' && strcmp(window->name, "Tracker status") != 0
+            && (window->show_hide_level <= 0 || window->is_mini))
+            rows.push_back(TitleRow{ window->server_token, window->name, window->is_mini != 0, window->workspaces });
+        free(window);
+    }
+    free(tokens);
+    std::sort(rows.begin(), rows.end(), [](const TitleRow& a, const TitleRow& b) {
+        return strcasecmp(a.title.c_str(), b.title.c_str()) < 0;
+    });
+    return rows;
+}
+
+static const float kTitleRow = 24.0f;
+
+class TitleListView : public BufferedView {
+public:
+    TitleListView(BRect frame, const std::vector<TitleRow>& rows, const BBitmap* icon)
+        : BufferedView(frame, "hdesktop_titles"), fRows(rows), fIcon(icon != nullptr ? new BBitmap(icon) : nullptr) {}
+
+    void Paint(BView* v) override {
+        const BRect b = Bounds();
+        v->SetHighColor(kPanel);
+        v->FillRect(b);
+        v->SetHighColor(kEdge);
+        v->StrokeRect(b);
+        for (size_t i = 0; i < fRows.size(); ++i) {
+            const float y = 3 + i * kTitleRow;
+            const bool lit = static_cast<int32>(i) == fLit;
+            if (lit) {
+                v->SetHighColor(kSelect);
+                v->FillRect(BRect(2, y, b.right - 2, y + kTitleRow - 1));
+            }
+            Icon(v, fIcon.get(), BPoint(8, y + 4));
+            // (a window that is minimized has its title in a weaker colour)
+            const rgb_color ground = lit ? kSelect : kPanel;
+            const rgb_color text = fRows[i].minimized ? mix_color(kText, ground, 110) : kText;
+            Text(v, fRows[i].title.c_str(), 30, y + 16, b.right - 36, text, ground);
+        }
+    }
+
+    void MouseMoved(BPoint where, uint32 transit, const BMessage*) override {
+        const int32 at = transit == B_EXITED_VIEW || transit == B_OUTSIDE_VIEW ? -1 : RowAt(where);
+        if (at == fLit) return;
+        fLit = at;
+        Redraw();
+    }
+
+    void MouseDown(BPoint where) override {
+        const int32 at = RowAt(where);
+        if (at < 0) return;
+        const TitleRow& row = fRows[at];
+        // to the window's workspace if it is not on this one, then the window up and to the front
+        if (row.workspaces != 0 && (row.workspaces & (1u << current_workspace())) == 0) {
+            for (int32 i = 0; i < 32; ++i) {
+                if ((row.workspaces & (1u << i)) == 0) continue;
+                activate_workspace(i);
+                break;
+            }
+        }
+        do_window_action(row.token, B_BRING_TO_FRONT, BRect(), false);
+        Window()->PostMessage(B_QUIT_REQUESTED);
+    }
+
+private:
+    int32 RowAt(BPoint where) const {
+        const int32 at = static_cast<int32>(std::floor((where.y - 3) / kTitleRow));
+        return where.x >= 0 && where.x <= Bounds().right && at >= 0 && at < static_cast<int32>(fRows.size()) ? at : -1;
+    }
+
+    std::vector<TitleRow> fRows;
+    std::unique_ptr<BBitmap> fIcon;
+    int32 fLit = -1;
+};
+
+static BMessenger gTitleList;
+
+static void CloseTitleList() {
+    if (gTitleList.IsValid()) gTitleList.SendMessage(B_QUIT_REQUESTED);
+    gTitleList = BMessenger();
+}
+
+// Tracker is not quit like a program, which would take the desktop with it until it starts again: its folder windows are
+// closed, one by one (not the desktop itself, nor what it keeps hidden).
+static int32 CloseTrackerWindows(void*) {
+    BMessenger tracker("application/x-vnd.Be-TRAK");
+    BMessage ask(B_COUNT_PROPERTIES), answer;
+    ask.AddSpecifier("Window");
+    int32 count = 0;
+    if (tracker.SendMessage(&ask, &answer, 500000, 500000) != B_OK || answer.FindInt32("result", &count) != B_OK) return 0;
+    for (int32 i = count - 1; i >= 0; --i) {
+        auto get = [&tracker, i](const char* property, BMessage& reply) {
+            BMessage message(B_GET_PROPERTY);
+            message.AddSpecifier(property);
+            message.AddSpecifier("Window", i);
+            return tracker.SendMessage(&message, &reply, 500000, 500000) == B_OK;
+        };
+        BMessage feel, hidden, mini, title;
+        uint32 kind = 0;
+        int32 value = 0;
+        bool isHidden = false, isMinimized = false;
+        const char* name = nullptr;
+        if (!get("Feel", feel)) continue;
+        if (feel.FindInt32("result", &value) == B_OK) kind = value;
+        else if (feel.FindUInt32("result", &kind) != B_OK) continue;
+        if (kind != B_NORMAL_WINDOW_FEEL) continue;
+        if (get("Hidden", hidden)) hidden.FindBool("result", &isHidden);
+        if (get("Minimize", mini)) mini.FindBool("result", &isMinimized);
+        if (isHidden && !isMinimized) continue;
+        if (!get("Title", title) || title.FindString("result", &name) != B_OK || name == nullptr
+            || strcmp(name, "Tracker status") == 0) continue;
+        BMessage quit(B_QUIT_REQUESTED);
+        quit.AddSpecifier("Window", i);
+        tracker.SendMessage(&quit, static_cast<BHandler*>(nullptr), 500000);
+    }
+    return 0;
+}
+
 class TaskbarView : public BufferedView {
 public:
     explicit TaskbarView(BRect frame) : BufferedView(frame, "qnx_taskbar") {}
+    ~TaskbarView() override { delete fTickRunner; }
 
     void AttachedToWindow() override {
         Window()->SetPulseRate(500000);
         ReadTasks();
+        // (often: the eyes follow the pointer, and the title overlays come and go with it)
+        BMessage tick(kMsgEyesTick);
+        fTickRunner = new BMessageRunner(BMessenger(this), &tick, 60000);
     }
 
     void Pulse() override {
+        std::vector<team_id> teams;
+        for (const Task& task : fTasks) teams.push_back(task.team);
+        fWidgets.Sample(teams);
         ReadTasks();
         Redraw();
     }
@@ -1237,7 +1413,9 @@ public:
         fClock.Set(b.right - clockWidth, 3, b.right - 2, b.bottom - 2);
         Raised(v, fClock, kPanel, true);
         Text(v, clock, fClock.left + 6, 18, clockWidth, kText, kPanel);
-        const float trayRight = PaintTray(v, fClock.left - 4);
+        float trayRight = PaintTray(v, fClock.left - 4);
+        if (fWidgets.Width(20) > 0)
+            trayRight = fWidgets.Paint(v, this, trayRight - 2, b.bottom + 1, 20.0f);
 
         // a button for each program
         const float from = fLaunch.right + 6, room = trayRight - 6 - from;
@@ -1246,7 +1424,10 @@ public:
             const Task& task = fTasks[i];
             const BRect button(from + i * width, 3, from + (i + 1) * width - 3, b.bottom - 2);
             Raised(v, button, task.active ? kActive : kPanel, task.active);
-            if (width >= 24) Icon(v, task.icon, BPoint(button.left + 5, 6));
+            if (width >= 24) {
+                Icon(v, task.icon, BPoint(button.left + 5, 6));
+                fWidgets.PaintLoad(v, BRect(button.left + 5, 6, button.left + 20, 21), task.team);
+            }
             if (width >= 50)
                 Text(v, task.name.c_str(), button.left + 27, 18, button.Width() - 31, kText, task.active ? kActive : kPanel);
         }
@@ -1258,6 +1439,8 @@ public:
         int32 buttons = 0;
         if (Window()->CurrentMessage() != nullptr) Window()->CurrentMessage()->FindInt32("buttons", &buttons);
         const BPoint screen = ConvertToScreen(where);
+        DismissTitles();
+        if (fWidgets.Click(this, where, buttons)) return;
         if (fLaunch.Contains(where)) {
             OpenLaunchMenu();
             return;
@@ -1291,9 +1474,20 @@ public:
     }
 
     void MessageReceived(BMessage* message) override {
-        if (message->what == 'qxcl') {
+        if (message->what == kMsgEyesTick) {
+            BRect area;
+            if (fWidgets.Tick(this, area)) RedrawArea(area);
+            FollowTitles();
+        } else if (message->what == 'qxcl') {
             int32 team = -1;
-            if (message->FindInt32("team", &team) == B_OK) BMessenger(nullptr, team).SendMessage(B_QUIT_REQUESTED);
+            if (message->FindInt32("team", &team) != B_OK) return;
+            app_info info;
+            if (be_roster->GetRunningAppInfo(team, &info) == B_OK && strcmp(info.signature, "application/x-vnd.Be-TRAK") == 0) {
+                const thread_id thread = spawn_thread(CloseTrackerWindows, "close tracker windows", B_NORMAL_PRIORITY, nullptr);
+                if (thread >= 0) resume_thread(thread);
+            } else {
+                BMessenger(nullptr, team).SendMessage(B_QUIT_REQUESTED);
+            }
         } else if (message->what == 'qxcf') {
             OpenSettingsWindow();
         } else if (message->what == 'qxrb' || message->what == 'qxsd') {
@@ -1311,7 +1505,7 @@ public:
         }
     }
 
-private:
+protected:
     // A program's windows to the front, the minimized ones of this workspace taken up again one by one (bringing the team
     // forward alone leaves Tracker's where they are).
     static void BringTaskForward(team_id team) {
@@ -1366,7 +1560,8 @@ private:
         }
         if (shown.empty()) return right;
         const float left = right - total - 7;
-        Raised(v, BRect(left, 3, right, Bounds().bottom - 2), kTrayGround, true);
+        TrayGround(v, BRect(left, 3, right, Bounds().bottom - 2));
+        const float top = std::floor((Bounds().Height() - 15) / 2);
         float x = left + 5;
         for (auto& item : shown) {
             const LiveTrayPicture& p = item.second;
@@ -1375,7 +1570,8 @@ private:
             for (int32 row = 0; row < p.height; ++row)
                 memcpy(static_cast<uint8*>(bitmap.Bits()) + row * bitmap.BytesPerRow(), p.pixels.data() + row * p.width,
                     p.width * 4);
-            item.first.area.Set(x, 6, x + width - 1, 21);
+            TrayColours(bitmap);
+            item.first.area.Set(x, top, x + width - 1, top + 15);
             v->SetDrawingMode(B_OP_ALPHA);
             v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
             v->DrawBitmap(&bitmap, bitmap.Bounds(), item.first.area, B_FILTER_BITMAP_BILINEAR);
@@ -1385,6 +1581,91 @@ private:
         }
         return left;
     }
+
+    // The program whose button is at a point, and the button; -1: none.
+    virtual team_id TaskAt(BPoint where, BRect& button) {
+        if (fTaskWidth <= 0 || where.x < fTaskFrom || where.y < 0 || where.y > Bounds().bottom) return -1;
+        const size_t i = static_cast<size_t>((where.x - fTaskFrom) / fTaskWidth);
+        if (i >= fTasks.size()) return -1;
+        button.Set(fTaskFrom + i * fTaskWidth, 0, fTaskFrom + (i + 1) * fTaskWidth - 3, Bounds().bottom);
+        return fTasks[i].team;
+    }
+
+    // The overlay goes away, and does not come back until the pointer has left the button.
+    void DismissTitles() {
+        CloseTitleList();
+        fTitleShown = -1;
+        BPoint where;
+        uint32 held = 0;
+        GetMouse(&where, &held, false);
+        BRect button;
+        fTitleSpent = TaskAt(where, button);
+    }
+
+    // Resting on a program's button shows its windows' titles over it; they stay while the pointer is on the button or on
+    // them, and go a moment after it has left both.
+    void FollowTitles() {
+        BPoint where;
+        uint32 held = 0;
+        GetMouse(&where, &held, false);
+        const BPoint screen = ConvertToScreen(where);
+        BRect button;
+        const team_id over = WidgetOn(kWidgetTitles) ? TaskAt(where, button) : -1;
+        const bigtime_t now = system_time();
+        if (over != fTitleSpent) fTitleSpent = -1;
+        if (fTitleShown >= 0 && !gTitleList.IsValid()) fTitleShown = -1;      // (a title was picked)
+        if (fTitleShown >= 0) {
+            const bool there = over == fTitleShown || fTitleFrame.InsetByCopy(-2, -4).Contains(screen);
+            if (there) fTitleAway = now;
+            else if (over >= 0 || now - fTitleAway > 300000 || !WidgetOn(kWidgetTitles)) {
+                CloseTitleList();
+                fTitleShown = -1;
+            }
+            if (there) return;
+        }
+        if (over < 0 || over == fTitleSpent || held != 0 || gOpenMenu.IsValid()) {
+            fTitleOver = -1;
+            return;
+        }
+        if (over != fTitleOver) {
+            fTitleOver = over;
+            fTitleSince = now;
+            return;
+        }
+        if (fTitleShown == over || now - fTitleSince < 350000) return;
+        const std::vector<TitleRow> rows = WindowsOf(over);
+        if (rows.empty()) return;
+        const BBitmap* icon = nullptr;
+        for (const Task& task : fTasks)
+            if (task.team == over) icon = task.icon;
+        BFont font(be_plain_font);
+        font.SetSize(11.0f);
+        float wide = 150.0f;
+        for (const TitleRow& row : rows) wide = std::max(wide, std::ceil(font.StringWidth(row.title.c_str())) + 46);
+        wide = std::min(wide, 360.0f);
+        const BRect display = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect bar = Window()->Frame();
+        const float high = std::min(rows.size() * kTitleRow + 6, bar.top - display.top - 8);
+        float left = std::floor(ConvertToScreen(BPoint((button.left + button.right) / 2, 0)).x - wide / 2);
+        left = std::max(display.left + 2, std::min(left, display.right - wide - 2));
+        fTitleFrame.Set(left, bar.top - high - 4, left + wide - 1, bar.top - 5);
+        BWindow* window = MenuRoot::NewWindow(fTitleFrame);
+        window->SetTitle("hDesktop titles");
+        window->AddChild(new TitleListView(fTitleFrame.OffsetToCopy(B_ORIGIN), rows, icon));
+        gTitleList = BMessenger(window);
+        window->Show();
+        fTitleShown = over;
+        fTitleAway = now;
+    }
+
+    ShellWidgets fWidgets;
+    BMessageRunner* fTickRunner = nullptr;
+    team_id fTitleOver = -1, fTitleShown = -1, fTitleSpent = -1;
+    bigtime_t fTitleSince = 0, fTitleAway = 0;
+    BRect fTitleFrame;
+
+    virtual void TrayGround(BView* v, BRect area) { Raised(v, area, kTrayGround, true); }
+    virtual void TrayColours(BBitmap&) {}      // (a style may change a tray item's picture to suit its ground)
 
     const BBitmap* LaunchIcon() {
         if (fLaunchIcon == nullptr) {
@@ -1441,6 +1722,7 @@ private:
                 }
             }
             task.icon = fIcons.OfApp(key, path.Path(), wineIcon);
+            task.key = key;
             tasks.push_back(task);
         }
         fTasks.swap(tasks);
@@ -1455,7 +1737,7 @@ private:
     }
 
     // The Launch menu: the Deskbar menu's folders, the settings, and Reboot and Shutdown.
-    void OpenLaunchMenu() {
+    virtual void OpenLaunchMenu() {
         // (the click that has just closed the menu does not open it again)
         if (system_time() - gMenuClosed < 250000) return;
         std::vector<MenuEntry> entries;
@@ -1516,6 +1798,11 @@ public:
 static EdgeWindow* gShelf = nullptr;
 static EdgeWindow* gTaskbar = nullptr;
 
+static BView* NewXpTaskbar(BRect frame);      // (xp_theme.h)
+static void CloseXpStartMenu();
+static BView* NewElevenTaskbar(BRect frame);  // (eleven_theme.h)
+static void CloseElevenStartMenu();
+
 } // namespace qnx
 
 // (the Deskbar takes SetAutoHide() as "switch", whatever is asked for: only asked when it is the other way)
@@ -1568,21 +1855,32 @@ static void UpdateDeskbarHiding() {
     }
 }
 
+// A theme with a desktop of its own: QNX's shelf and taskbar, or the taskbar of the XP or the 11 style.
 static void QnxThemeStart() {
-    if (qnx::gShelf != nullptr) return;
-    qnx::SetPalette(gTheme == kThemeQnxDark);
+    if (qnx::gTaskbar != nullptr) return;
+    const bool xp = IsXpTheme(gTheme), eleven = IsElevenTheme(gTheme);
+    qnx::SetPalette(gTheme == kThemeQnxDark || gTheme == kThemeXpDark || gTheme == kThemeElevenDark, xp, eleven);
+    qnx::kBarHeight = xp ? kXpBarHeight : eleven ? kElevenBarHeight : kQnxBarHeight;
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
-    const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);
     const BRect bar(screen.left, screen.bottom - qnx::kBarHeight + 1, screen.right, screen.bottom);
-    qnx::gShelf = new qnx::EdgeWindow(shelf, "hDesktop shelf");
-    qnx::gShelf->AddChild(new qnx::ShelfView(shelf.OffsetToCopy(B_ORIGIN)));
+    if (IsQnxTheme(gTheme)) {
+        const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);
+        qnx::gShelf = new qnx::EdgeWindow(shelf, "hDesktop shelf");
+        qnx::gShelf->AddChild(new qnx::ShelfView(shelf.OffsetToCopy(B_ORIGIN)));
+        qnx::gShelf->Show();
+    }
     qnx::gTaskbar = new qnx::EdgeWindow(bar, "hDesktop taskbar");
-    qnx::gTaskbar->AddChild(new qnx::TaskbarView(bar.OffsetToCopy(B_ORIGIN)));
-    qnx::gShelf->Show();
+    if (xp) qnx::gTaskbar->AddChild(qnx::NewXpTaskbar(bar.OffsetToCopy(B_ORIGIN)));
+    else if (eleven) qnx::gTaskbar->AddChild(qnx::NewElevenTaskbar(bar.OffsetToCopy(B_ORIGIN)));
+    else qnx::gTaskbar->AddChild(new qnx::TaskbarView(bar.OffsetToCopy(B_ORIGIN)));
+    qnx::gTaskbar->AddCommonFilter(new BMessageFilter('tgDb', qnx::ThemeWorkspacesRemoveFilter));
     qnx::gTaskbar->Show();
 }
 
 static void QnxThemeStop() {
+    qnx::CloseXpStartMenu();
+    qnx::CloseElevenStartMenu();
+    qnx::CloseTitleList();
     qnx::CloseMenu();
     snooze(50000);     // (it uses the taskbar's icons)
     for (qnx::EdgeWindow** window : { &qnx::gShelf, &qnx::gTaskbar }) {

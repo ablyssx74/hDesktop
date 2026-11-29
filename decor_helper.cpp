@@ -1,7 +1,7 @@
 // hDesktopDecorHelper: the window that fetches the window decorators made to go with hDesktop's QNX themes ("qnx" and
 // "qnx-dark" in the xfwm_decorators package) when they are not there. It asks GitHub what the releases hold, downloads the
 // package for this system with its progress shown, compares its SHA-256 with the one GitHub gives for it, and installs it
-// with pkgman when the user says so. hDesktop starts it with "light" or "dark", the theme chosen, for "Use it now".
+// with pkgman when the user says so. hDesktop starts it with the name of the chosen theme's decorator.
 //
 // A program of its own so that none of this happens inside the one that draws the dock with OpenGL.
 #include <Application.h>
@@ -34,8 +34,6 @@
 #define QNX_DECOR_PROTOCOLS "https"
 #endif
 
-static const int kQnxDecorFirstVersion = 1000017;      // 1.0.17, the first with the two themes
-
 class QnxDecorWindow : public BWindow {
     enum {
         kMsgStatus   = 'qdst',
@@ -51,10 +49,10 @@ class QnxDecorWindow : public BWindow {
     };
 
 public:
-    QnxDecorWindow(bool dark)
-        : BWindow(BRect(0, 0, 520, 200), "QNX Window Frames", B_TITLED_WINDOW,
+    QnxDecorWindow(const std::string& decorator)
+        : BWindow(BRect(0, 0, 520, 200), "Window Frames", B_TITLED_WINDOW,
             B_AUTO_UPDATE_SIZE_LIMITS | B_NOT_ZOOMABLE | B_NOT_RESIZABLE | B_ASYNCHRONOUS_CONTROLS | B_QUIT_ON_WINDOW_CLOSE),
-          fDark(dark) {
+          fDecorator(decorator), fFirstVersion(decorator.find("-qnx") != std::string::npos ? 1000017 : 1000018) {
         fStatus = new BStringView("status", "");
         fFile = new BStringView("file", "");
         fBar = new BStatusBar("progress");
@@ -173,7 +171,7 @@ public:
                 Start(_Install);
                 break;
             case kMsgUse: {
-                const std::string path = FindDecorator(fDark ? "Xfwm-qnx-dark" : "Xfwm-qnx");
+                const std::string path = FindDecorator(fDecorator.c_str());
                 if (!path.empty() && BPrivate::set_decorator(BString(path.c_str())) == B_OK) PostMessage(B_QUIT_REQUESTED);
                 else fStatus->SetText("The decorator could not be switched on. Choose it in Appearance > Decorator.");
                 break;
@@ -274,7 +272,7 @@ private:
 
     // The newest xfwm_decorators package for this system among the releases that has the QNX themes: its name, address
     // and checksum. (The releases of other programs are in the same list.)
-    static bool FindPackage(const std::string& answer, std::string& name, std::string& url, std::string& hash) {
+    static bool FindPackage(const std::string& answer, int firstVersion, std::string& name, std::string& url, std::string& hash) {
 #if defined(__i386__)
         const BString ending("-x86_gcc2.hpkg");
 #elif defined(__x86_64__)
@@ -299,7 +297,7 @@ private:
                     || file.FindFirst('/') >= 0 || file.FindFirst('\'') >= 0
                     || sscanf(file.String(), "xfwm_decorators-%d.%d.%d-", &major, &minor, &revision) != 3) continue;
                 const int version = major * 1000000 + minor * 1000 + revision;
-                if (version < kQnxDecorFirstVersion || version <= best) continue;
+                if (version < firstVersion || version <= best) continue;
                 // only from these releases
                 if (!address.StartsWith(QNX_DECOR_DOWNLOADS)) continue;
                 asset.FindString("digest", &digest);
@@ -353,8 +351,10 @@ private:
             Say(kMsgFailed, text);
             return;
         }
-        if (!FindPackage(answer, name, url, hash)) {
-            Say(kMsgFailed, "No release holds xfwm_decorators 1.0.17 or newer for this system.");
+        if (!FindPackage(answer, fFirstVersion, name, url, hash)) {
+            char text[120];
+            snprintf(text, sizeof(text), "No release holds xfwm_decorators 1.0.%d or newer for this system.", fFirstVersion % 1000);
+            Say(kMsgFailed, text);
             return;
         }
         if (hash.size() != 64) {
@@ -440,7 +440,7 @@ private:
             }
         }
         const int status = pclose(pipe);
-        if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && QnxDecoratorsInstalled()) {
+        if (status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !FindDecorator(fDecorator.c_str()).empty()) {
             Say(kMsgInstalled, "");
         } else {
             const std::string text = "pkgman could not install it: " + last;
@@ -452,7 +452,8 @@ private:
     BStatusBar* fBar;
     BButton *fRetry, *fInstall, *fUse, *fClose;
     std::string fPath, fHash;        // of the package that has been checked
-    const bool fDark;                // the theme chosen when this was opened
+    const std::string fDecorator;    // the one that goes with the theme chosen when this was opened
+    const int fFirstVersion;         // the first package that has it
     std::atomic<bool> fCancel { false };
     bool fInstalling = false;
     bigtime_t fLastProgress = 0;
@@ -464,15 +465,16 @@ public:
     QnxDecorApp() : BApplication(HDESKTOP_DECOR_HELPER_SIGNATURE) {}
 
     void ArgvReceived(int32 argc, char** argv) override {
-        for (int32 i = 1; i < argc; ++i) fDark = strcmp(argv[i], "dark") == 0;
+        for (int32 i = 1; i < argc; ++i)
+            if (IsThemeDecorator(argv[i])) fDecorator = argv[i];
     }
 
     void ReadyToRun() override {
-        (new QnxDecorWindow(fDark))->Show();
+        (new QnxDecorWindow(fDecorator))->Show();
     }
 
 private:
-    bool fDark = false;
+    std::string fDecorator = "Xfwm-qnx";
 };
 
 int main() {

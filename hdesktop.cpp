@@ -46,6 +46,9 @@ extern char** environ;
 #include <GL/gl.h>
 #include <GL/glu.h>
 #include <DecoratorPrivate.h>
+#include <memory>
+#include <pwd.h>
+#include <GradientLinear.h>
 #include <IconUtils.h>
 #include <InterfaceDefs.h>
 #include <InterfaceKit.h>
@@ -161,13 +164,47 @@ bool autoHideEnabled = false;
 bool showSystemTray = true;
 bool dockAlwaysOnTop = false;      // (a first start on a composited desktop turns it on, see main())
 // Config > Themes: the dock (the default), or the desktop of QNX Neutrino in its place (qnx_theme.h)
-enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeCount = 3 };
+enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
+    kThemeCount = 7 };
 int32 gTheme = kThemeDefault;
 static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme == kThemeQnxDark; }
-const float kQnxShelfWidth = 150.0f, kQnxBarHeight = 28.0f;
+static inline bool IsXpTheme(int32 theme) { return theme == kThemeXp || theme == kThemeXpDark; }
+// a theme with a desktop of its own, in place of the dock
+static inline bool IsElevenTheme(int32 theme) { return theme == kThemeEleven || theme == kThemeElevenDark; }
+static inline bool IsShellTheme(int32 theme) { return IsQnxTheme(theme) || IsXpTheme(theme) || IsElevenTheme(theme); }
+const float kQnxShelfWidth = 150.0f, kQnxBarHeight = 28.0f, kXpBarHeight = 30.0f,
+    kElevenBarHeight = 48.0f;
 struct QnxDeskbarState { int32 location = -1; bool expanded = false, autoHide = false; };
 static QnxDeskbarState gQnxDeskbar;     // how the Deskbar was before it was hidden (location -1: it is where it was)
-bool gHideDeskbar[kThemeCount] = { false, true, true };  // "Hide the Deskbar", chosen for each theme
+bool gHideDeskbar[kThemeCount] = { false, true, true, true, true, true, true };
+// the widgets on the XP style and 11 style taskbars, chosen for each theme (Config > Themes)
+enum { kWidgetCpu = 1, kWidgetEyes = 2, kWidgetWorkspaces = 4, kWidgetAppCpu = 8, kWidgetTitles = 16, kWidgetCount = 5 };
+// The CPU indicator and the workspace switcher are the system's own, as in the dock's tray (ProcessController and
+// Workspaces), unless the theme's drop-down says "hDesktop style" (these bits, kept with the widgets').
+enum { kWidgetCpuOwn = 32, kWidgetWorkspacesOwn = 64 };
+// Where a widget's checkbox goes in the Themes tab for a theme (its left and the label's line); false: not for that theme.
+static bool ThemeWidgetPlace(int32 theme, int widget, float& x, float& line) {
+    static const int qnx[] = { 1, 3, 4 }, taskbar[] = { 0, 1, 2, 3, 4 };
+    const bool isQnx = theme == 1 || theme == 2;       // (kThemeQnx and its dark one)
+    if (theme <= 0) return false;
+    const int count = isQnx ? 3 : 5;
+    for (int place = 0; place < count; ++place) {
+        if ((isQnx ? qnx : taskbar)[place] != widget) continue;
+        if (isQnx) {                                                 // (their CD Player row comes first)
+            x = place % 2 == 0 ? 145.0f : 342.0f;
+            line = 95.0f + (place / 2) * 24.0f;
+        } else if (widget == 0 || widget == 2) {                     // a row each, with a drop-down beside them
+            x = 145.0f;
+            line = widget == 0 ? 63.0f : 95.0f;
+        } else {
+            x = widget == 3 ? 342.0f : 145.0f;
+            line = widget == 4 ? 151.0f : 127.0f;
+        }
+        return true;
+    }
+    return false;
+}
+int32 gThemeWidgets[kThemeCount] = {};  // "Hide the Deskbar", chosen for each theme
 static std::set<std::string> gQnxClosedGroups = { "Demos" };   // the shelf's closed groups (guarded by gDockedLock)
 static std::string gQnxMediaApp;   // the signature of the CD Player's program as chosen, or empty (guarded by gDockedLock)
 bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
@@ -454,7 +491,12 @@ enum {
     MSG_THEME_DEFAULT = 'thdf',
     MSG_THEME_QNX = 'thqx',
     MSG_THEME_QNX_DARK = 'thqd',
+    MSG_THEME_XP = 'thxp',
+    MSG_THEME_XP_DARK = 'thxd',
+    MSG_THEME_ELEVEN = 'th11',
+    MSG_THEME_ELEVEN_DARK = 'th1d',
     MSG_HIDEDESKBAR_TOGGLED = 'hdsk',
+    MSG_THEME_WIDGET_TOGGLED = 'twdg',
     MSG_VOLSTYLE_OWN = 'vlow',
     MSG_VOLSTYLE_SYSTEM = 'vlsy',
     MSG_DOCKLOCATION_BOTTOM_TOGGLED = 'dlbt',
@@ -4857,17 +4899,27 @@ private:
 // are children of it, so the window's own drawing would be under them).
 #include "qnx_decor.h"
 
-// The decorator comes light and dark: while one of the two is the system's, it follows the theme chosen here. Any other
-// decorator is left alone.
+// the decorator that goes with a theme
+static const char* ThemeDecoratorName(int32 theme) {
+    return theme == kThemeQnxDark ? "Xfwm-qnx-dark" : theme == kThemeXp ? "Xfwm-xp" : theme == kThemeXpDark ? "Xfwm-xp-dark"
+        : theme == kThemeEleven ? "Xfwm-11" : theme == kThemeElevenDark ? "Xfwm-11-dark" : "Xfwm-qnx";
+}
+
+static bool ThemeDecoratorsInstalled(int32 theme) {
+    return DecoratorPairInstalled(IsXpTheme(theme) ? "Xfwm-xp" : IsElevenTheme(theme) ? "Xfwm-11" : "Xfwm-qnx");
+}
+
+// A theme's decorator comes light and dark: while one of the themes' decorators is the system's, it follows the theme
+// chosen here. Any other decorator is left alone.
 static void MatchWindowDecorator(int32 theme) {
-    if (!IsQnxTheme(theme)) return;
+    if (!IsShellTheme(theme)) return;
     BString current;             // (the add-on's path)
     if (!BPrivate::get_decorator(current)) return;
-    const char* wanted = theme == kThemeQnxDark ? "Xfwm-qnx-dark" : "Xfwm-qnx";
+    const char* wanted = ThemeDecoratorName(theme);
     BString name = current;
     const int32 slash = name.FindLast('/');
     if (slash >= 0) name.Remove(0, slash + 1);
-    if ((name != "Xfwm-qnx" && name != "Xfwm-qnx-dark") || name == wanted) return;
+    if (!IsThemeDecorator(name.String()) || name == wanted) return;
     const std::string other = FindDecorator(wanted, current.String());
     if (!other.empty()) BPrivate::set_decorator(BString(other.c_str()));
 }
@@ -4905,7 +4957,7 @@ static void ShowQnxDecorWindow() {
         return;
     }
     entry_ref ref;
-    const char* arguments[] = { gTheme == kThemeQnxDark ? "dark" : "light" };
+    const char* arguments[] = { ThemeDecoratorName(gTheme) };
     if (!FindDecorHelper(ref) || be_roster->Launch(&ref, 1, arguments) != B_OK) {
         BAlert* alert = new BAlert("hDesktop", "The program that fetches the window frames could not be started. Install "
             "xfwm_decorators from its releases on GitHub instead.", "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
@@ -4977,6 +5029,15 @@ public:
     }
 };
 
+static const char* ThemeDescription(int32 theme) {
+    if (IsElevenTheme(theme)) return "11 style: a taskbar with the programs in its middle and a Start menu with a\n"
+        "search line, in the look of Windows 11. The \"11\" window decorator, if in\nuse, turns light or dark with the theme.";
+    if (IsXpTheme(theme)) return "XP style: a taskbar with a Start menu in two columns, in the look of\nWindows XP. The \"xp\" "
+        "window decorator, if in use, turns light or dark\nwith the theme.";
+    return "QNX: a shelf on the right and a taskbar at the bottom,\nin the look of QNX Neutrino. The \"qnx\" window decorator,\n"
+        "if in use, turns light or dark with the theme.";
+}
+
 class ConfigPane : public BView {
 public:
     ConfigPane(BRect frame, std::function<void(BView*)> drawLabels)
@@ -5024,6 +5085,7 @@ private:
     BMenuField* fVolumeStyleField;
     BCheckBox*  fMaxClearCheckbox;
     BCheckBox*  fHideDeskbarCheckbox;
+    BCheckBox*  fThemeWidgetCheckbox[kWidgetCount] = {};
     BMenuField* fThemeField;
     BMenuField* fDockLocationMenuField;
     BMenuField* fThumbnailModeField = nullptr;
@@ -5038,23 +5100,43 @@ private:
     BButton*   fIconDefaultButton[2] = { nullptr, nullptr };
     BFilePanel* fIconPanel = nullptr;
     BMenuField* fMediaField = nullptr;
+    BMenuField* fThemeStyleField[2] = { nullptr, nullptr };   // the theme's CPU indicator and workspace switcher: whose
     HelpBadge* fThemeHelp = nullptr;
     BFilePanel* fMediaPanel = nullptr;
-    bool fQnxOptionsShown = true;
 
-    // the settings only the QNX theme has
-    void ShowQnxOptions(bool show) {
-        if (show == fQnxOptionsShown) return;
-        fQnxOptionsShown = show;
-        std::vector<BView*> views = { fMediaField, fThemeHelp };
+    // the [?] of a theme with a desktop of its own, and the setting only the QNX themes have
+    void ShowQnxOptions(int32 theme) {
         BView* pane = fMediaField->Parent();
+        auto set = [](BView* view, bool show) {
+            const bool hidden = view->IsHidden(view);
+            if (show && hidden) view->Show();
+            else if (!show && !hidden) view->Hide();
+        };
+        set(fThemeHelp, IsShellTheme(theme));
+        set(fMediaField, IsQnxTheme(theme));
+        for (int i = 0; i < kWidgetCount; ++i) {
+            float x = 0, line = 0;
+            const bool there = ThemeWidgetPlace(theme, i, x, line);
+            if (there) fThemeWidgetCheckbox[i]->MoveTo(x - 20.0f, line - 12.0f);      // (the pane starts 20 px in)
+            set(fThemeWidgetCheckbox[i], there);
+            fThemeWidgetCheckbox[i]->SetValue(((gThemeWidgets[theme] & (1 << i)) != 0) != ((1 << i) == kWidgetTitles)
+                ? B_CONTROL_ON : B_CONTROL_OFF);
+        }
         for (int32 i = 0; pane != nullptr && i < pane->CountChildren(); ++i) {
             PillMenuFieldOverlay* overlay = dynamic_cast<PillMenuFieldOverlay*>(pane->ChildAt(i));
-            if (overlay != nullptr && overlay->Frame() == fMediaField->Frame()) views.push_back(overlay);
+            if (overlay != nullptr && overlay->Frame() == fMediaField->Frame()) set(overlay, IsQnxTheme(theme));
         }
-        for (BView* view : views) {
-            if (show) view->Show();
-            else view->Hide();
+        const bool taskbar = IsXpTheme(theme) || IsElevenTheme(theme);
+        for (int which = 0; which < 2; ++which) {
+            BMenuField* field = fThemeStyleField[which];
+            const bool own = (gThemeWidgets[theme] & (which == 0 ? kWidgetCpuOwn : kWidgetWorkspacesOwn)) != 0;
+            BMenuItem* item = field->Menu()->ItemAt(own ? 1 : 0);
+            if (item != nullptr) item->SetMarked(true);
+            set(field, taskbar);
+            for (int32 i = 0; pane != nullptr && i < pane->CountChildren(); ++i) {
+                PillMenuFieldOverlay* overlay = dynamic_cast<PillMenuFieldOverlay*>(pane->ChildAt(i));
+                if (overlay != nullptr && overlay->Frame() == field->Frame()) set(overlay, taskbar);
+            }
         }
         if (pane != nullptr) pane->Invalidate();
     }
@@ -5103,6 +5185,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             BMenuItem* night = new BMenuItem("QNX (dark)", new BMessage(MSG_THEME_QNX_DARK));
             night->SetMarked(gTheme == kThemeQnxDark);
             menu->AddItem(night);
+            BMenuItem* xp = new BMenuItem("XP style", new BMessage(MSG_THEME_XP));
+            xp->SetMarked(gTheme == kThemeXp);
+            menu->AddItem(xp);
+            BMenuItem* xpNight = new BMenuItem("XP style (dark)", new BMessage(MSG_THEME_XP_DARK));
+            xpNight->SetMarked(gTheme == kThemeXpDark);
+            menu->AddItem(xpNight);
+            BMenuItem* eleven = new BMenuItem("11 style", new BMessage(MSG_THEME_ELEVEN));
+            eleven->SetMarked(gTheme == kThemeEleven);
+            menu->AddItem(eleven);
+            BMenuItem* elevenNight = new BMenuItem("11 style (dark)", new BMessage(MSG_THEME_ELEVEN_DARK));
+            elevenNight->SetMarked(gTheme == kThemeElevenDark);
+            menu->AddItem(elevenNight);
             fThemeField = new BMenuField(BRect(150.0f, 580.0f, 300.0f, 605.0f), "theme_field", nullptr, menu);
             fThemeField->SetViewColor(B_TRANSPARENT_COLOR);
             AddChild(fThemeField);
@@ -5117,9 +5211,38 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             AddChild(fMediaField);
             AddChild(new PillMenuFieldOverlay(fMediaField));
         }
-        fThemeHelp = new HelpBadge(BRect(96.0f, 700.0f, 112.0f, 716.0f),
-            "QNX: a shelf on the right and a taskbar at the bottom,\nin the look of QNX Neutrino. The \"qnx\" window decorator,\nif in use, turns light or dark with the theme.");
+        fThemeHelp = new HelpBadge(BRect(96.0f, 700.0f, 112.0f, 716.0f), ThemeDescription(gTheme));
         AddChild(fThemeHelp);
+
+        for (int i = 0; i < kWidgetCount; ++i) {
+            BMessage* toggle = new BMessage(MSG_THEME_WIDGET_TOGGLED);
+            toggle->AddInt32("widget", i);
+            BString name;
+            name.SetToFormat("theme_widget_cb%d", i);
+            fThemeWidgetCheckbox[i] = new BCheckBox(BRect(35.0f, 730.0f + i * 20.0f, 55.0f, 746.0f + i * 20.0f), name.String(),
+                nullptr, toggle);
+            fThemeWidgetCheckbox[i]->SetViewColor(rgb_color{24, 24, 28, 255});
+            fThemeWidgetCheckbox[i]->SetValue(((gThemeWidgets[gTheme] & (1 << i)) != 0) != ((1 << i) == kWidgetTitles) ? B_CONTROL_ON : B_CONTROL_OFF);
+            AddChild(fThemeWidgetCheckbox[i]);
+        }
+
+        for (int which = 0; which < 2; ++which) {
+            BPopUpMenu* menu = new BPopUpMenu(which == 0 ? "theme_cpu_menu" : "theme_workspaces_menu");
+            for (int own = 0; own < 2; ++own) {
+                BMessage* choice = new BMessage('twds');
+                choice->AddInt32("which", which);
+                choice->AddBool("own", own != 0);
+                menu->AddItem(new BMenuItem(own != 0 ? "hDesktop style"
+                    : which == 0 ? "ProcessController (system tray)" : "Workspaces (system tray)", choice));
+            }
+            menu->ItemAt(0)->SetMarked(true);
+            const float top = 760.0f + which * 40.0f;
+            fThemeStyleField[which] = new BMenuField(BRect(312.0f, top, frame.Width() - 35.0f, top + 25.0f),
+                which == 0 ? "theme_cpu_field" : "theme_workspaces_field", nullptr, menu);
+            fThemeStyleField[which]->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fThemeStyleField[which]);
+            AddChild(new PillMenuFieldOverlay(fThemeStyleField[which]));
+        }
 
         fHideDeskbarCheckbox = new BCheckBox(BRect(35.0f, 610.0f, 55.0f, 626.0f), "hide_deskbar_cb", nullptr,
             new BMessage(MSG_HIDEDESKBAR_TOGGLED));
@@ -5657,7 +5780,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         put(fThemeHelp, 5, 96.0f, 16.0f);
         put(fHideDeskbarCheckbox, 5, 342.0f, 16.0f);
         putField(fMediaField, 5, 145.0f, 48.0f);
-        ShowQnxOptions(IsQnxTheme(gTheme));
+        for (int i = 0; i < kWidgetCount; ++i)
+            put(fThemeWidgetCheckbox[i], 5, i % 2 == 0 ? 145.0f : 342.0f, 51.0f + (i / 2) * 24.0f);
+        putField(fThemeStyleField[0], 5, 312.0f, 46.0f);
+        putField(fThemeStyleField[1], 5, 312.0f, 78.0f);
+        ShowQnxOptions(gTheme);
 
         for (int t = 1; t < kConfigTabCount; ++t) fPane[t]->Hide();
     }
@@ -5724,6 +5851,15 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 text("Theme:", 35.0f, 29.0f);
                 text("Hide the Deskbar", 369.0f, 29.0f);
                 if (IsQnxTheme(gTheme)) text("CD Player app:", 35.0f, 65.0f);
+                if (IsShellTheme(gTheme)) {
+                    static const char* const names[kWidgetCount] = { "CPU Indicator", "Eyeballs", "Workspace Switcher",
+                        "App CPU Overlays", "Title Overlays" };
+                    text("Widgets:", 35.0f, IsQnxTheme(gTheme) ? 95.0f : 63.0f);
+                    for (int i = 0; i < kWidgetCount; ++i) {
+                        float x = 0, line = 0;
+                        if (ThemeWidgetPlace(gTheme, i, x, line)) text(names[i], x + 27.0f, line);
+                    }
+                }
                 break;
             case 3:
                 text("Open App Effects:", 35.0f, 29.0f);
@@ -5963,8 +6099,10 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAutoRaiseCheckbox->SetTarget(this);
         fMaxClearCheckbox->SetTarget(this);
         fHideDeskbarCheckbox->SetTarget(this);
+        for (BCheckBox* box : fThemeWidgetCheckbox) box->SetTarget(this);
         fThemeField->Menu()->SetTargetForItems(this);
         fMediaField->Menu()->SetTargetForItems(this);
+        for (BMenuField* field : fThemeStyleField) field->Menu()->SetTargetForItems(this);
         fTextOverlaysCheckbox->SetTarget(this);
         fTextOverlaysSDLCheckbox->SetTarget(this);
         fThumbnailsCheckbox->SetTarget(this);
@@ -6246,22 +6384,33 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
             case MSG_THEME_DEFAULT:
             case MSG_THEME_QNX:
-            case MSG_THEME_QNX_DARK: {
+            case MSG_THEME_QNX_DARK:
+            case MSG_THEME_XP:
+            case MSG_THEME_XP_DARK:
+            case MSG_THEME_ELEVEN:
+            case MSG_THEME_ELEVEN_DARK: {
                 gTheme = message->what == MSG_THEME_QNX ? kThemeQnx
-                    : message->what == MSG_THEME_QNX_DARK ? kThemeQnxDark : kThemeDefault;   // (the main loop changes over)
+                    : message->what == MSG_THEME_QNX_DARK ? kThemeQnxDark
+                    : message->what == MSG_THEME_XP ? kThemeXp
+                    : message->what == MSG_THEME_XP_DARK ? kThemeXpDark
+                    : message->what == MSG_THEME_ELEVEN ? kThemeEleven
+                    : message->what == MSG_THEME_ELEVEN_DARK ? kThemeElevenDark : kThemeDefault;   // (the main loop changes over)
+                fThemeHelp->SetToolTip(ThemeDescription(gTheme));
                 fHideDeskbarCheckbox->SetValue(gHideDeskbar[gTheme] ? B_CONTROL_ON : B_CONTROL_OFF);
-                ShowQnxOptions(IsQnxTheme(gTheme));
+                ShowQnxOptions(gTheme);
                 SaveConfiguration();
                 // the window frames that go with the theme: offered when they are not there
-                if (IsQnxTheme(gTheme) && !QnxDecoratorsInstalled()) {
+                if (IsShellTheme(gTheme) && !ThemeDecoratorsInstalled(gTheme)) {
                     if (be_roster->IsRunning(HDESKTOP_DECOR_HELPER_SIGNATURE)) {
                         ShowQnxDecorWindow();
                         break;
                     }
-                    BAlert* alert = new BAlert("qnx decorator", "The QNX theme has window frames to match, in the "
-                        "xfwm_decorators package (1.0.17 or newer), which is not installed.\n\nDownload it from the releases "
-                        "on GitHub? Its checksum is checked, and it is installed only when you say so.", "Not now", "Download",
-                        nullptr, B_WIDTH_AS_USUAL, B_INFO_ALERT);
+                    BString text;
+                    text.SetToFormat("This theme has window frames to match, in the xfwm_decorators package (%s or newer), which "
+                        "is not installed.\n\nDownload it from the releases on GitHub? Its checksum is checked, and it is "
+                        "installed only when you say so.", IsQnxTheme(gTheme) ? "1.0.17" : "1.0.18");
+                    BAlert* alert = new BAlert("window frames", text.String(), "Not now", "Download", nullptr, B_WIDTH_AS_USUAL,
+                        B_INFO_ALERT);
                     alert->SetShortcut(0, B_ESCAPE);
                     alert->Go(new BInvoker(new BMessage('qxda'), this));
                 }
@@ -6326,6 +6475,32 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 SaveConfiguration();
                 FillMediaAppMenu(fMediaField->Menu());
                 fMediaField->Menu()->SetTargetForItems(this);
+                break;
+            }
+
+            case MSG_THEME_WIDGET_TOGGLED: {
+                int32 widget = -1;
+                if (message->FindInt32("widget", &widget) != B_OK || widget < 0 || widget >= kWidgetCount) break;
+                // (the title overlays' bit means "off")
+                if ((fThemeWidgetCheckbox[widget]->Value() == B_CONTROL_ON) != ((1 << widget) == kWidgetTitles))
+                    gThemeWidgets[gTheme] |= 1 << widget;
+                else gThemeWidgets[gTheme] &= ~(1 << widget);
+                SaveConfiguration();       // (the taskbar draws what is switched on, at its next turn)
+                break;
+            }
+
+            case 'twds': {   // whose CPU indicator or workspace switcher the theme has
+                int32 which = -1;
+                bool own = false;
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1
+                    || message->FindBool("own", &own) != B_OK) break;
+                const int32 bit = which == 0 ? kWidgetCpuOwn : kWidgetWorkspacesOwn;
+                if (own) gThemeWidgets[gTheme] |= bit;
+                else {
+                    gThemeWidgets[gTheme] &= ~bit;
+                    if (which == 0) gProcessControllerMissing = false;   // (chosen again: try again)
+                }
+                SaveConfiguration();
                 break;
             }
 
@@ -6811,6 +6986,75 @@ public:
 // =========================================================================
 // NATIVE BVIEW CARD GRID HOLDER (FULL WIDTH PROFILE)
 // =========================================================================
+// The programs the app drawer shows, one by one: those of the system's apps, demos and preferences folders (a program in
+// a folder of its own stands for that folder): the entry, a name to use instead of its own (or none), and its folder.
+template<typename Add>
+static void ForEachProgram(Add add) {
+	    const char* paths[] = { "/boot/system/apps", "/boot/system/demos", "/boot/system/preferences" };
+
+	    for (int p = 0; p < 3; p++) {
+	        BDirectory dir(paths[p]);
+	        if (dir.InitCheck() != B_OK) continue;
+
+	        BEntry entry;
+	        while (dir.GetNextEntry(&entry) == B_OK) {
+	            if (entry.IsDirectory()) {
+	                char folderName[B_FILE_NAME_LENGTH];
+	                if (entry.GetName(folderName) != B_OK) continue;
+
+	                BDirectory subDir(&entry);
+	                if (subDir.InitCheck() == B_OK) {
+	                    BEntry subEntry;
+
+	                    // Track choices across the folder inspection sweep
+	                    BEntry bestAppEntry;
+	                    char bestAppName[B_FILE_NAME_LENGTH] = {0};
+	                    while (subDir.GetNextEntry(&subEntry) == B_OK) {
+	                        char subName[B_FILE_NAME_LENGTH];
+	                        if (subEntry.GetName(subName) != B_OK) continue;
+
+	                        BNode subNode(&subEntry);
+	                        BNodeInfo subNodeInfo(&subNode);
+	                        char mimeType[B_MIME_TYPE_LENGTH] = {0};
+	                        subNodeInfo.GetType(mimeType);
+
+	                        // Is this an executable file or a wrapper matching the folder metadata name?
+	                        if (strcmp(mimeType, "application/x-vnd.Be-elfexecutable") == 0 ||
+	                            strcmp(mimeType, "text/x-source-code") == 0 || // Catch shell script wrappers
+	                            strstr(subName, folderName) != nullptr) {
+
+	                            // Check if this specific item contains the vector icon asset
+	                            attr_info attrInfo;
+								if (subNode.GetAttrInfo("BEOS:ICON", &attrInfo) == B_OK) {
+								    bestAppEntry = subEntry;
+								    strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
+								    break;
+								}
+	                            // Backup: Save the first binary we encounter if no custom icon wrapper presents itself
+	                            if (bestAppName[0] == '\0') {
+	                                bestAppEntry = subEntry;
+	                                strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
+	                            }
+	                        }
+	                    }
+
+	                    // If we found a valid launcher target inside the folder, register it!
+	                    if (bestAppName[0] != '\0') {
+	                        add(bestAppEntry, static_cast<const char*>(bestAppName), &entry);
+	                    } else {
+	                        // Fallback: Show the parent folder itself if completely empty of executables
+	                        add(entry, static_cast<const char*>(folderName), static_cast<BEntry*>(nullptr));
+	                    }
+	                }
+	            }
+	            else {
+	                // Top level system preferences and apps
+	                add(entry, static_cast<const char*>(nullptr), static_cast<BEntry*>(nullptr));
+	            }
+	        }
+	    }
+}
+
 class DrawerView : public BView {
 public:
     struct DrawerItem {
@@ -7182,69 +7426,9 @@ public:
 
 	void ScanSystemDirectories() {
 	    std::vector<DrawerItem*> temporarySortedVector;
-	    const char* paths[] = { "/boot/system/apps", "/boot/system/demos", "/boot/system/preferences" };
-
-	    for (int p = 0; p < 3; p++) {
-	        BDirectory dir(paths[p]);
-	        if (dir.InitCheck() != B_OK) continue;
-
-	        BEntry entry;
-	        while (dir.GetNextEntry(&entry) == B_OK) {
-	            if (entry.IsDirectory()) {
-	                char folderName[B_FILE_NAME_LENGTH];
-	                if (entry.GetName(folderName) != B_OK) continue;
-
-	                BDirectory subDir(&entry);
-	                if (subDir.InitCheck() == B_OK) {
-	                    BEntry subEntry;
-
-	                    // Track choices across the folder inspection sweep
-	                    BEntry bestAppEntry;
-	                    char bestAppName[B_FILE_NAME_LENGTH] = {0};
-	                    while (subDir.GetNextEntry(&subEntry) == B_OK) {
-	                        char subName[B_FILE_NAME_LENGTH];
-	                        if (subEntry.GetName(subName) != B_OK) continue;
-
-	                        BNode subNode(&subEntry);
-	                        BNodeInfo subNodeInfo(&subNode);
-	                        char mimeType[B_MIME_TYPE_LENGTH] = {0};
-	                        subNodeInfo.GetType(mimeType);
-
-	                        // Is this an executable file or a wrapper matching the folder metadata name?
-	                        if (strcmp(mimeType, "application/x-vnd.Be-elfexecutable") == 0 ||
-	                            strcmp(mimeType, "text/x-source-code") == 0 || // Catch shell script wrappers
-	                            strstr(subName, folderName) != nullptr) {
-
-	                            // Check if this specific item contains the vector icon asset
-	                            attr_info attrInfo;
-								if (subNode.GetAttrInfo("BEOS:ICON", &attrInfo) == B_OK) {
-								    bestAppEntry = subEntry;
-								    strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
-								    break;
-								}
-	                            // Backup: Save the first binary we encounter if no custom icon wrapper presents itself
-	                            if (bestAppName[0] == '\0') {
-	                                bestAppEntry = subEntry;
-	                                strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
-	                            }
-	                        }
-	                    }
-
-	                    // If we found a valid launcher target inside the folder, register it!
-	                    if (bestAppName[0] != '\0') {
-	                        ProcessAndAddItem(bestAppEntry, bestAppName, temporarySortedVector, &entry);
-	                    } else {
-	                        // Fallback: Show the parent folder itself if completely empty of executables
-	                        ProcessAndAddItem(entry, folderName, temporarySortedVector);
-	                    }
-	                }
-	            }
-	            else {
-	                // Top level system preferences and apps
-	                ProcessAndAddItem(entry, nullptr, temporarySortedVector);
-	            }
-	        }
-	    }
+	    ForEachProgram([&](BEntry& entry, const char* name, BEntry* parent) {
+	        ProcessAndAddItem(entry, name, temporarySortedVector, parent);
+	    });
 
 	    // 2. Perform Case-Insensitive Alphabetical Sorting across the entire combined list
 	    std::sort(temporarySortedVector.begin(), temporarySortedVector.end(), CompareDrawerItems);
@@ -11166,9 +11350,11 @@ static void ApplyWorkspacePatches(BView* switcher, const BRect& bounds) {
 }
 
 // Keeps the patches as the dock and the windows are now: a few times a second, and at once when the dock's window changes.
+static bool ThemeTaskbarThere();      // (qnx_theme.h: its thread looks after the switcher it carries)
+
 static void UpdateWorkspacesPatches(BWindow* dock) {
     static bigtime_t last = 0;
-    if (gWorkspacesWindow == nullptr || dock == nullptr) return;
+    if (gWorkspacesWindow == nullptr || dock == nullptr || ThemeTaskbarThere()) return;
     BRect dockFrame;
     if (!dock->Lock()) return;
     if (!dock->IsHidden()) dockFrame = dock->Frame();
@@ -11309,8 +11495,8 @@ static int32 ClearWindowThread(void* data) {
 static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
     static std::map<int32, ClearedWindow> known;
     static bigtime_t last = 0;
-    const bool neutrino = IsQnxTheme(gTheme);
-    if (!neutrino && (!gKeepMaximizedClear || autoHideEnabled)) {
+    const bool neutrino = IsQnxTheme(gTheme), bottomBar = IsXpTheme(gTheme) || IsElevenTheme(gTheme);
+    if (!neutrino && !bottomBar && (!gKeepMaximizedClear || autoHideEnabled)) {
         known.clear();
         return;
     }
@@ -11320,9 +11506,10 @@ static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
     last = system_time();
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
     // the dock at rest, with its margin, and a little room; the QNX theme: its taskbar, and its shelf on the right
-    const float taken = neutrino ? kQnxBarHeight + 2.0f : 15.0f + fBaseIconSize + 20.0f + 4.0f;
+    const float taken = neutrino ? kQnxBarHeight + 2.0f
+        : bottomBar ? (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f : 15.0f + fBaseIconSize + 20.0f + 4.0f;
     const float rightEdge = neutrino ? screen.right - kQnxShelfWidth - 1.0f : screen.right;
-    const bool atTop = !neutrino && gDockLocation == kDockLocationTop;
+    const bool atTop = !neutrino && !bottomBar && gDockLocation == kDockLocationTop;
     const int32 workspace = current_workspace();
     int32* tokens = nullptr;
     int32 count = 0;
@@ -11538,7 +11725,11 @@ static void OpenSettingsWindow() {
     window->Show();
 }
 
+#include "shell_widgets.h"
 #include "qnx_theme.h"
+#include "xp_theme.h"
+#include "eleven_theme.h"
+static bool ThemeTaskbarThere() { return qnx::gTaskbar != nullptr; }
 
 class HaikuGlDesktopEngine {
 private:
@@ -17841,6 +18032,11 @@ void SaveConfiguration() {
             settingsMsg.AddBool("hide_deskbar_default", gHideDeskbar[kThemeDefault]);
             settingsMsg.AddBool("hide_deskbar_qnx", gHideDeskbar[kThemeQnx]);
             settingsMsg.AddBool("hide_deskbar_qnx_dark", gHideDeskbar[kThemeQnxDark]);
+            settingsMsg.AddBool("hide_deskbar_xp", gHideDeskbar[kThemeXp]);
+            settingsMsg.AddBool("hide_deskbar_xp_dark", gHideDeskbar[kThemeXpDark]);
+            settingsMsg.AddBool("hide_deskbar_11", gHideDeskbar[kThemeEleven]);
+            settingsMsg.AddBool("hide_deskbar_11_dark", gHideDeskbar[kThemeElevenDark]);
+            for (int t = 0; t < kThemeCount; ++t) settingsMsg.AddInt32("theme_widgets", gThemeWidgets[t]);
             {
                 BAutolock lock(gDockedLock);
                 if (!gQnxMediaApp.empty()) settingsMsg.AddString("qnx_media_app", gQnxMediaApp.c_str());
@@ -17947,10 +18143,16 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("auto_raise", &valBool) == B_OK) dockAlwaysOnTop = valBool;
                 if (settingsMsg.FindBool("maximize_to_dock", &valBool) == B_OK) gKeepMaximizedClear = valBool;
                 if (settingsMsg.FindInt32("theme", &valInt32) == B_OK)
-                    gTheme = IsQnxTheme(valInt32) ? valInt32 : kThemeDefault;
+                    gTheme = IsShellTheme(valInt32) ? valInt32 : kThemeDefault;
                 if (settingsMsg.FindBool("hide_deskbar_default", &valBool) == B_OK) gHideDeskbar[kThemeDefault] = valBool;
                 if (settingsMsg.FindBool("hide_deskbar_qnx", &valBool) == B_OK) gHideDeskbar[kThemeQnx] = valBool;
                 if (settingsMsg.FindBool("hide_deskbar_qnx_dark", &valBool) == B_OK) gHideDeskbar[kThemeQnxDark] = valBool;
+                if (settingsMsg.FindBool("hide_deskbar_xp", &valBool) == B_OK) gHideDeskbar[kThemeXp] = valBool;
+                if (settingsMsg.FindBool("hide_deskbar_xp_dark", &valBool) == B_OK) gHideDeskbar[kThemeXpDark] = valBool;
+                if (settingsMsg.FindBool("hide_deskbar_11", &valBool) == B_OK) gHideDeskbar[kThemeEleven] = valBool;
+                if (settingsMsg.FindBool("hide_deskbar_11_dark", &valBool) == B_OK) gHideDeskbar[kThemeElevenDark] = valBool;
+                for (int t = 0; t < kThemeCount; ++t)
+                    if (settingsMsg.FindInt32("theme_widgets", t, &valInt32) == B_OK) gThemeWidgets[t] = valInt32;
                 if (settingsMsg.FindInt32("qnx_deskbar_location", &valInt32) == B_OK) {
                     gQnxDeskbar.location = valInt32;
                     gQnxDeskbar.expanded = settingsMsg.GetBool("qnx_deskbar_expanded", false);
@@ -18289,7 +18491,7 @@ void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
 
 
     // Release the active menu latch safety shield on your engine instance before exiting
-    fArgs->engine->fCpuMenuIsActive = false;
+    if (fArgs->engine != nullptr) fArgs->engine->fCpuMenuIsActive = false;   // (none: opened from a theme's taskbar)
 
     // Clean up our instances inside our thread bubble
     delete pcMenu;
@@ -18838,7 +19040,7 @@ int main(int argc, char* argv[]) {
                         BPoint localPoint;
                         mainView->GetMouse(&localPoint, &nativeButtons, false);
                         gDockMouseButtons = nativeButtons;
-                        if (IsQnxTheme(gTheme)) localPoint.Set(-10000.0f, -10000.0f);   // no dock for the pointer to be over
+                        if (IsShellTheme(gTheme)) localPoint.Set(-10000.0f, -10000.0f);   // no dock for the pointer to be over
 
                         localMouseX = static_cast<int>(localPoint.x);
                         localMouseY = static_cast<int>(localPoint.y);
@@ -19162,7 +19364,7 @@ int main(int argc, char* argv[]) {
         UpdateTrayTip(dockState == STATE_VISIBLE && cursorIsInsideDock && nativeButtons == 0
                 && !desktopEngine.MenuPopupOpen(), static_cast<float>(localMouseX), static_cast<float>(adjustedMouseY), 0.0f);
 
-        if (needsRender && !IsQnxTheme(gTheme)) {
+        if (needsRender && !IsShellTheme(gTheme)) {
             // =========================================================================
             // DYNAMIC HARDWARE WINDOW RESIZING ENGINE
             // =========================================================================
@@ -19223,7 +19425,13 @@ int main(int argc, char* argv[]) {
         // the hosted tray items follow their places in the tray (they are not shown while the dock slides or is hidden)
         {
             BRect workspaces, processController;
-            if (showSystemTray && dockState == STATE_VISIBLE && !IsQnxTheme(gTheme)) {
+            const bool themed = IsShellTheme(gTheme) || ThemeTaskbarThere();
+            // (a theme's taskbar has a ProcessController of its own: the dock's goes, rather than be a second one)
+            if (themed && gProcessControllerWindow != nullptr && gProcessControllerWindow->Lock()) {
+                gProcessControllerWindow->Quit();
+                gProcessControllerWindow = nullptr;
+            }
+            if (showSystemTray && dockState == STATE_VISIBLE && !themed) {
                 for (size_t i = 0; i < fLiveTrayItems.size(); ++i) {
                     const TrayItem& item = fLiveTrayItems[i];
                     if (item.currentRenderWidth <= 0.0f || !IsHostedTrayItem(item.name)) continue;
@@ -19243,10 +19451,10 @@ int main(int argc, char* argv[]) {
         {
             static int32 shownTheme = kThemeDefault;
             if (shownTheme != gTheme) {
-                // (from one QNX theme to the other: the shelf and taskbar are made again, in the other colours)
-                if (IsQnxTheme(shownTheme) && IsQnxTheme(gTheme)) QnxThemeStop();
+                // (from one such theme to another: its windows are made again)
+                if (IsShellTheme(shownTheme) && IsShellTheme(gTheme)) QnxThemeStop();
                 shownTheme = gTheme;
-                const bool neutrino = IsQnxTheme(shownTheme);
+                const bool neutrino = IsShellTheme(shownTheme);
                 MatchWindowDecorator(shownTheme);
                 if (neutrino) {
                     HideTrayTip();
@@ -19276,7 +19484,7 @@ int main(int argc, char* argv[]) {
     }
 
     HideTrayTip();
-    if (IsQnxTheme(gTheme)) QnxThemeStop();
+    if (IsShellTheme(gTheme)) QnxThemeStop();
     QnxPutDeskbarBack();                         // the Deskbar goes back where it was
     StopLiveTray();
     for (HostedTrayWindow** hosted : { &gWorkspacesWindow, &gProcessControllerWindow }) {
