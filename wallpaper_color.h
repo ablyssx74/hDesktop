@@ -206,8 +206,24 @@ Suggest(const BBitmap* picture, rgb_color* color)
 			chosen = k;
 		}
 	}
-	if (chosen < 0 || hypotf(centers[chosen].a, centers[chosen].b) < 12.0f)
-		return false;
+	if (chosen < 0 || hypotf(centers[chosen].a, centers[chosen].b) < 12.0f) {
+		// A muted picture: no color stands out, so the tint it has most of is taken (made as strong as the others by
+		// Readable()). A picture in black and white, whose faint casts stay under the limits, has none.
+		chosen = -1;
+		most = 0;
+		for (int k = 0; k < kGroups; k++) {
+			const float share = (float)counts[k] / samples.size();
+			const float chroma = hypotf(centers[k].a, centers[k].b);
+			if (share < 0.03f || chroma < 5.0f)
+				continue;
+			if (share * chroma > most) {
+				most = share * chroma;
+				chosen = k;
+			}
+		}
+		if (chosen < 0)
+			return false;
+	}
 	*color = Readable(sums[chosen][3] / counts[chosen], sums[chosen][4] / counts[chosen], sums[chosen][5] / counts[chosen]);
 	return true;
 }

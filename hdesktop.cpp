@@ -3703,9 +3703,17 @@ static std::vector<std::string> DeskbarAddonImages(team_id team) {
     return images;
 }
 
+// A vector picture by its first bytes, whatever kind of resource a program keeps it as: an icon (HVIF, "ncif"), or one in
+// Icon-O-Matic's own form (a flattened message, "IMSG", as the Weather program's pictures are). Both draw as icons.
+static bool IsVectorPicture(const void* data, size_t size) {
+    return data != nullptr && size > 8 && (memcmp(data, "ncif", 4) == 0 || memcmp(data, "IMSG", 4) == 0);
+}
+
+static const size_t kMaxTrayVectorIcons = 192;
+
 static void LoadTrayVectorIcons(const std::vector<std::string>& files, std::vector<TrayVectorIcon>& icons) {
     icons.clear();
-    for (size_t f = 0; f < files.size() && icons.size() < 128; ++f) {
+    for (size_t f = 0; f < files.size() && icons.size() < kMaxTrayVectorIcons; ++f) {
         BFile file(files[f].c_str(), B_READ_ONLY);
         BResources resources;
         if (file.InitCheck() != B_OK || resources.SetTo(&file) != B_OK) continue;
@@ -3713,10 +3721,10 @@ static void LoadTrayVectorIcons(const std::vector<std::string>& files, std::vect
         int32 id;
         const char* name;
         size_t size;
-        for (int32 k = 0; icons.size() < 128 && resources.GetResourceInfo(k, &type, &id, &name, &size); ++k) {
-            if (type != B_VECTOR_ICON_TYPE) continue;
+        for (int32 k = 0; icons.size() < kMaxTrayVectorIcons && resources.GetResourceInfo(k, &type, &id, &name, &size); ++k) {
+            if (size > 512 * 1024) continue;
             const void* data = resources.LoadResource(type, id, &size);
-            if (data == nullptr || size == 0) continue;
+            if (!IsVectorPicture(data, size)) continue;
             TrayVectorIcon icon;
             icon.data.assign((const uint8_t*)data, (const uint8_t*)data + size);
             icons.push_back(icon);
