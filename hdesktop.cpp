@@ -18815,6 +18815,25 @@ private:
             }
             column = end + 1;
         }
+        // The mirror images lie on the shelf only: they fade out towards its front edge, and stop at its slanted ends (a
+        // zoomed icon, the Trash most of all, stands wider and lower there than the shelf reaches).
+        const float back = ShelfBack(plate), front = ShelfFront(plate), slant = fBaseIconSize * 0.45f;
+        const float frontLeft = plate.left - slant * 0.35f, frontRight = plate.right + slant * 0.35f;
+        auto part = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
+        for (int row = 0; row < outRows; ++row) {
+            const float y = top + row + 0.5f;
+            const float down = part((front - 1.0f - y) / 7.0f);
+            const float inset = slant * part((front - y) / std::max(1.0f, front - back));
+            const float from = frontLeft + inset + 2.0f, to = frontRight - inset - 2.0f;
+            for (int at = 0; at < width; ++at) {
+                uint8* pixel = &mirror[(static_cast<size_t>(row) * width + at) * 4];
+                if (pixel[3] == 0) continue;
+                const float x = left + at + 0.5f;
+                const float held = down * part((x - from) / 4.0f) * part((to - x) / 4.0f);
+                if (held >= 1.0f) continue;
+                for (int c = 0; c < 4; ++c) pixel[c] = static_cast<uint8>(pixel[c] * held);
+            }
+        }
         if (fMirrorTexture == 0) glGenTextures(1, &fMirrorTexture);
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, fMirrorTexture);
