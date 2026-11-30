@@ -175,7 +175,7 @@ static const float kHeaderHeight = 19.0f;
 
 // The theme's colours, the light ones as they are at the start (see SetPalette()).
 static rgb_color kPanel, kPanelLight, kPanelDark, kEdge, kWell, kText, kHover, kMeter, kActive, kBlue, kCurrent, kMiniWindow,
-    kCellRim, kSelect, kTrayGround;
+    kCellRim, kSelect, kTrayGround, kTaskWell, kPressed;
 
 // (set before the theme's windows are made)
 static void SetPalette(bool dark, bool xp = false, bool eleven = false) {
@@ -194,6 +194,9 @@ static void SetPalette(bool dark, bool xp = false, bool eleven = false) {
         { &kMiniWindow, { 244, 244, 244, 255 }, { 142, 148, 158, 255 } },
         { &kCellRim, { 255, 255, 255, 255 }, { 150, 170, 196, 255 } },
         { &kSelect, { 168, 182, 204, 255 }, { 62, 84, 120, 255 } },
+        // a program's button on the taskbar: set into the bar, and in color while its program is in front
+        { &kTaskWell, { 228, 228, 228, 255 }, { 42, 44, 49, 255 } },
+        { &kPressed, { 108, 124, 192, 255 }, { 62, 82, 138, 255 } },
         // (the tray items draw light text and dark pictures)
         { &kTrayGround, { 104, 118, 138, 255 }, { 78, 90, 108, 255 } },
     };
@@ -275,6 +278,27 @@ protected:
         v->SetHighColor(pressed ? kPanelLight : kPanelDark);
         v->StrokeLine(r.LeftBottom(), r.RightBottom());
         v->StrokeLine(r.RightTop(), r.RightBottom());
+    }
+
+    // The two lines of a recess round an area: shade at the top and left, light at the bottom and right.
+    static void Recess(BView* v, BRect r) {
+        v->SetHighColor(kPanelDark);
+        v->StrokeLine(r.LeftTop(), r.RightTop());
+        v->StrokeLine(r.LeftTop(), r.LeftBottom());
+        v->SetHighColor(kPanelLight);
+        v->StrokeLine(r.LeftBottom(), r.RightBottom());
+        v->StrokeLine(r.RightTop(), r.RightBottom());
+        const BRect in = r.InsetByCopy(1, 1);
+        v->SetHighColor(mix_color(kPanelDark, kEdge, 110));
+        v->StrokeLine(in.LeftTop(), in.RightTop());
+        v->StrokeLine(in.LeftTop(), in.LeftBottom());
+    }
+
+    // Something set into its panel: filled, with a recess round it.
+    static void Sunken(BView* v, BRect r, rgb_color fill) {
+        v->SetHighColor(fill);
+        v->FillRect(r);
+        Recess(v, r);
     }
 
     static void Text(BView* v, const char* text, float x, float baseline, float width, rgb_color color, rgb_color ground,
@@ -383,7 +407,9 @@ public:
 
     void Pulse() override {
         Sample();
-        if (system_time() - fRead > 3000000) ReadPrograms();
+        const int32 changes = atomic_get(&gDockedChanges);
+        if (changes != fDockedChanges || system_time() - fRead > 3000000) ReadPrograms();
+        fDockedChanges = changes;
         Redraw();
     }
 
@@ -403,7 +429,7 @@ public:
         // the programs, scrolled by the wheel when there are more than fit
         BRegion clip(BRect(0, 0, b.right, bottom - 1));
         v->ConstrainClippingRegion(&clip);
-        float y = -fScroll;
+        float y = 4 - fScroll;      // (below the recess's top)
         for (const ShelfGroup& group : fGroups) {
             if (!group.title.empty()) {
                 const bool closed = Closed(group.title);
@@ -415,8 +441,8 @@ public:
                 if (row.bottom >= 0 && row.top < bottom) {
                     const bool hover = row.Contains(fPointer) && fPointer.y < bottom;
                     Raised(v, row, hover ? kHover : kPanel);
-                    Icon(v, item.icon, BPoint(7, y + 4));
-                    Text(v, item.label.c_str(), 32, y + 16, b.right - 36, kText, hover ? kHover : kPanel);
+                    Icon(v, item.icon, BPoint(8, y + 4));
+                    Text(v, item.label.c_str(), 33, y + 16, b.right - 39, kText, hover ? kHover : kPanel);
                     Hit hit;
                     hit.area = row & BRect(0, 0, b.right, bottom - 1);
                     hit.what = Hit::kItem;
@@ -427,8 +453,16 @@ public:
                 y += kRowHeight;
             }
         }
-        fContent = y + fScroll;
+        fContent = y + fScroll + 4;
         v->ConstrainClippingRegion(nullptr);
+        // the list is set into the bar: the bar's face round it, and a recess
+        const BRect well(3, 2, b.right - 2, bottom - 3);
+        v->SetHighColor(kPanel);
+        v->FillRect(BRect(1, 0, well.left - 1, bottom - 1));
+        v->FillRect(BRect(well.right + 1, 0, b.right, bottom - 1));
+        v->FillRect(BRect(1, 0, b.right, well.top - 1));
+        v->FillRect(BRect(1, well.bottom + 1, b.right, bottom - 1));
+        Recess(v, well);
         v->SetHighColor(kEdge);
         v->StrokeLine(BPoint(0, 0), BPoint(0, b.bottom));
     }
@@ -481,9 +515,16 @@ public:
     }
 
     void MouseDown(BPoint where) override {
+        int32 buttons = 0;
+        if (Window()->CurrentMessage() != nullptr) Window()->CurrentMessage()->FindInt32("buttons", &buttons);
         for (size_t i = fHits.size(); i-- > 0;) {
             const Hit hit = fHits[i];
             if (!hit.area.Contains(where)) continue;
+            // a right click on a program: pin it to the top of the bar (and the dock of the default theme), or take it off
+            if (hit.what == Hit::kItem && (buttons & B_SECONDARY_MOUSE_BUTTON) != 0) {
+                ShowPinMenu(hit.path, hit.text, ConvertToScreen(where));
+                return;
+            }
             switch (hit.what) {
                 case Hit::kHeader:
                     ToggleClosed(hit.text);
@@ -619,6 +660,78 @@ private:
         return 0;
     }
 
+    // The menu of a right click on a program: its choice is a request to the dock, as the dock's own menu makes.
+    struct PinMenu {
+        DockRequest* request;     // null: this can't be pinned
+        bool pinned;
+        BPoint where;
+    };
+
+    static int32 PinMenuThread(void* data) {
+        PinMenu* args = static_cast<PinMenu*>(data);
+        PillPopupMenu* menu = new PillPopupMenu("PinPopup", false, false);
+        BMenuItem* item = new BMenuItem(args->pinned ? "Unpin App" : "Pin App", new BMessage('pin '));
+        item->SetEnabled(args->request != nullptr);
+        menu->AddItem(item);
+        BMenuItem* chosen = menu->Go(args->where, false, false);
+        if (chosen != nullptr && args->request != nullptr) {
+            SDL_Event event;
+            SDL_zero(event);
+            event.type = SDL_EVENT_WALLPAPER_CHANGED;
+            event.user.code = 5;
+            event.user.data1 = args->request;
+            if (SDL_PushEvent(&event) != 1) delete args->request;
+        } else {
+            delete args->request;
+        }
+        delete menu;
+        delete args;
+        return B_OK;
+    }
+
+    // path: a program of the Deskbar's menu; dockKey: one that is pinned already (at the top of the bar)
+    void ShowPinMenu(const std::string& path, const std::string& dockKey, BPoint where) {
+        std::string key = dockKey;
+        DockedApp app;
+        bool program = false;
+        if (key.empty()) {
+            BEntry entry(path.c_str(), true);
+            BPath at;
+            struct stat info;
+            if (entry.InitCheck() == B_OK && entry.GetStat(&info) == B_OK && S_ISREG(info.st_mode) && entry.GetPath(&at) == B_OK) {
+                program = true;
+                app.path = StableAppPath(at.Path());
+                app.name = at.Leaf();
+                BFile file(at.Path(), B_READ_ONLY);
+                BAppFileInfo about(&file);
+                char signature[B_MIME_TYPE_LENGTH];
+                if (about.InitCheck() == B_OK && about.GetSignature(signature) == B_OK) app.signature = signature;
+                key = app.Key();
+            }
+        }
+        bool pinned = false;
+        {
+            BAutolock lock(gDockedLock);
+            for (const auto& docked : gDockedApps)
+                if (docked.Key() == key) pinned = true;
+        }
+        PinMenu* args = new PinMenu{ nullptr, pinned, where - BPoint(110.0f, 0.0f) };
+        if (pinned || program) {
+            args->request = new DockRequest();
+            if (pinned) {
+                args->request->key = key;
+            } else {
+                args->request->add = true;
+                args->request->app = app;
+            }
+        }
+        const thread_id thread = spawn_thread(PinMenuThread, "pin menu", B_DISPLAY_PRIORITY, args);
+        if (thread < 0 || resume_thread(thread) != B_OK) {
+            delete args->request;
+            delete args;
+        }
+    }
+
     static bool Closed(const std::string& title) {
         BAutolock lock(gDockedLock);
         return gQnxClosedGroups.count(title) != 0;
@@ -742,11 +855,11 @@ private:
                 { "CPU", fCpu }, { "Mem", fMemory }, { "Swap", fSwap }, { "Disk", fDisk } };
             y += 3;
             for (const auto& meter : meters) {
-                Text(v, meter.label, 7, y + 12, 30, kText, kPanel, false, 10.0f);
-                const BRect well(40, y + 2, Bounds().right - 6, y + 14);
-                Raised(v, well, kWell, true);
+                MonitorPicture(v, meter.label, BPoint(7, y + 2));
+                const BRect well(26, y + 1, Bounds().right - 6, y + 15);
+                Sunken(v, well, kWell);
                 if (meter.level > 0.005f) {
-                    BRect fill = well.InsetByCopy(1, 1);
+                    BRect fill = well.InsetByCopy(2, 2);
                     fill.right = fill.left + std::floor(fill.Width() * meter.level);
                     v->SetHighColor(kMeter);
                     v->FillRect(fill);
@@ -758,6 +871,44 @@ private:
             }
         }
         return bottom - height;
+    }
+
+    // The pictures beside the system monitor's bars, 13 pixels square: a processor, a memory module, the swap file (a
+    // page going to and fro) and a disk.
+    static void MonitorPicture(BView* v, const char* what, BPoint at) {
+        const float x = std::floor(at.x), y = std::floor(at.y);
+        auto box = [v, x, y](float left, float top, float right, float bottom, rgb_color color) {
+            v->SetHighColor(color);
+            v->FillRect(BRect(x + left, y + top, x + right, y + bottom));
+        };
+        const rgb_color ink = kText, pin = mix_color(kText, kPanel, 110);
+        const rgb_color chip = { 70, 74, 84, 255 }, shine = { 150, 160, 180, 255 }, board = { 62, 128, 82, 255 },
+            gold = { 214, 176, 66, 255 }, metal = { 168, 174, 184, 255 }, lamp = { 70, 200, 90, 255 },
+            paper = { 244, 244, 240, 255 }, arrow = { 54, 104, 190, 255 };
+        if (std::strcmp(what, "CPU") == 0) {
+            for (float i = 3; i <= 9; i += 3) {
+                box(i, 0, i, 12, pin);
+                box(0, i, 12, i, pin);
+            }
+            box(2, 2, 10, 10, chip);
+            box(4, 4, 8, 8, shine);
+        } else if (std::strcmp(what, "Mem") == 0) {
+            box(0, 3, 12, 9, board);
+            for (float i = 1; i <= 9; i += 4) box(i, 4, i + 2, 7, chip);
+            for (float i = 1; i <= 11; i += 2) box(i, 10, i, 11, gold);
+        } else if (std::strcmp(what, "Swap") == 0) {
+            box(1, 0, 8, 12, ink);
+            box(2, 1, 7, 11, paper);
+            box(5, 3, 11, 4, arrow);
+            box(10, 2, 10, 5, arrow);
+            box(5, 8, 11, 9, arrow);
+            box(6, 7, 6, 10, arrow);
+        } else {
+            box(0, 2, 12, 10, ink);
+            box(1, 3, 11, 6, metal);
+            box(1, 7, 11, 9, chip);
+            box(9, 8, 10, 8, lamp);
+        }
     }
 
     // The chosen program (Config > Themes). SuperMusicThingy is told what to do as the dock's own menu for it tells it;
@@ -940,6 +1091,7 @@ private:
     BPoint fPointer = BPoint(-1, -1);
     float fScroll = 0, fContent = 0, fListBottom = 0;
     bigtime_t fRead = 0, fSampled = 0, fActive = 0;
+    int32 fDockedChanges = 0;
     uint32 fCpus = 1;
     float fCpu = 0, fMemory = 0, fSwap = 0, fDisk = 0;
 };
@@ -1431,6 +1583,8 @@ public:
         v->FillRect(b);
         v->SetHighColor(kEdge);
         v->StrokeLine(BPoint(0, 0), BPoint(b.right, 0));
+        v->SetHighColor(kPanelLight);
+        v->StrokeLine(BPoint(0, 1), BPoint(b.right, 1));
 
         // the Launch button
         fLaunch.Set(2, 3, 84, b.bottom - 2);
@@ -1460,13 +1614,15 @@ public:
         for (size_t i = 0; i < fTasks.size(); ++i) {
             const Task& task = fTasks[i];
             const BRect button(from + i * width, 3, from + (i + 1) * width - 3, b.bottom - 2);
-            Raised(v, button, task.active ? kActive : kPanel, task.active);
+            const rgb_color face = task.active ? kPressed : kTaskWell;
+            const rgb_color label = task.active ? rgb_color{ 255, 255, 255, 255 } : kText;
+            Sunken(v, button, face);
             if (width >= 24) {
                 Icon(v, task.icon, BPoint(button.left + 5, 6));
                 fWidgets.PaintLoad(v, BRect(button.left + 5, 6, button.left + 20, 21), task.team);
             }
             if (width >= 50)
-                Text(v, task.name.c_str(), button.left + 27, 18, button.Width() - 31, kText, task.active ? kActive : kPanel);
+                Text(v, task.name.c_str(), button.left + 27, 18, button.Width() - 31, label, face);
         }
         fTaskFrom = from;
         fTaskWidth = width;

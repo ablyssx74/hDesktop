@@ -36,6 +36,7 @@ extern char** environ;
 #include <DirectWindow.h> // BDirectWindow -- see SetupDirectCaptureIfNeeded()
 #include <Deskbar.h>
 #include <Directory.h>
+#include <SymLink.h>
 #include <Entry.h>
 #include <File.h>
 #include <AppFileInfo.h>
@@ -134,6 +135,7 @@ static inline uint32 hdTransparentPopupFlag() { return gCompositor ? (uint32)B_T
 #include <VolumeRoster.h>
 #include "tray_helper.h"
 #include "wallpaper_color.h"
+#include "icon_theme.h"
 #include "Bitmaps.h"          // (Tracker's own pictures of the Trash)
 #include <Window.h>
 #include <NavMenu.h>
@@ -208,6 +210,8 @@ static bool ThemeWidgetPlace(int32 theme, int widget, float& x, float& line) {
     return false;
 }
 int32 gThemeWidgets[kThemeCount] = {};  // "Hide the Deskbar", chosen for each theme
+// someone new to hDesktop starts with its own CPU graph in every theme
+static const bool gThemeWidgetDefaults = (std::fill(gThemeWidgets, gThemeWidgets + kThemeCount, kWidgetCpuOwn), true);
 static std::set<std::string> gQnxClosedGroups = { "Demos" };   // the shelf's closed groups (guarded by gDockedLock)
 static std::string gQnxMediaApp;   // the signature of the CD Player's program as chosen, or empty (guarded by gDockedLock)
 bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
@@ -232,14 +236,14 @@ bool fShowEyeballs = false;
 enum EyeballsPlace { kEyeballsInTray = 0, kEyeballsBesideClock = 1 };
 int32 gEyeballsPlace = kEyeballsInTray;
 bool gEyeballsOverOther = false;
-int32 gTrayIconPercent = 100;   // Config > Widgets: the size of the tray's items, 100 (as in the Deskbar) to 200
+int32 gTrayIconPercent = 200;   // Config > Widgets: the size of the tray's items, 100 (as in the Deskbar) to 200
 static const int32 kTrayIconPercentMin = 100, kTrayIconPercentMax = 200;
 static const char* const kEyeballsItemName = "hDesktopEyeballs";   // its item in the dock's tray
 static bool EyeballsBesideClock() { return fShowEyeballs && (gEyeballsPlace == kEyeballsBesideClock || !showSystemTray); }
 
 // The CPU monitor that "Show CPU Graph" shows: hdesktop's own graph, or ProcessController's item in the dock's tray.
 enum CpuMonitorStyle { kCpuMonitorGraph = 0, kCpuMonitorProcessController = 1 };
-int32 gCpuMonitorStyle = kCpuMonitorProcessController;
+int32 gCpuMonitorStyle = kCpuMonitorGraph;   // (settings saved without the choice keep ProcessController: LoadConfiguration)
 
 // The workspace switcher that "Show Workspace Switcher" shows: hdesktop's own, or the system's in the dock's tray. The
 // system's is not a picture that could be taken from the Deskbar: app_server draws it, live, into any view that asks for
@@ -410,10 +414,10 @@ bool fEffectCloseWobbleEnabled = false;
 bool fEffectCloseExplodeEnabled = false;
 
 void SaveConfiguration();
-float fBaseIconSize = 48.0f;
+float fBaseIconSize = 60.0f;
 // Peak hover magnification of the dock icons/widgets (1.0 = no zoom). 1.8
 // was the fixed value before this became a Config slider.
-float fIconZoom = 1.8f;
+float fIconZoom = 2.42f;
 // How much of that peak a part gets whose resting center is `distance` pixels from the pointer: a bell curve, as it was
 // within 110 pixels, then fading to nothing at kDockZoomReach. It must reach nothing without a step: it was cut off at 180
 // pixels, where it still gave over a third of the zoom, so a part (the wide tray most of all) jumped as the pointer moved.
@@ -429,7 +433,7 @@ static inline float DockZoomFalloff(float distance) {
     return bell;
 }
 float maxDockHeight = 160.0f;
-float fDockAlpha = 0.32f;
+float fDockAlpha = 0.93f;
 uint32 fSpinDurationMs = 750;
 const char* const kSettingsIconSizeKey = "base_icon_size";
 const char* const kSettingsIconZoomKey = "icon_zoom";
@@ -791,6 +795,7 @@ struct DockedApp {
 };
 
 static std::vector<DockedApp> gDockedApps;
+static int32 gDockedChanges = 0;   // goes up when an app is docked or removed (the QNX side bar reads them again)
 
 // A docked app's name as it is shown.
 static std::string DockedLabel(const DockedApp& app) {
@@ -5112,6 +5117,53 @@ private:
     bool fHover;
 };
 
+// The picture of Haiku's Appearance preferences (an HVIF icon), shown beside "Icon Theme:" in the settings.
+static const uint8 kAppearanceIcon[] = {
+    0x6e, 0x63, 0x69, 0x66, 0x05, 0x05, 0x00, 0x02, 0x01, 0x06, 0x02, 0x3a, 0xb0, 0x9c, 0x38, 0x72,
+    0x75, 0xba, 0x11, 0xfb, 0x3c, 0x46, 0x90, 0x48, 0x52, 0x30, 0x4a, 0x0d, 0xe3, 0x00, 0xff, 0xe7,
+    0xdc, 0xff, 0xe2, 0x9c, 0x7a, 0x02, 0x00, 0x02, 0x04, 0x3c, 0x23, 0x3c, 0x3a, 0xf0, 0x73, 0xbe,
+    0x44, 0x20, 0x3f, 0x4b, 0xd1, 0x4a, 0x79, 0xeb, 0x41, 0x7f, 0xf5, 0x0d, 0xf1, 0xf6, 0xff, 0xcb,
+    0x7b, 0x82, 0x88, 0xac, 0x67, 0xd4, 0xf2, 0xf7, 0xf9, 0xb1, 0xff, 0xb4, 0xbd, 0xd7, 0x97, 0x04,
+    0x01, 0x6b, 0x05, 0xff, 0x0c, 0x06, 0x09, 0xbf, 0x2e, 0x03, 0x4c, 0x52, 0x4c, 0x52, 0x50, 0x52,
+    0x58, 0x50, 0xc8, 0x6d, 0xc7, 0x73, 0x5c, 0x4a, 0x60, 0x40, 0x60, 0x44, 0x60, 0x3c, 0x5e, 0x3a,
+    0x5c, 0x3c, 0xcb, 0x50, 0xbf, 0xba, 0x5e, 0x3e, 0xca, 0x9e, 0xc1, 0x1f, 0x58, 0x4a, 0x50, 0x54,
+    0x4e, 0xc8, 0x19, 0xc4, 0x90, 0xc7, 0x4d, 0xc6, 0x28, 0x06, 0x06, 0x2f, 0x0f, 0x32, 0x3a, 0x3a,
+    0x3c, 0x3c, 0x3a, 0x40, 0x34, 0xbf, 0x59, 0x35, 0x42, 0x32, 0x42, 0x30, 0x44, 0x42, 0x36, 0x44,
+    0x32, 0xc0, 0x40, 0xbc, 0x5a, 0x38, 0x3e, 0x3e, 0x3e, 0x38, 0x3e, 0x06, 0x07, 0xa2, 0x2b, 0x30,
+    0x58, 0x36, 0x3a, 0x5c, 0x40, 0x5a, 0x44, 0x5a, 0x44, 0x5a, 0x48, 0x5a, 0x46, 0x50, 0x3a, 0x48,
+    0x02, 0x04, 0xb4, 0x4b, 0x2f, 0xb5, 0x17, 0x2d, 0xb3, 0x7f, 0x31, 0xb3, 0xe5, 0x3a, 0xb3, 0xe5,
+    0x38, 0xb3, 0xe5, 0x3c, 0xb9, 0x93, 0x42, 0xb8, 0xc7, 0x44, 0xba, 0x5f, 0x40, 0xb9, 0x93, 0x35,
+    0xba, 0x5f, 0x37, 0xb8, 0xc7, 0x33, 0x02, 0x04, 0xbe, 0xa7, 0x3c, 0xbf, 0x73, 0x3a, 0xbd, 0xdb,
+    0x3e, 0xbe, 0xa7, 0x48, 0xbe, 0x26, 0xc1, 0xed, 0xbf, 0x73, 0x4c, 0xc4, 0xd4, 0x50, 0xc4, 0x08,
+    0x52, 0xc5, 0x64, 0xc5, 0x8f, 0xc4, 0xd4, 0x42, 0xc5, 0xa0, 0x44, 0xc4, 0x08, 0x40, 0x02, 0x04,
+    0x36, 0x3e, 0xbd, 0x35, 0x3e, 0x32, 0x3e, 0x2c, 0x4c, 0x28, 0x48, 0x30, 0x50, 0xbd, 0xdb, 0xc4,
+    0x3b, 0xbd, 0x0f, 0xc5, 0x07, 0xbe, 0x2c, 0xc3, 0xea, 0xbd, 0x60, 0xc2, 0x0f, 0xbd, 0x47, 0xc3,
+    0x05, 0xbd, 0x86, 0xc0, 0x96, 0x06, 0x0b, 0xee, 0xec, 0x2e, 0x30, 0x46, 0x26, 0x4a, 0x26, 0x46,
+    0x26, 0x4c, 0x28, 0x4e, 0x26, 0x52, 0x24, 0x50, 0x28, 0x54, 0x2c, 0x2c, 0x58, 0x28, 0x56, 0x30,
+    0x5a, 0x34, 0x56, 0x38, 0x5c, 0x34, 0x5c, 0x3c, 0x5c, 0x3c, 0x58, 0x44, 0x5a, 0xc0, 0x37, 0xcb,
+    0x3c, 0x48, 0x56, 0x3c, 0x4a, 0x04, 0x03, 0x2e, 0x24, 0xb8, 0x7a, 0x3e, 0xb5, 0xbd, 0x3a, 0xb4,
+    0x25, 0x42, 0xb7, 0x55, 0x42, 0x2e, 0x04, 0x03, 0x2e, 0x4e, 0x42, 0x5a, 0x32, 0x56, 0x34, 0x5e,
+    0x30, 0x5e, 0x3a, 0x02, 0x02, 0x26, 0x30, 0x28, 0x30, 0x22, 0x30, 0x26, 0x36, 0x24, 0x36, 0x2a,
+    0x36, 0x02, 0x02, 0x41, 0x3e, 0x43, 0x3e, 0x3d, 0x3e, 0x40, 0x46, 0x3e, 0x46, 0x44, 0x46, 0x02,
+    0x02, 0x4b, 0x49, 0x4c, 0x4c, 0x4b, 0x4b, 0x48, 0x4e, 0x4b, 0x4e, 0x4c, 0x4f, 0x07, 0x0a, 0x03,
+    0x03, 0x00, 0x01, 0x02, 0x00, 0x0a, 0x00, 0x04, 0x03, 0x04, 0x07, 0x08, 0x10, 0x01, 0x17, 0x84,
+    0x20, 0x04, 0x0a, 0x02, 0x02, 0x03, 0x04, 0x00, 0x0a, 0x00, 0x01, 0x06, 0x00, 0x0a, 0x00, 0x01,
+    0x05, 0x10, 0x01, 0x17, 0x84, 0x00, 0x04, 0x0a, 0x01, 0x01, 0x05, 0x00, 0x0a, 0x04, 0x03, 0x09,
+    0x0a, 0x0b, 0x00,
+};
+
+static BBitmap* AppearanceIconBitmap() {
+    static BBitmap* sBitmap = nullptr;
+    if (sBitmap == nullptr) {
+        BBitmap* bitmap = new BBitmap(BRect(0, 0, 31, 31), B_RGBA32);
+        if (bitmap->InitCheck() == B_OK && BIconUtils::GetVectorIcon(kAppearanceIcon, sizeof(kAppearanceIcon), bitmap) == B_OK)
+            sBitmap = bitmap;
+        else
+            delete bitmap;
+    }
+    return sBitmap;
+}
+
 // The controls of one tab of the settings window sit on a pane that paints the backing colour and the tab's labels (the controls
 // are children of it, so the window's own drawing would be under them).
 #include "qnx_decor.h"
@@ -5292,6 +5344,79 @@ private:
     std::function<void(BView*)> fDrawLabels;
 };
 
+// An icon theme is applied by a thread of its own: it writes many icons, and the programs are told when they are there.
+struct IconThemeJob {
+    std::string name;
+    BMessenger view;
+};
+
+static int32 ApplyIconTheme(void* data) {
+    IconThemeJob* job = static_cast<IconThemeJob*>(data);
+    int failed = 0;
+    const status_t result = IconThemes::Apply(job->name.c_str(), &failed);
+    BMessage done('ictd');
+    done.AddInt32("result", result);
+    done.AddInt32("failed", failed);
+    job->view.SendMessage(&done);
+    delete job;
+    return 0;
+}
+
+// "Start Automatically": a link to hDesktop in the folder of programs that start with the system. The check box shows what
+// is there, so a link made or removed by hand counts too.
+static std::string StartupFolder() {
+    BPath path;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("boot/launch") != B_OK) return std::string();
+    return path.Path();
+}
+
+// the links in that folder that lead to hDesktop (only links: nothing else is ever removed)
+static std::vector<std::string> StartupLinks() {
+    std::vector<std::string> links;
+    const std::string folder = StartupFolder();
+    BDirectory directory(folder.c_str());
+    BEntry entry;
+    while (!folder.empty() && directory.InitCheck() == B_OK && directory.GetNextEntry(&entry, false) == B_OK) {
+        BSymLink link(&entry);
+        char target[B_PATH_NAME_LENGTH];
+        BPath path;
+        if (!entry.IsSymLink() || entry.GetPath(&path) != B_OK) continue;
+        const ssize_t length = link.ReadLink(target, sizeof(target) - 1);
+        if (length <= 0) continue;
+        target[length] = '\0';
+        const char* leaf = std::strrchr(target, '/');
+        if (std::strcmp(leaf != nullptr ? leaf + 1 : target, "hdesktop") == 0) links.push_back(path.Path());
+    }
+    return links;
+}
+
+static status_t SetStartAutomatically(bool start) {
+    const std::vector<std::string> links = StartupLinks();
+    if (!start) {
+        for (const std::string& link : links) {
+            const status_t removed = BEntry(link.c_str(), false).Remove();
+            if (removed != B_OK) return removed;
+        }
+        return B_OK;
+    }
+    if (!links.empty()) return B_OK;
+    const std::string folder = StartupFolder();
+    if (folder.empty()) return B_ERROR;
+    status_t result = create_directory(folder.c_str(), 0755);
+    if (result != B_OK) return result;
+    // the installed program; else the one that is running
+    std::string program = "/boot/system/apps/hdesktop";
+    if (!BEntry(program.c_str()).Exists()) {
+        image_info info;
+        int32 cookie = 0;
+        while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+            if (info.type == B_APP_IMAGE) program = info.name;
+    }
+    return BDirectory(folder.c_str()).CreateSymLink("hdesktop", program.c_str(), nullptr);
+}
+
+static bool StartThemeDownload();     // (below, beside the update helper's start)
+
 class ConfigView : public BView {
 private:
     BCheckBox* fAutoHideCheckbox;
@@ -5325,6 +5450,7 @@ private:
     BCheckBox*  fAppCpuCheckbox;
     BMenuField* fVolumeStyleField;
     BCheckBox*  fMaxClearCheckbox;
+    BCheckBox*  fStartAutoCheckbox;
     BCheckBox*  fHideDeskbarCheckbox;
     BCheckBox*  fThemeWidgetCheckbox[kWidgetCount] = {};
     BMenuField* fThemeField;
@@ -5387,6 +5513,63 @@ private:
     BMenuField* fWorldViewField = nullptr;                     // the QNX themes' World View: whose
     HelpBadge* fThemeHelp = nullptr;
     BFilePanel* fMediaPanel = nullptr;
+    BMenuField* fIconThemeField = nullptr;
+    HelpBadge* fIconThemeHelp = nullptr;
+    BButton* fGetThemesButton = nullptr;
+    bool fApplyingIcons = false;
+
+    // The icon themes there are, with the one applied marked; the "?" says what that one is and who made it.
+    void FillIconThemes() {
+        BMenu* menu = fIconThemeField->Menu();
+        while (menu->CountItems() > 0) delete menu->RemoveItem(static_cast<int32>(0));
+        const BString current = IconThemes::Current();
+        BString help;
+        auto add = [menu, &current, &help](const char* label, const char* name, const BString& note) {
+            BMessage* message = new BMessage('icts');
+            message->AddString("name", name);
+            BMenuItem* item = new BMenuItem(label, message);
+            menu->AddItem(item);
+            if (current == name) {
+                item->SetMarked(true);
+                help = note;
+            }
+        };
+        add("My icons", "", "The icons you had before choosing a theme,\nwith those you picked yourself.");
+        add("Haiku icons", IconThemes::kStock, "The icons the system came with.");
+        const std::vector<IconThemes::Theme> themes = IconThemes::List();
+        if (!themes.empty()) menu->AddSeparatorItem();
+        for (const IconThemes::Theme& theme : themes) {
+            BString note(theme.comment);
+            note << "\nBy " << theme.author;
+            if (theme.license.Length() > 0) note << "\n" << theme.license;
+            add(theme.name.String(), theme.name.String(), note);
+        }
+        help << "\n\nChanges the icons of files, folders, disks and the Trash,\n"
+            "for hDesktop, SnakeTracker and other programs.\n\"My icons\" brings yours back.";
+        fIconThemeHelp->SetToolTip(help.String());
+        menu->SetTargetForItems(this);
+    }
+
+    void ChooseIconTheme(const char* name) {
+        if (fApplyingIcons || IconThemes::Current() == name) return;
+        IconThemeJob* job = new IconThemeJob{ name, BMessenger(this) };
+        const thread_id thread = spawn_thread(ApplyIconTheme, "icon theme", B_NORMAL_PRIORITY, job);
+        if (thread < 0 || resume_thread(thread) != B_OK) {
+            delete job;
+            FillIconThemes();
+            return;
+        }
+        fApplyingIcons = true;
+        fIconThemeField->SetEnabled(false);
+    }
+
+    // the theme changed, here or in SnakeTracker: the menu and the dock's icons shown in this window
+    void IconThemeChanged() {
+        FillIconThemes();
+        for (int which = 0; which < kDockIconCount; ++which)
+            fIconDefaultButton[which]->SetEnabled(BEntry(CustomIconPath(which).c_str()).Exists());
+        fPane[2]->Invalidate();
+    }
 
     // the [?] of a theme with a desktop of its own, and the setting only the QNX themes have
     void ShowQnxOptions(int32 theme) {
@@ -5507,6 +5690,20 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fThemeHelp = new HelpBadge(BRect(96.0f, 700.0f, 112.0f, 716.0f), ThemeDescription(gTheme));
         AddChild(fThemeHelp);
 
+        {   // Look: the icon theme, shared with SnakeTracker
+            BPopUpMenu* menu = new BPopUpMenu("icon_theme_menu");
+            fIconThemeField = new BMenuField(BRect(150.0f, 920.0f, 330.0f, 945.0f), "icon_theme_field", nullptr, menu);
+            fIconThemeField->SetViewColor(B_TRANSPARENT_COLOR);
+            AddChild(fIconThemeField);
+            AddChild(new PillMenuFieldOverlay(fIconThemeField));
+            fIconThemeHelp = new HelpBadge(BRect(96.0f, 960.0f, 112.0f, 976.0f), "");
+            AddChild(fIconThemeHelp);
+            fGetThemesButton = new BButton(BRect(360.0f, 1000.0f, 470.0f, 1024.0f), "get_themes_btn",
+                "Get Themes" B_UTF8_ELLIPSIS, new BMessage('icgt'));
+            fGetThemesButton->SetToolTip("Download the icon theme package from hDesktop's releases on GitHub.");
+            AddChild(fGetThemesButton);
+        }
+
         for (int i = 0; i < kWidgetCount; ++i) {
             BMessage* toggle = new BMessage(MSG_THEME_WIDGET_TOGGLED);
             toggle->AddInt32("widget", i);
@@ -5565,6 +5762,13 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fMaxClearCheckbox->SetValue(gKeepMaximizedClear ? B_CONTROL_ON : B_CONTROL_OFF);
         fMaxClearCheckbox->SetToolTip("A maximized window stops at the dock, as it does at the Deskbar (not with Auto-Hide).");
         AddChild(fMaxClearCheckbox);
+
+        fStartAutoCheckbox = new BCheckBox(BRect(35.0f, 590.0f, 55.0f, 606.0f), "start_auto_cb", nullptr,
+            new BMessage('stau'));
+        fStartAutoCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fStartAutoCheckbox->SetValue(StartupLinks().empty() ? B_CONTROL_OFF : B_CONTROL_ON);
+        fStartAutoCheckbox->SetToolTip("hDesktop starts with the system (a link in config/settings/boot/launch).");
+        AddChild(fStartAutoCheckbox);
 
         // Rows 1-4, right-hand column: dock widget toggles (Clock / Volume /
         // CPU Graph here, Workspace Switcher below). They share rows with the
@@ -6069,10 +6273,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         put(fMaxClearCheckbox, 0, 290.0f, 38.0f);
         put(fTextOverlaysCheckbox, 0, 35.0f, 38.0f);
         put(fTextOverlaysSDLCheckbox, 0, 35.0f, 58.0f);
-        putField(fDockLocationMenuField, 0, 145.0f, 64.0f);
-        put(fAlphaSlider, 0, 35.0f, 98.0f);
-        put(fIconSizeSlider, 0, 35.0f, 148.0f);
-        put(fIconZoomSlider, 0, 35.0f, 198.0f);
+        put(fStartAutoCheckbox, 0, 35.0f, 62.0f);
+        putField(fDockLocationMenuField, 0, 145.0f, 88.0f);
+        put(fAlphaSlider, 0, 35.0f, 122.0f);
+        put(fIconSizeSlider, 0, 35.0f, 172.0f);
+        put(fIconZoomSlider, 0, 35.0f, 222.0f);
         // Widgets
         put(fSystemTrayCheckbox, 1, 35.0f, 14.0f);
         put(fAppCpuCheckbox, 1, 290.0f, 14.0f);
@@ -6089,32 +6294,36 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         putField(fClockStyleField, 1, 300.0f, 179.0f);
         put(fTraySizeSlider, 1, 35.0f, 218.0f);
         // Look
-        put(fRoundedEdgesCheckbox, 2, 35.0f, 14.0f);
-        put(fDrawerColorButton, 2, 76.0f, 52.0f);
-        put(fDrawerSystemColorsCheckbox, 2, 240.0f, 56.0f);
-        put(fDrawerTransparencySlider, 2, 395.0f, 38.0f);
-        put(fSelectorColorButton, 2, 76.0f, 88.0f);
-        put(fNavSystemColorsCheckbox, 2, 240.0f, 92.0f);
-        put(fNavWallpaperCheckbox, 2, 76.0f, 124.0f);
-        put(fDockWallpaperCheckbox, 2, 76.0f, 148.0f);
-        putField(fDockShelfField, 2, 360.0f, 9.0f);
+        // (from the top: the icon theme, the four icons of one's own, edges and dock style, the wallpaper, the colors)
+        putField(fIconThemeField, 2, 180.0f, 9.0f);
+        put(fIconThemeHelp, 2, 150.0f, 14.0f);
+        put(fGetThemesButton, 2, 394.0f, 10.0f);
         // (two to a row: the leaf and Tracker, then the Trash's two under them)
         for (int which = 0; which < kDockIconCount; ++which) {
-            const float x = (which % 2) * 248.0f, y = 178.0f + (which / 2) * 36.0f;
+            const float x = (which % 2) * 248.0f, y = 46.0f + (which / 2) * 34.0f;
             put(fIconChooseButton[which], 2, 70.0f + x, y);
             put(fIconDefaultButton[which], 2, 198.0f + x, y);
         }
+        put(fRoundedEdgesCheckbox, 2, 35.0f, 122.0f);
+        putField(fDockShelfField, 2, 360.0f, 117.0f);
+        put(fNavWallpaperCheckbox, 2, 35.0f, 148.0f);
+        put(fDockWallpaperCheckbox, 2, 35.0f, 172.0f);
+        put(fDrawerColorButton, 2, 76.0f, 200.0f);
+        put(fDrawerSystemColorsCheckbox, 2, 240.0f, 204.0f);
+        put(fDrawerTransparencySlider, 2, 395.0f, 186.0f);
+        put(fSelectorColorButton, 2, 76.0f, 236.0f);
+        put(fNavSystemColorsCheckbox, 2, 240.0f, 240.0f);
         {   // the [?] marks, by where they were
             BFont plain12(be_plain_font);
             plain12.SetSize(12.0f);
             std::vector<HelpMark*> marks;
             for (int32 i = 0; i < CountChildren(); ++i)
                 if (HelpMark* mark = dynamic_cast<HelpMark*>(ChildAt(i))) marks.push_back(mark);
-            const float ys[5] = { 14.0f, 56.0f, 92.0f, 124.0f, 148.0f };
+            const float ys[5] = { 122.0f, 204.0f, 240.0f, 148.0f, 172.0f };
             const float xs[5] = { 62.0f + plain12.StringWidth("Rounded Edges") + 6.0f,
                 266.0f + plain12.StringWidth("Use System Colors") + 6.0f, 266.0f + plain12.StringWidth("Use System Colors") + 6.0f,
-                102.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f,
-                102.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f };
+                62.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f,
+                62.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f };
             for (size_t i = 0; i < marks.size() && i < 5; ++i) put(marks[i], 2, xs[i], ys[i]);
         }
         // Effects
@@ -6157,7 +6366,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 text("Enable Auto-Raise", 317.0f, 26.0f);
                 text("Title Overlays: Haiku Mode", 62.0f, 50.0f);
                 text("Maximize Up to the Dock", 317.0f, 50.0f);
-                text("Dock Location:", 35.0f, 82.0f);
+                text("Start Automatically", 62.0f, 74.0f);
+                text("Dock Location:", 35.0f, 106.0f);
                 break;
             case 1:
                 text("Enable System Tray", 62.0f, 26.0f);
@@ -6174,11 +6384,17 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 text("Clock:", 183.0f, 196.0f);
                 break;
             case 2: {
-                text("Rounded Edges", 62.0f, 26.0f);
-                text("Dock Style:", 280.0f, 26.0f);
+                text("Rounded Edges", 62.0f, 134.0f);
+                text("Dock Style:", 280.0f, 134.0f);
+                if (BBitmap* appearance = AppearanceIconBitmap()) {   // beside "Icon Theme:"
+                    v->SetDrawingMode(B_OP_ALPHA);
+                    v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+                    v->DrawBitmap(appearance, BRect(30.0f + dx, 6.0f, 61.0f + dx, 37.0f));
+                    v->SetDrawingMode(B_OP_OVER);
+                }
                 // the two colours in use, beside their buttons (they follow a colour as it is chosen)
                 const rgb_color rim = rgb_color{110, 115, 130, 255};
-                BRect drawerSwatch(30.0f + dx, 50.0f, 62.0f + dx, 78.0f), selectorSwatch(30.0f + dx, 86.0f, 62.0f + dx, 114.0f);
+                BRect drawerSwatch(30.0f + dx, 198.0f, 62.0f + dx, 226.0f), selectorSwatch(30.0f + dx, 234.0f, 62.0f + dx, 262.0f);
                 v->SetDrawingMode(B_OP_COPY);
                 v->SetHighColor(DrawerFill());
                 v->FillRoundRect(drawerSwatch, 5.0f, 5.0f);
@@ -6189,16 +6405,17 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 v->SetHighColor(rim);
                 v->StrokeRoundRect(selectorSwatch, 5.0f, 5.0f);
                 v->SetHighColor(rgb_color{220, 225, 235, 255});
-                text("Use System Colors", 266.0f, 68.0f);
-                text("Use System Colors", 266.0f, 104.0f);
-                text("Selector/Deskbar Follow Current Wallpaper", 102.0f, 136.0f);
-                text("Dock Background Follows Current Wallpaper", 102.0f, 160.0f);
+                text("Use System Colors", 266.0f, 216.0f);
+                text("Use System Colors", 266.0f, 252.0f);
+                text("Selector/Deskbar Follow Current Wallpaper", 62.0f, 160.0f);
+                text("Dock Background Follows Current Wallpaper", 62.0f, 184.0f);
+                text("Icon Theme:", 70.0f, 26.0f);
                 for (int which = 0; which < kDockIconCount; ++which) {   // the icons, as they are now
                     BBitmap* icon = DockIconBitmap(which, 32);
                     if (icon == nullptr) continue;
                     v->SetDrawingMode(B_OP_ALPHA);
                     v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-                    const float top = 176.0f + (which / 2) * 36.0f, left = 30.0f + (which % 2) * 248.0f;
+                    const float top = 44.0f + (which / 2) * 34.0f, left = 30.0f + (which % 2) * 248.0f;
                     v->DrawBitmap(icon, BRect(left + dx, top, left + 31.0f + dx, top + 31.0f));
                     delete icon;
                 }
@@ -6466,9 +6683,12 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fSystemTrayCheckbox->SetTarget(this);
         fAutoRaiseCheckbox->SetTarget(this);
         fMaxClearCheckbox->SetTarget(this);
+        fGetThemesButton->SetTarget(this);
+        fStartAutoCheckbox->SetTarget(this);
         fHideDeskbarCheckbox->SetTarget(this);
         for (BCheckBox* box : fThemeWidgetCheckbox) box->SetTarget(this);
         fThemeField->Menu()->SetTargetForItems(this);
+        FillIconThemes();
         fMediaField->Menu()->SetTargetForItems(this);
         for (BMenuField* field : fThemeStyleField) field->Menu()->SetTargetForItems(this);
         fWorldViewField->Menu()->SetTargetForItems(this);
@@ -6920,6 +7140,17 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case MSG_HIDEDESKBAR_TOGGLED: {
                 gHideDeskbar[gTheme] = (fHideDeskbarCheckbox->Value() == B_CONTROL_ON);
                 SaveConfiguration();
+                break;
+            }
+
+            case 'stau': {
+                const status_t result = SetStartAutomatically(fStartAutoCheckbox->Value() == B_CONTROL_ON);
+                if (result != B_OK) {
+                    BString text("Start Automatically could not be changed: ");
+                    text << strerror(result);
+                    (new BAlert("hDesktop", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT))->Go(nullptr);
+                }
+                fStartAutoCheckbox->SetValue(StartupLinks().empty() ? B_CONTROL_OFF : B_CONTROL_ON);
                 break;
             }
 
@@ -7380,6 +7611,40 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 fIconDefaultButton[which]->SetEnabled(true);
                 AnnounceDockIcon(which);
                 fPane[2]->Invalidate();
+                break;
+            }
+
+            case 'icgt': {
+                // the helper that also brings updates: here for the theme package
+                if (!StartThemeDownload()) {
+                    (new BAlert("hDesktop", "The download program (hDesktopUpdateHelper) was not found.", "OK", nullptr,
+                        nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT))->Go(nullptr);
+                }
+                break;
+            }
+
+            case 'icts': {
+                const char* name = nullptr;
+                if (message->FindString("name", &name) == B_OK) ChooseIconTheme(name);
+                break;
+            }
+
+            case 'ictr':
+                IconThemeChanged();
+                break;
+
+            case 'ictd': {
+                fApplyingIcons = false;
+                fIconThemeField->SetEnabled(true);
+                IconThemeChanged();
+                const status_t result = message->GetInt32("result", B_OK);
+                const int32 failed = message->GetInt32("failed", 0);
+                if (result != B_OK || failed > 0) {
+                    BString text;
+                    if (result != B_OK) text << "The icons could not be changed: " << strerror(result);
+                    else text << failed << " icons could not be written.";
+                    (new BAlert("hDesktop", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT))->Go(nullptr);
+                }
                 break;
             }
 
@@ -8841,8 +9106,9 @@ DirectCaptureWindow* gDirectCaptureWindow = nullptr;
 // Constructed and Show()n on this same thread, so there's no cross-thread
 // BWindow-lock hazard to work around either.
 static bool SetupDirectCaptureVerify() {
-    // tiny, borderless, and off the screen (it showed as a white dot in the corner): it is only there for the pointer
-    BRect frame(-20, -20, -17, -17);
+    // tiny, borderless, and far off the screen: it is only there for the pointer. (On the screen it showed as a white
+    // dot in the corner, and just off it as one in the corner of the Workspaces replicant, which draws windows shrunk.)
+    BRect frame(-4000, -4000, -3997, -3997);
     gDirectCaptureWindow = new DirectCaptureWindow(frame);
 
     if (!gDirectCaptureWindow->SupportsWindowMode()) {
@@ -17700,7 +17966,11 @@ private:
             currentTimeStr.erase(0, 1);
         }
 
-        if (currentTimeStr != fLastClockTimeString) {
+        // as many pixels as the clock has at its largest, under the zoom: 0.42 is its size beside the picture's (as drawn below)
+        const float sharpness = std::min(6.0f, std::max(1.0f, 0.42f * std::max(1.0f, fIconZoom) * (fBaseIconSize / 48.0f)));
+
+        if (currentTimeStr != fLastClockTimeString || sharpness != fClockSharpness) {
+            fClockSharpness = sharpness;
             if (fClockTexture.id != 0) {
                 glDeleteTextures(1, &fClockTexture.id);
                 fClockTexture.id = 0;
@@ -17708,8 +17978,8 @@ private:
 
             fLastClockTimeString = currentTimeStr;
 
-            // FIX: Pass 32.0f to rasterize a high-res text canvas sheet once a minute
-            fClockTexture = RenderTextToTexture(fLastClockTimeString.c_str(), &fClockWidth, &fClockHeight, 32.0f);
+            // laid out as 32 point text, rasterized as large as it gets (once a minute, and when the zoom or icon size changes)
+            fClockTexture = RenderTextToTexture(fLastClockTimeString.c_str(), &fClockWidth, &fClockHeight, 32.0f, sharpness);
         }
     }
 
@@ -18191,7 +18461,9 @@ private:
 
 
 
-    HaikuTexture RenderTextToTexture(const char* labelText, int* outWidth, int* outHeight, float targetFontSize = -1.0f) {
+    // (sharpness: the picture has that many times the pixels of the size given back, with smaller copies for drawing it small)
+    HaikuTexture RenderTextToTexture(const char* labelText, int* outWidth, int* outHeight, float targetFontSize = -1.0f,
+        float sharpness = 1.0f) {
         HaikuTexture textTex;
 
         // 1. Setup a dynamic local font object to override point sizes cleanly
@@ -18217,6 +18489,14 @@ private:
         *outWidth = bitmapW;
         *outHeight = bitmapH;
 
+        const bool sharp = sharpness > 1.0f;
+        if (sharp) {
+            localFont.SetSize(localFont.Size() * sharpness);
+            localFont.GetHeight(&fontMetrics);
+            bitmapW = static_cast<int>(std::ceil(bitmapW * sharpness));
+            bitmapH = static_cast<int>(std::ceil(bitmapH * sharpness));
+        }
+
         // 2. Allocate an offscreen bitmap surface layer with an alpha channel
         BRect drawingBounds(0, 0, bitmapW - 1, bitmapH - 1);
         BBitmap* textBitmap = new BBitmap(drawingBounds, B_RGBA32, true);
@@ -18237,7 +18517,8 @@ private:
 
             drawTarget->SetFont(&localFont); // Use our custom-sized font instance
 
-            drawTarget->DrawString(labelText, BPoint(3.0f, fontMetrics.ascent + 2.0f));
+            const float inset = sharp ? sharpness : 1.0f;
+            drawTarget->DrawString(labelText, BPoint(3.0f * inset, fontMetrics.ascent + 2.0f * inset));
             drawTarget->Sync();
             textBitmap->Unlock();
         }
@@ -18246,7 +18527,8 @@ private:
         glGenTextures(1, &textTex.id);
         glBindTexture(GL_TEXTURE_2D, textTex.id);
 
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, sharp ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        if (sharp) glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);   // (before the picture is given)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -18276,30 +18558,14 @@ private:
 
     // The icon the user chose for Tracker in the SnakeTracker Settings (an HVIF file in the settings folder), as a texture; an empty
     // one when there is none.
+    // (SnakeTracker's: an HVIF icon or a PNG or SVG picture, whatever the file's name)
     HaikuTexture LoadCustomTrackerTexture(int targetSize) {
-        HaikuTexture texture;
         BPath path;
         if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("snaketracker_tracker_icon.hvif") != B_OK)
-            return texture;
-        BFile file(path.Path(), B_READ_ONLY);
-        off_t size = 0;
-        if (file.InitCheck() != B_OK || file.GetSize(&size) != B_OK || size < 4 || size > 256 * 1024)
-            return texture;
-        std::vector<uint8> data((size_t)size);
-        if (file.Read(data.data(), data.size()) != (ssize_t)data.size() || memcmp(data.data(), "ncif", 4) != 0)
-            return texture;
-        BBitmap bitmap(BRect(0, 0, targetSize - 1, targetSize - 1), B_RGBA32);
-        if (bitmap.InitCheck() != B_OK || BIconUtils::GetVectorIcon(data.data(), data.size(), &bitmap) != B_OK)
-            return texture;
-        texture.width = targetSize;
-        texture.height = targetSize;
-        glGenTextures(1, &texture.id);
-        glBindTexture(GL_TEXTURE_2D, texture.id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, targetSize, targetSize, 0, GL_BGRA, GL_UNSIGNED_BYTE, bitmap.Bits());
+            return HaikuTexture();
+        BBitmap* bitmap = BitmapFromIconFile(path.Path(), targetSize);
+        HaikuTexture texture = TextureFromBitmap(bitmap, targetSize);
+        delete bitmap;
         return texture;
     }
 
@@ -18646,6 +18912,7 @@ public:
                 if (item.dockKey == request->key && !item.notRunning) item.dockKey.clear();
         }
         delete request;
+        atomic_add(&gDockedChanges, 1);
         SaveConfiguration();
         SyncDockWithRunningDeskbarApps();
     }
@@ -18796,6 +19063,7 @@ private:
     HaikuTexture fClockTexture;
     int          fClockWidth = 0;
     int          fClockHeight = 0;
+    float        fClockSharpness = 0.0f;   // the pixels of its picture for each of that size
     std::string  fLastClockTimeString = "";
 
     HaikuTexture fWallpaperTexture;
@@ -18902,6 +19170,20 @@ static int32 gTrackerFadeMs = 0;
 static int32 gTrackerFadeEffect = 0;
 
 static filter_result TrackerFadeFilter(BMessage* message, BHandler**, BMessageFilter*) {
+    if (message->what == IconThemes::kChanged) {
+        // an icon theme was applied (here or in SnakeTracker): the dock's Trash is loaded anew
+        SDL_Event trashEvent;
+        SDL_zero(trashEvent);
+        trashEvent.type = SDL_EVENT_WALLPAPER_CHANGED;
+        trashEvent.user.code = 8;
+        SDL_PushEvent(&trashEvent);
+        gConfigViewMessenger.SendMessage('ictr');
+        // The Tracker icon's menu is made by libtracker in this program, which keeps the icons it has drawn: SnakeTracker's
+        // library lets them go when asked (found at run time: Haiku's own library has no such call)
+        void (*forgetDrawnIcons)() = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "snake_forget_drawn_icons"));
+        if (forgetDrawnIcons != nullptr) forgetDrawnIcons();
+        return B_SKIP_MESSAGE;
+    }
     if (message->what == 'SnkI') {
         // SnakeTracker Settings: Tracker has another icon now (told to the main loop, which owns the textures)
         SDL_Event iconEvent;
@@ -19129,7 +19411,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("hide_deskbar_11", &valBool) == B_OK) gHideDeskbar[kThemeEleven] = valBool;
                 if (settingsMsg.FindBool("hide_deskbar_11_dark", &valBool) == B_OK) gHideDeskbar[kThemeElevenDark] = valBool;
                 for (int t = 0; t < kThemeCount; ++t)
-                    if (settingsMsg.FindInt32("theme_widgets", t, &valInt32) == B_OK) gThemeWidgets[t] = valInt32;
+                    gThemeWidgets[t] = settingsMsg.FindInt32("theme_widgets", t, &valInt32) == B_OK ? valInt32 : 0;
                 if (settingsMsg.FindInt32("qnx_deskbar_location", &valInt32) == B_OK) {
                     gQnxDeskbar.location = valInt32;
                     gQnxDeskbar.expanded = settingsMsg.GetBool("qnx_deskbar_expanded", false);
@@ -19202,8 +19484,9 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("show_cpu_graph", &valBool) == B_OK) fShowCpuGraph = valBool;
                 if (settingsMsg.FindInt32("workspace_style", &valInt32) == B_OK)
                     gWorkspaceStyle = (valInt32 == kWorkspaceStyleSystem) ? kWorkspaceStyleSystem : kWorkspaceStyleOwn;
-                if (settingsMsg.FindInt32("cpu_monitor_style", &valInt32) == B_OK)
-                    gCpuMonitorStyle = (valInt32 == kCpuMonitorProcessController) ? kCpuMonitorProcessController : kCpuMonitorGraph;
+                // (saved settings without the choice are from before it: they had ProcessController)
+                if (settingsMsg.FindInt32("cpu_monitor_style", &valInt32) != B_OK) gCpuMonitorStyle = kCpuMonitorProcessController;
+                else gCpuMonitorStyle = (valInt32 == kCpuMonitorProcessController) ? kCpuMonitorProcessController : kCpuMonitorGraph;
                 if (settingsMsg.FindBool("show_eyeballs", &valBool) == B_OK) fShowEyeballs = valBool;
                 if (settingsMsg.FindInt32("eyeballs_place", &valInt32) == B_OK)
                     gEyeballsPlace = (valInt32 == kEyeballsBesideClock) ? kEyeballsBesideClock : kEyeballsInTray;
@@ -19512,6 +19795,15 @@ static size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* use
 
 // The window that offers to download and install an update is a program of its own. It replaces itself along with the rest
 // of the package, so a copy in the cache folder is run.
+static bool StartThemeDownload() {
+    entry_ref ref;
+    if (!FindHelper(HDESKTOP_UPDATE_HELPER_NAME, ref)) return false;
+    BPath helper(&ref);
+    const char* arguments[] = { helper.Path(), "--themes", nullptr };
+    const thread_id thread = load_image(2, arguments, const_cast<const char**>(environ));
+    return thread >= 0 && resume_thread(thread) == B_OK;
+}
+
 static bool StartUpdateHelper(const char* newVersion, const char* runningVersion) {
     entry_ref ref;
     if (!FindHelper(HDESKTOP_UPDATE_HELPER_NAME, ref)) return false;
@@ -19784,6 +20076,7 @@ int main(int argc, char* argv[]) {
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'hdwa', FreeScreenAreaFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkF', TrackerFadeFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkI', TrackerFadeFilter));
+        be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, IconThemes::kChanged, TrackerFadeFilter));
         be_app->Unlock();
     }
 

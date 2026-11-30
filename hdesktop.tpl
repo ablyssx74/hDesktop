@@ -20,6 +20,9 @@ requires {
 	curl$(is32bit)
 	librsvg$(is32bit)
 }	
+pre-uninstall-scripts {
+	"boot/pre-uninstall/$(GUI_TARGET)-icons.sh"
+}
 urls {
 	"https://github.com/ablyssx74/hdesktop"
 }

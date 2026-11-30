@@ -55,6 +55,8 @@ DECOR_TARGET = hDesktopDecorHelper
 
 # The window that offers an update of hDesktop, downloads and installs it.
 UPDATE_TARGET = hDesktopUpdateHelper
+# Run when the package is removed: puts the user's own icons back if an icon theme is applied.
+RESTORE_TARGET = hDesktopIconRestore
 
 # Shared linking assets
 # -lgame: BDirectWindow's own symbols live in Haiku's separate Game Kit lib,
@@ -66,7 +68,7 @@ LIBS = -L./lib -lbe -lgame -ltracker -ltranslation -lmedia -lSDL2 -lGL -lGLU -ll
 LDFLAGS = $(INCLUDE) -Wl,--gc-sections -s $(SNAKE_RPATH)
 
 # Master target execution rule
-all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET)
+all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET)
 
 $(HELPER_TARGET): tray_helper.cpp tray_helper.h tray_helper.rdef
 	$(HELPER_CXX) -O2 -Wall -I/boot/system/develop/headers/private/interface -o $(HELPER_TARGET) tray_helper.cpp -lbe
@@ -86,7 +88,11 @@ $(UPDATE_TARGET): update_helper.cpp update_helper.h update_helper.rdef
 	xres -o $(UPDATE_TARGET) update_helper.rsrc
 	mimeset -f $(UPDATE_TARGET)
 
-hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h
+$(RESTORE_TARGET): icon_restore.cpp icon_theme.h
+	$(CXX) -O2 -Wall -Wno-multichar $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(RESTORE_TARGET) icon_restore.cpp -lbe -ltranslation -lshared
+	mimeset -f $(RESTORE_TARGET)
+
+hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)
@@ -110,7 +116,7 @@ $(GUI_OBJS): VERSION
 
 # Deep system cleaning target
 clean:
-	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET)
+	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET)
 	rm -f $(NAME) *.hpkg
 	rm -rf build
 
@@ -132,6 +138,10 @@ release: all
 	cp -a $(HELPER_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(HELPER_TARGET)
 	cp -a $(DECOR_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(DECOR_TARGET)
 	cp -a $(UPDATE_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(UPDATE_TARGET)
+	cp -a $(RESTORE_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(RESTORE_TARGET)
+	mkdir -p $(PACKAGE_DIR)/boot/pre-uninstall
+	cp icon_restore.sh $(PACKAGE_DIR)/boot/pre-uninstall/$(GUI_TARGET)-icons.sh
+	chmod 755 $(PACKAGE_DIR)/boot/pre-uninstall/$(GUI_TARGET)-icons.sh
 	ln -s /boot/system/apps/$(GUI_TARGET) $(PACKAGE_DIR)/bin/$(GUI_TARGET)
 	ln -s /boot/system/apps/$(GUI_TARGET) $(PACKAGE_DIR)/data/deskbar/menu/Applications/$(GUI_TARGET)
 	package create -C $(PACKAGE_DIR) $(GUI_TARGET)-$(VERSION)-$(REVISION)-$(ARCH).hpkg	
