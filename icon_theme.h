@@ -482,6 +482,10 @@ RegisterIcon(const char* kind, const void* data, size_t size)
 
 
 static const char* const kHdesktopFiles[] = { "hdesktop_trash_empty_icon", "hdesktop_trash_full_icon" };
+// the icon chosen for Tracker: SnakeTracker's (the Deskbar shows it, and hDesktop's dock) and one hDesktop's dock has of its own
+static const char* const kTrackerFiles[] = { "snaketracker_tracker_icon.hvif", "hdesktop_tracker_icon" };
+// in the saved "My icons": they were saved too (a copy saved before themes touched them has no note, and leaves them alone)
+static const char* const kTrackerKept = "tracker-icons-kept";
 
 
 static inline bool
@@ -517,6 +521,31 @@ TypeName(const char* kind)
 }
 
 
+// the user's icons for Tracker, noted with "My icons" (\a again: even if they are noted already)
+static inline status_t
+KeepTrackerIcons(bool again)
+{
+	BString mine;
+	if (!MineFolder(&mine))
+		return B_ERROR;
+	const BString note = Join(mine.String(), kTrackerKept);
+	if (!again && BEntry(note.String()).Exists())
+		return B_OK;
+	unlink(note.String());
+	status_t result = B_OK;
+	for (size_t i = 0; i < 2 && result == B_OK; i++) {
+		BPath live;
+		const BString kept = Join(mine.String(), kTrackerFiles[i]);
+		unlink(kept.String());
+		if (SettingsFile(kTrackerFiles[i], &live) && BEntry(live.Path()).Exists())
+			result = CopyFile(live.Path(), kept.String());
+	}
+	if (result == B_OK)
+		result = WriteAll(note.String(), "", 0);
+	return result;
+}
+
+
 static inline status_t
 SaveMine()
 {
@@ -538,6 +567,8 @@ SaveMine()
 		if (SettingsFile(kHdesktopFiles[i], &live) && BEntry(live.Path()).Exists())
 			result = CopyFile(live.Path(), kept.String());
 	}
+	if (result == B_OK)
+		result = KeepTrackerIcons(true);
 	if (result == B_OK)
 		result = WriteAll(Join(mine.String(), "complete").String(), "", 0);
 	return result;
@@ -587,6 +618,19 @@ RestoreMine()
 				result = B_IO_ERROR;
 		} else
 			unlink(live.Path());
+	}
+	if (BEntry(Join(mine.String(), kTrackerKept).String()).Exists()) {
+		for (size_t i = 0; i < 2; i++) {
+			BPath live;
+			if (!SettingsFile(kTrackerFiles[i], &live))
+				continue;
+			const BString kept = Join(mine.String(), kTrackerFiles[i]);
+			if (BEntry(kept.String()).Exists()) {
+				if (CopyFile(kept.String(), live.Path()) != B_OK)
+					result = B_IO_ERROR;
+			} else
+				unlink(live.Path());
+		}
 	}
 	const BString kinds = Join(mine.String(), "kinds");
 	const std::vector<BString> names = Names(kinds.String());
@@ -773,6 +817,16 @@ Write(const Theme& theme)
 			failed++;
 	}
 
+	// a theme's icon for Tracker itself: in the Deskbar and, in place of one chosen for the dock alone, in hDesktop
+	if (Has(theme, "tracker/tracker", &picture)) {
+		BPath tracker, dock;
+		if (KeepTrackerIcons(false) != B_OK || !SettingsFile(kTrackerFiles[0], &tracker)
+			|| CopyFile(picture.String(), tracker.Path()) != B_OK)
+			failed++;
+		else if (SettingsFile(kTrackerFiles[1], &dock))
+			unlink(dock.Path());
+	}
+
 	if (Has(theme, "tracker/trash", &picture) && SetTrash(false, picture.String()) != B_OK)
 		failed++;
 	if (Has(theme, "tracker/trash-full", &picture) && SetTrash(true, picture.String()) != B_OK)
@@ -892,6 +946,16 @@ WriteStock()
 			failed++;
 	}
 	EmptyFolder(icons.String());
+	// (Tracker's own icon again)
+	if (KeepTrackerIcons(false) != B_OK)
+		failed++;
+	else {
+		for (size_t i = 0; i < 2; i++) {
+			BPath live;
+			if (SettingsFile(kTrackerFiles[i], &live))
+				unlink(live.Path());
+		}
+	}
 	for (size_t i = 0; i < 2; i++) {
 		BPath live;
 		if (SettingsFile(kHdesktopFiles[i], &live))

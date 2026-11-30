@@ -187,6 +187,10 @@ enum { kWidgetCpu = 1, kWidgetEyes = 2, kWidgetWorkspaces = 4, kWidgetAppCpu = 8
 // The CPU indicator and the workspace switcher are the system's own, as in the dock's tray (ProcessController and
 // Workspaces), unless the theme's drop-down says "hDesktop style" (these bits, kept with the widgets').
 enum { kWidgetCpuOwn = 32, kWidgetWorkspacesOwn = 64 };
+// The XP style and 11 style themes' two wallpaper choices, also kept with them: the taskbar's background is the wallpaper
+// behind it, and the selector (the lit rows and the program in front) takes the wallpaper's colour. Both are on unless
+// switched off, so these bits mean "off".
+enum { kThemeBarPlain = 512, kThemeSelectorPlain = 1024 };
 // Where a widget's checkbox goes in the Themes tab for a theme (its left and the label's line); false: not for that theme.
 static bool ThemeWidgetPlace(int32 theme, int widget, float& x, float& line) {
     static const int qnx[] = { 1, 3, 4 }, taskbar[] = { 0, 1, 2, 3, 4 };
@@ -214,6 +218,10 @@ int32 gThemeWidgets[kThemeCount] = {};  // "Hide the Deskbar", chosen for each t
 static const bool gThemeWidgetDefaults = (std::fill(gThemeWidgets, gThemeWidgets + kThemeCount, kWidgetCpuOwn), true);
 static std::set<std::string> gQnxClosedGroups = { "Demos" };   // the shelf's closed groups (guarded by gDockedLock)
 static std::string gQnxMediaApp;   // the signature of the CD Player's program as chosen, or empty (guarded by gDockedLock)
+// Whether the theme in use is an XP style or 11 style one with this wallpaper choice on (not switched `off`).
+static inline bool TaskbarThemeHas(int32 off) {
+    return (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) && (gThemeWidgets[gTheme] & off) == 0;
+}
 bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
 // Title overlays: Haiku mode (the popup window list -- see
 // TitleListPreviewWindow's own comment for what it replaced and why) is the
@@ -406,12 +414,18 @@ bool fEffectSpinEnabled = true;
 bool fEffectIllusionEnabled = false;
 bool fEffectWobbleEnabled = false;
 bool fEffectExplodeEnabled = false;
+bool fEffectMeltEnabled = false;
+bool fEffectTornadoEnabled = false;
+bool fEffectBubblesEnabled = false;
 
 bool fEffectCloseBounceEnabled = false;
 bool fEffectCloseSpinEnabled = false;
 bool fEffectCloseIllusionEnabled = false;
 bool fEffectCloseWobbleEnabled = false;
 bool fEffectCloseExplodeEnabled = false;
+bool fEffectCloseMeltEnabled = true;   // a closing program melts (settings saved before there was Melt keep theirs: LoadConfiguration)
+bool fEffectCloseTornadoEnabled = false;
+bool fEffectCloseBubblesEnabled = false;
 
 void SaveConfiguration();
 float fBaseIconSize = 60.0f;
@@ -435,6 +449,18 @@ static inline float DockZoomFalloff(float distance) {
 float maxDockHeight = 160.0f;
 float fDockAlpha = 0.93f;
 uint32 fSpinDurationMs = 750;
+// how long an effect runs: the speed slider's time; Melt, which is slow, four times that (1.8 seconds at least), and
+// Tornado and Bubbles three times (1.5 seconds at least)
+static uint32 EffectDurationMs(bool melt, bool tornadoOrBubbles) {
+    if (melt) return std::max<uint32>(1800, fSpinDurationMs * 4);
+    return tornadoOrBubbles ? std::max<uint32>(1500, fSpinDurationMs * 3) : fSpinDurationMs;
+}
+static uint32 OpenEffectDurationMs() {
+    return EffectDurationMs(fEffectMeltEnabled, fEffectTornadoEnabled || fEffectBubblesEnabled);
+}
+static uint32 CloseEffectDurationMs() {
+    return EffectDurationMs(fEffectCloseMeltEnabled, fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled);
+}
 const char* const kSettingsIconSizeKey = "base_icon_size";
 const char* const kSettingsIconZoomKey = "icon_zoom";
 
@@ -550,6 +576,12 @@ enum {
     MSG_EFFECT_ILLUSION_TOGGLED = 'efil',
     MSG_EFFECT_WOBBLE_TOGGLED = 'efwb',
     MSG_EFFECT_EXPLODE_TOGGLED = 'efex',
+    MSG_EFFECT_MELT_TOGGLED = 'efml',
+    MSG_EFFECT_CLOSE_MELT_TOGGLED = 'efcm',
+    MSG_EFFECT_TORNADO_TOGGLED = 'eftn',
+    MSG_EFFECT_BUBBLES_TOGGLED = 'efbu',
+    MSG_EFFECT_CLOSE_TORNADO_TOGGLED = 'efct',
+    MSG_EFFECT_CLOSE_BUBBLES_TOGGLED = 'efcu',
     MSG_EFFECT_CLOSE_NONE_TOGGLED = 'efcn',
     MSG_EFFECT_CLOSE_BOUNCE_TOGGLED = 'efcb',
     MSG_EFFECT_CLOSE_SPIN_TOGGLED = 'efcs',
@@ -5453,6 +5485,7 @@ private:
     BCheckBox*  fStartAutoCheckbox;
     BCheckBox*  fHideDeskbarCheckbox;
     BCheckBox*  fThemeWidgetCheckbox[kWidgetCount] = {};
+    BCheckBox*  fThemeWallpaperCheckbox[2] = {};     // the taskbar's background, the selector
     BMenuField* fThemeField;
     BMenuField* fDockLocationMenuField;
     BMenuField* fThumbnailModeField = nullptr;
@@ -5595,6 +5628,9 @@ private:
         }
         const bool taskbar = IsXpTheme(theme) || IsElevenTheme(theme);
         for (int which = 0; which < 2; ++which) {
+            set(fThemeWallpaperCheckbox[which], taskbar);
+            fThemeWallpaperCheckbox[which]->SetValue((gThemeWidgets[theme]
+                & (which == 0 ? kThemeBarPlain : kThemeSelectorPlain)) == 0 ? B_CONTROL_ON : B_CONTROL_OFF);
             BMenuField* field = fThemeStyleField[which];
             const bool own = (gThemeWidgets[theme] & (which == 0 ? kWidgetCpuOwn : kWidgetWorkspacesOwn)) != 0;
             BMenuItem* item = field->Menu()->ItemAt(own ? 1 : 0);
@@ -5714,6 +5750,17 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             fThemeWidgetCheckbox[i]->SetViewColor(rgb_color{24, 24, 28, 255});
             fThemeWidgetCheckbox[i]->SetValue(((gThemeWidgets[gTheme] & (1 << i)) != 0) != ((1 << i) == kWidgetTitles) ? B_CONTROL_ON : B_CONTROL_OFF);
             AddChild(fThemeWidgetCheckbox[i]);
+        }
+
+        for (int which = 0; which < 2; ++which) {
+            BMessage* toggle = new BMessage('twwp');
+            toggle->AddInt32("which", which);
+            fThemeWallpaperCheckbox[which] = new BCheckBox(BRect(35.0f, 880.0f + which * 20.0f, 55.0f, 896.0f + which * 20.0f),
+                which == 0 ? "theme_bar_wallpaper_cb" : "theme_selector_wallpaper_cb", nullptr, toggle);
+            fThemeWallpaperCheckbox[which]->SetViewColor(rgb_color{24, 24, 28, 255});
+            fThemeWallpaperCheckbox[which]->SetValue((gThemeWidgets[gTheme]
+                & (which == 0 ? kThemeBarPlain : kThemeSelectorPlain)) == 0 ? B_CONTROL_ON : B_CONTROL_OFF);
+            AddChild(fThemeWallpaperCheckbox[which]);
         }
 
         for (int which = 0; which < 2; ++which) {
@@ -6118,7 +6165,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
         // Open App Effects Dropdown Menu
         BPopUpMenu* effectsPopup = new BPopUpMenu("Open Effects");
-        bool openNone = !fEffectBounceEnabled && !fEffectSpinEnabled && !fEffectIllusionEnabled && !fEffectWobbleEnabled && !fEffectExplodeEnabled;
+        bool openNone = !fEffectBounceEnabled && !fEffectSpinEnabled && !fEffectIllusionEnabled && !fEffectWobbleEnabled && !fEffectExplodeEnabled && !fEffectMeltEnabled && !fEffectTornadoEnabled && !fEffectBubblesEnabled;
 
         BMenuItem* openNoneItem = new BMenuItem("No Effects", new BMessage(MSG_EFFECT_OPEN_NONE_TOGGLED));
         openNoneItem->SetMarked(openNone);
@@ -6140,9 +6187,21 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         wobbleItem->SetMarked(fEffectWobbleEnabled);
         effectsPopup->AddItem(wobbleItem);
 
-        BMenuItem* explodeItem = new BMenuItem("Explode", new BMessage(MSG_EFFECT_EXPLODE_TOGGLED));
+        BMenuItem* explodeItem = new BMenuItem("Implode", new BMessage(MSG_EFFECT_EXPLODE_TOGGLED));   // (Explode, backwards)
         explodeItem->SetMarked(fEffectExplodeEnabled);
         effectsPopup->AddItem(explodeItem);
+
+        BMenuItem* meltItem = new BMenuItem("Melt", new BMessage(MSG_EFFECT_MELT_TOGGLED));
+        meltItem->SetMarked(fEffectMeltEnabled);
+        effectsPopup->AddItem(meltItem);
+
+        BMenuItem* tornadoItem = new BMenuItem("Tornado", new BMessage(MSG_EFFECT_TORNADO_TOGGLED));
+        tornadoItem->SetMarked(fEffectTornadoEnabled);
+        effectsPopup->AddItem(tornadoItem);
+
+        BMenuItem* bubblesItem = new BMenuItem("Bubbles", new BMessage(MSG_EFFECT_BUBBLES_TOGGLED));
+        bubblesItem->SetMarked(fEffectBubblesEnabled);
+        effectsPopup->AddItem(bubblesItem);
 
 		// Open App Effects Dropdown (Label drawn manually in Draw())
         BRect effectsMenuRect(145.0f, 362.0f, frame.Width() - 35.0f, 387.0f);
@@ -6153,7 +6212,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
         // Close App Effects Dropdown Menu
         BPopUpMenu* closeEffectsPopup = new BPopUpMenu("Close Effects");
-        bool closeNone = !fEffectCloseBounceEnabled && !fEffectCloseSpinEnabled && !fEffectCloseIllusionEnabled && !fEffectCloseWobbleEnabled && !fEffectCloseExplodeEnabled;
+        bool closeNone = !fEffectCloseBounceEnabled && !fEffectCloseSpinEnabled && !fEffectCloseIllusionEnabled && !fEffectCloseWobbleEnabled && !fEffectCloseExplodeEnabled && !fEffectCloseMeltEnabled;
 
         BMenuItem* closeNoneItem = new BMenuItem("No Effects", new BMessage(MSG_EFFECT_CLOSE_NONE_TOGGLED));
         closeNoneItem->SetMarked(closeNone);
@@ -6178,6 +6237,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         BMenuItem* closeExplodeItem = new BMenuItem("Explode", new BMessage(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED));
         closeExplodeItem->SetMarked(fEffectCloseExplodeEnabled);
         closeEffectsPopup->AddItem(closeExplodeItem);
+
+        BMenuItem* closeMeltItem = new BMenuItem("Melt", new BMessage(MSG_EFFECT_CLOSE_MELT_TOGGLED));
+        closeMeltItem->SetMarked(fEffectCloseMeltEnabled);
+        closeEffectsPopup->AddItem(closeMeltItem);
+
+        BMenuItem* closeTornadoItem = new BMenuItem("Tornado", new BMessage(MSG_EFFECT_CLOSE_TORNADO_TOGGLED));
+        closeTornadoItem->SetMarked(fEffectCloseTornadoEnabled);
+        closeEffectsPopup->AddItem(closeTornadoItem);
+
+        BMenuItem* closeBubblesItem = new BMenuItem("Bubbles", new BMessage(MSG_EFFECT_CLOSE_BUBBLES_TOGGLED));
+        closeBubblesItem->SetMarked(fEffectCloseBubblesEnabled);
+        closeEffectsPopup->AddItem(closeBubblesItem);
 
 		// Close App Effects Dropdown (Label drawn manually in Draw())
         BRect closeEffectsMenuRect(145.0f, 395.0f, frame.Width() - 35.0f, 420.0f);
@@ -6344,6 +6415,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         putField(fMediaField, 5, 145.0f, 48.0f);
         for (int i = 0; i < kWidgetCount; ++i)
             put(fThemeWidgetCheckbox[i], 5, i % 2 == 0 ? 145.0f : 342.0f, 51.0f + (i / 2) * 24.0f);
+        for (int which = 0; which < 2; ++which)
+            put(fThemeWallpaperCheckbox[which], 5, 145.0f, 171.0f + which * 24.0f);
         putField(fThemeStyleField[0], 5, 312.0f, 46.0f);
         putField(fThemeStyleField[1], 5, 312.0f, 78.0f);
         putField(fWorldViewField, 5, 145.0f, 134.0f);
@@ -6435,6 +6508,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     for (int i = 0; i < kWidgetCount; ++i) {
                         float x = 0, line = 0;
                         if (ThemeWidgetPlace(gTheme, i, x, line)) text(names[i], x + 27.0f, line);
+                    }
+                    if (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) {
+                        text("Wallpaper:", 35.0f, 183.0f);
+                        text("Taskbar Background Follows Current Wallpaper", 172.0f, 183.0f);
+                        text("Selector Follows Current Wallpaper", 172.0f, 207.0f);
                     }
                 }
                 break;
@@ -6687,6 +6765,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fStartAutoCheckbox->SetTarget(this);
         fHideDeskbarCheckbox->SetTarget(this);
         for (BCheckBox* box : fThemeWidgetCheckbox) box->SetTarget(this);
+        for (BCheckBox* box : fThemeWallpaperCheckbox) box->SetTarget(this);
         fThemeField->Menu()->SetTargetForItems(this);
         FillIconThemes();
         fMediaField->Menu()->SetTargetForItems(this);
@@ -6732,6 +6811,37 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             fIconChooseButton[which]->SetTarget(this);
             fIconDefaultButton[which]->SetTarget(this);
         }
+    }
+
+    // Tornado and Bubbles: switched off when another effect is chosen
+    void SwitchOffNewEffects(bool closing) {
+        (closing ? fEffectCloseTornadoEnabled : fEffectTornadoEnabled) = false;
+        (closing ? fEffectCloseBubblesEnabled : fEffectBubblesEnabled) = false;
+        BMenu* menu = (closing ? fCloseEffectsMenuField : fEffectsMenuField)->Menu();
+        const uint32 own[2] = { closing ? MSG_EFFECT_CLOSE_TORNADO_TOGGLED : MSG_EFFECT_TORNADO_TOGGLED,
+            closing ? MSG_EFFECT_CLOSE_BUBBLES_TOGGLED : MSG_EFFECT_BUBBLES_TOGGLED };
+        for (const uint32 what : own)
+            if (BMenuItem* item = menu->FindItem(what)) item->SetMarked(false);
+    }
+
+    // Tornado or Bubbles chosen (or, chosen again, switched off): the only effect of its menu that is on
+    void ChooseNewEffect(bool closing, bool& chosen, uint32 what) {
+        const bool on = !chosen;
+        if (closing) {
+            fEffectCloseBounceEnabled = fEffectCloseSpinEnabled = fEffectCloseIllusionEnabled = fEffectCloseWobbleEnabled
+                = fEffectCloseExplodeEnabled = fEffectCloseMeltEnabled = fEffectCloseTornadoEnabled = fEffectCloseBubblesEnabled = false;
+        } else {
+            fEffectBounceEnabled = fEffectSpinEnabled = fEffectIllusionEnabled = fEffectWobbleEnabled = fEffectExplodeEnabled
+                = fEffectMeltEnabled = fEffectTornadoEnabled = fEffectBubblesEnabled = false;
+        }
+        chosen = on;
+        BMenu* menu = (closing ? fCloseEffectsMenuField : fEffectsMenuField)->Menu();
+        const uint32 none = closing ? MSG_EFFECT_CLOSE_NONE_TOGGLED : MSG_EFFECT_OPEN_NONE_TOGGLED;
+        for (int32 i = 0; i < menu->CountItems(); ++i) {
+            BMenuItem* item = menu->ItemAt(i);
+            if (item->Message() != nullptr) item->SetMarked(item->Message()->what == (on ? what : none));
+        }
+        SaveConfiguration();
     }
 
     virtual void MessageReceived(BMessage* message) {
@@ -7122,6 +7232,16 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             }
 
+            case 'twwp': {   // a taskbar theme's wallpaper choices (the watcher thread and the taskbar pick them up)
+                int32 which = -1;
+                if (message->FindInt32("which", &which) != B_OK || which < 0 || which > 1) break;
+                const int32 bit = which == 0 ? kThemeBarPlain : kThemeSelectorPlain;
+                if (fThemeWallpaperCheckbox[which]->Value() != B_CONTROL_ON) gThemeWidgets[gTheme] |= bit;
+                else gThemeWidgets[gTheme] &= ~bit;
+                SaveConfiguration();
+                break;
+            }
+
             case 'twds': {   // whose CPU indicator or workspace switcher the theme has
                 int32 which = -1;
                 bool own = false;
@@ -7225,6 +7345,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 fEffectCloseIllusionEnabled = false;
                 fEffectCloseWobbleEnabled = false;
                 fEffectCloseExplodeEnabled = false;
+                fEffectCloseMeltEnabled = false;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(true);
@@ -7238,6 +7359,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(false);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(false);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(false);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7249,8 +7373,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectCloseIllusionEnabled = false;
                     fEffectCloseWobbleEnabled = false;
                     fEffectCloseExplodeEnabled = false;
+                    fEffectCloseMeltEnabled = false;
                 }
-                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled;
+                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(!anyActive);
@@ -7264,6 +7389,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectCloseWobbleEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7275,8 +7403,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectCloseIllusionEnabled = false;
                     fEffectCloseWobbleEnabled = false;
                     fEffectCloseExplodeEnabled = false;
+                    fEffectCloseMeltEnabled = false;
                 }
-                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled;
+                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(!anyActive);
@@ -7290,6 +7419,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectCloseWobbleEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7301,8 +7433,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectCloseSpinEnabled = false;
                     fEffectCloseWobbleEnabled = false;
                     fEffectCloseExplodeEnabled = false;
+                    fEffectCloseMeltEnabled = false;
                 }
-                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled;
+                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(!anyActive);
@@ -7316,6 +7449,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectCloseWobbleEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7327,8 +7463,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectCloseSpinEnabled = false;
                     fEffectCloseIllusionEnabled = false;
                     fEffectCloseExplodeEnabled = false;
+                    fEffectCloseMeltEnabled = false;
                 }
-                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled;
+                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(!anyActive);
@@ -7342,6 +7479,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectCloseIllusionEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7349,17 +7489,20 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case MSG_EFFECT_CLOSE_EXPLODE_TOGGLED: {
                 fEffectCloseExplodeEnabled = !fEffectCloseExplodeEnabled;
                 if (fEffectCloseExplodeEnabled) {
+                    fEffectCloseMeltEnabled = false;
                     fEffectCloseBounceEnabled = false;
                     fEffectCloseSpinEnabled = false;
                     fEffectCloseIllusionEnabled = false;
                     fEffectCloseWobbleEnabled = false;
                 }
-                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled;
+                bool anyActive = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled || fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled || fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
                     item->SetMarked(!anyActive);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_BOUNCE_TOGGLED))
                     item->SetMarked(fEffectCloseBounceEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_SPIN_TOGGLED))
@@ -7368,6 +7511,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectCloseIllusionEnabled);
                 if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_WOBBLE_TOGGLED))
                     item->SetMarked(fEffectCloseWobbleEnabled);
+                SwitchOffNewEffects(true);
                 SaveConfiguration();
                 break;
             }
@@ -7378,6 +7522,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 fEffectIllusionEnabled = false;
                 fEffectWobbleEnabled = false;
                 fEffectExplodeEnabled = false;
+                fEffectMeltEnabled = false;
 
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_OPEN_NONE_TOGGLED))
                     item->SetMarked(true);
@@ -7391,6 +7536,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(false);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(false);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(false);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
@@ -7402,6 +7550,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectIllusionEnabled = false;
                     fEffectWobbleEnabled = false;
                     fEffectExplodeEnabled = false;
+                    fEffectMeltEnabled = false;
                 }
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_BOUNCE_TOGGLED))
                     item->SetMarked(fEffectBounceEnabled);
@@ -7413,6 +7562,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectWobbleEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
@@ -7424,6 +7576,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectIllusionEnabled = false;
                     fEffectWobbleEnabled = false;
                     fEffectExplodeEnabled = false;
+                    fEffectMeltEnabled = false;
                 }
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_SPIN_TOGGLED))
                     item->SetMarked(fEffectSpinEnabled);
@@ -7435,6 +7588,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectWobbleEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
@@ -7446,6 +7602,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectSpinEnabled = false;
                     fEffectWobbleEnabled = false;
                     fEffectExplodeEnabled = false;
+                    fEffectMeltEnabled = false;
                 }
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_ILLUSION_TOGGLED))
                     item->SetMarked(fEffectIllusionEnabled);
@@ -7457,6 +7614,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectWobbleEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
@@ -7468,6 +7628,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     fEffectSpinEnabled = false;
                     fEffectIllusionEnabled = false;
                     fEffectExplodeEnabled = false;
+                    fEffectMeltEnabled = false;
                 }
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_WOBBLE_TOGGLED))
                     item->SetMarked(fEffectWobbleEnabled);
@@ -7479,6 +7640,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectIllusionEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
@@ -7486,6 +7650,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case MSG_EFFECT_EXPLODE_TOGGLED: {
                 fEffectExplodeEnabled = !fEffectExplodeEnabled;
                 if (fEffectExplodeEnabled) {
+                    fEffectMeltEnabled = false;
                     fEffectBounceEnabled = false;
                     fEffectSpinEnabled = false;
                     fEffectIllusionEnabled = false;
@@ -7493,6 +7658,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 }
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
                     item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_BOUNCE_TOGGLED))
                     item->SetMarked(fEffectBounceEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_SPIN_TOGGLED))
@@ -7501,9 +7668,80 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     item->SetMarked(fEffectIllusionEnabled);
                 if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_WOBBLE_TOGGLED))
                     item->SetMarked(fEffectWobbleEnabled);
+                SwitchOffNewEffects(false);
                 SaveConfiguration();
                 break;
             }
+
+            case MSG_EFFECT_MELT_TOGGLED: {
+                const bool melt = !fEffectMeltEnabled;
+                fEffectBounceEnabled = false;
+                fEffectSpinEnabled = false;
+                fEffectIllusionEnabled = false;
+                fEffectWobbleEnabled = false;
+                fEffectExplodeEnabled = false;
+                fEffectMeltEnabled = melt;
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_OPEN_NONE_TOGGLED))
+                    item->SetMarked(!melt);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_BOUNCE_TOGGLED))
+                    item->SetMarked(fEffectBounceEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_SPIN_TOGGLED))
+                    item->SetMarked(fEffectSpinEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_ILLUSION_TOGGLED))
+                    item->SetMarked(fEffectIllusionEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_WOBBLE_TOGGLED))
+                    item->SetMarked(fEffectWobbleEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_EXPLODE_TOGGLED))
+                    item->SetMarked(fEffectExplodeEnabled);
+                if (BMenuItem* item = fEffectsMenuField->Menu()->FindItem(MSG_EFFECT_MELT_TOGGLED))
+                    item->SetMarked(fEffectMeltEnabled);
+                SwitchOffNewEffects(false);
+                SaveConfiguration();
+                break;
+            }
+
+            case MSG_EFFECT_CLOSE_MELT_TOGGLED: {
+                const bool melt = !fEffectCloseMeltEnabled;
+                fEffectCloseBounceEnabled = false;
+                fEffectCloseSpinEnabled = false;
+                fEffectCloseIllusionEnabled = false;
+                fEffectCloseWobbleEnabled = false;
+                fEffectCloseExplodeEnabled = false;
+                fEffectCloseMeltEnabled = melt;
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_NONE_TOGGLED))
+                    item->SetMarked(!melt);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_BOUNCE_TOGGLED))
+                    item->SetMarked(fEffectCloseBounceEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_SPIN_TOGGLED))
+                    item->SetMarked(fEffectCloseSpinEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_ILLUSION_TOGGLED))
+                    item->SetMarked(fEffectCloseIllusionEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_WOBBLE_TOGGLED))
+                    item->SetMarked(fEffectCloseWobbleEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_EXPLODE_TOGGLED))
+                    item->SetMarked(fEffectCloseExplodeEnabled);
+                if (BMenuItem* item = fCloseEffectsMenuField->Menu()->FindItem(MSG_EFFECT_CLOSE_MELT_TOGGLED))
+                    item->SetMarked(fEffectCloseMeltEnabled);
+                SwitchOffNewEffects(true);
+                SaveConfiguration();
+                break;
+            }
+
+            case MSG_EFFECT_TORNADO_TOGGLED:
+                ChooseNewEffect(false, fEffectTornadoEnabled, message->what);
+                break;
+
+            case MSG_EFFECT_BUBBLES_TOGGLED:
+                ChooseNewEffect(false, fEffectBubblesEnabled, message->what);
+                break;
+
+            case MSG_EFFECT_CLOSE_TORNADO_TOGGLED:
+                ChooseNewEffect(true, fEffectCloseTornadoEnabled, message->what);
+                break;
+
+            case MSG_EFFECT_CLOSE_BUBBLES_TOGGLED:
+                ChooseNewEffect(true, fEffectCloseBubblesEnabled, message->what);
+                break;
 
             case MSG_EFFECT_SPEED_SLIDER_CHANGED: {
                 fSpinDurationMs = static_cast<uint32>(fEffectSpeedSlider->Value());
@@ -11591,6 +11829,7 @@ HaikuWallpaperInfo GetActiveHaikuWallpaperInfo() {
 // again, smoothly). Made by the thread below, taken over by the engine when its number changes.
 struct DockBackdrop {
     std::vector<uint8> pixels;      // BGRA, width * height
+    std::vector<uint8> plain;       // the same without the veil, for a style's taskbar
     int width = 0, height = 0;
     rgb_color mean = {0, 0, 0, 255};     // of the strip at the dock's edge of the screen
 };
@@ -11677,6 +11916,9 @@ static void MakeDockBackdrop(const HaikuWallpaperInfo& info, const BBitmap* pict
     gDockBackdrop.width = width;
     gDockBackdrop.height = height;
     gDockBackdrop.pixels.assign(static_cast<size_t>(width) * height * 4, 255);
+    gDockBackdrop.plain.assign(static_cast<size_t>(width) * height * 4, 255);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+        for (int c = 0; c < 3; ++c) gDockBackdrop.plain[i * 4 + c] = static_cast<uint8>(small[i * 3 + c] + 0.5f);
     for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
         for (int c = 0; c < 3; ++c)
             gDockBackdrop.pixels[i * 4 + c] = static_cast<uint8>(small[i * 3 + c] + (veil - small[i * 3 + c]) * strength + 0.5f);
@@ -11690,7 +11932,8 @@ static void MakeDockBackdrop(const HaikuWallpaperInfo& info, const BBitmap* pict
 static int32 WallpaperColorThread(void*) {
     BString seen;
     for (;; snooze(500000)) {
-        const bool selector = gNavFollowWallpaper, panel = gDockFollowWallpaper;
+        const bool selector = gNavFollowWallpaper || TaskbarThemeHas(kThemeSelectorPlain);
+        const bool panel = gDockFollowWallpaper || TaskbarThemeHas(kThemeBarPlain);
         if (!selector && !panel) {
             seen = "";
             continue;
@@ -12373,10 +12616,10 @@ static int32 ClearWindowThread(void* data) {
 static BRect FreeScreenArea() {
     BRect area = BScreen(B_MAIN_SCREEN_ID).Frame();
     if (IsQnxTheme(gTheme)) {
-        area.bottom -= kQnxBarHeight + 2.0f;
-        area.right -= kQnxShelfWidth + 1.0f;
+        area.bottom -= kQnxBarHeight;
+        area.right -= kQnxShelfWidth;
     } else if (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) {
-        area.bottom -= (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f;
+        area.bottom -= IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight;
     } else if (gKeepMaximizedClear && !autoHideEnabled) {
         const float taken = std::ceil(15.0f + fBaseIconSize + 20.0f + 4.0f);
         if (gDockLocation == kDockLocationTop) area.top += taken;
@@ -12392,6 +12635,25 @@ static filter_result FreeScreenAreaFilter(BMessage* message, BHandler**, BMessag
     reply.AddRect("area", FreeScreenArea());
     message->SendReply(&reply);
     return B_SKIP_MESSAGE;
+}
+
+// How far the decorator in use draws round a window of that look: its title and borders, from the window's own frame. (Taken
+// from a window of hDesktop's own that is never shown: what the system tells about other programs' windows is not exact.)
+static bool DecoratorMargins(window_look look, float tabHeight, float& left, float& top, float& right, float& bottom) {
+    BWindow* probe = new BWindow(BRect(100, 100, 400, 300), "decorator probe", look, B_NORMAL_WINDOW_FEEL,
+        B_ASYNCHRONOUS_CONTROLS);
+    const BRect frame = probe->Frame(), all = probe->DecoratorFrame();
+    if (probe->Lock()) probe->Quit();
+    left = frame.left - all.left;
+    top = frame.top - all.top;
+    right = all.right - frame.right;
+    bottom = all.bottom - frame.bottom;
+    // An xfwm theme's title bar is all there is above the window, a pixel more than the tab the system tells of; the
+    // system counts a border above that tab as well, which is not there and left a gap at the top.
+    BString decorator;
+    if (BPrivate::get_decorator(decorator) && decorator.FindFirst("Xfwm") >= 0 && tabHeight > 0) top = tabHeight + 1.0f;
+    // (nothing sensible told: the old way then)
+    return all.IsValid() && left >= 0 && right >= 0 && bottom >= 0 && top > 0 && top < 100 && left < 40 && bottom < 40;
 }
 
 static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
@@ -12456,9 +12718,18 @@ static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
                         if (thread < 0 || resume_thread(thread) != B_OK) delete request;
                     } else {
                         BRect to = frame;
-                        if (atTop) to.top = std::ceil(taken + above);
-                        else to.bottom = std::floor(std::min(to.bottom, screen.bottom - taken - border));
-                        to.right = std::min(to.right, std::floor(rightEdge - border));
+                        float left = 0, top = 0, right = 0, bottom = 0;
+                        // a maximized window beside a theme's bars fills the room they leave, without a gap round it
+                        // (a window with a title: titled and document windows are framed alike)
+                        if ((neutrino || bottomBar) && frame.Width() >= screen.Width() * 0.8f && info->tab_height > 0
+                            && DecoratorMargins(B_TITLED_WINDOW_LOOK, info->tab_height, left, top, right, bottom)) {
+                            const BRect area = FreeScreenArea();
+                            to.Set(area.left + left, area.top + top, area.right - right, area.bottom - bottom);
+                        } else {
+                            if (atTop) to.top = std::ceil(taken + above);
+                            else to.bottom = std::floor(std::min(to.bottom, screen.bottom - taken - border));
+                            to.right = std::min(to.right, std::floor(rightEdge - border));
+                        }
                         if (to.Height() > 100.0f && to != frame) {
                             window.full = frame;
                             window.cleared = to;
@@ -13439,7 +13710,7 @@ void SyncDockWithRunningDeskbarApps() {
             if (!stillRunning) {
                 bool anyCloseEffectEnabled = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled ||
                                              fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled ||
-                                             fEffectCloseExplodeEnabled;
+                                             fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
                 if (anyCloseEffectEnabled) {
                     fClosingAppTeam = oldWin.teamId;
@@ -13456,7 +13727,7 @@ void SyncDockWithRunningDeskbarApps() {
     // Retain closing app in dock during animation
     if (fClosingAppTeam != -1) {
         uint32 elapsedTicks = SDL_GetTicks() - fCloseAnimationStartTime;
-        if (elapsedTicks < fSpinDurationMs) {
+        if (elapsedTicks < CloseEffectDurationMs()) {
             bool foundInNewList = false;
             for (const auto& win : fTaskbarWindows) {
                 if (win.teamId == fClosingAppTeam) {
@@ -14699,7 +14970,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 					    bool anyCloseEffectEnabled = fEffectCloseBounceEnabled || fEffectCloseSpinEnabled ||
 					                                 fEffectCloseIllusionEnabled || fEffectCloseWobbleEnabled ||
-					                                 fEffectCloseExplodeEnabled;
+					                                 fEffectCloseExplodeEnabled || fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled;
 
 					    if (anyCloseEffectEnabled && activeTaskWin.dockKey.empty()) {   // (a docked app's icon stays)
 					        // Trigger close animation sequence with delay
@@ -16263,11 +16534,12 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                     float scaleY = 1.0f;
             		float animProgress = 0.0f;
             		bool isExploding = false;
+            bool isMelting = false;
 
                     if (!fEffectAppName.empty() && fEffectAppName == "LeafMenu" && fEffectAnimationStartTime > 0) {
                         uint32 elapsedTicks = SDL_GetTicks() - fEffectAnimationStartTime;
-						if (elapsedTicks < fSpinDurationMs) {
-                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(fSpinDurationMs);
+						if (elapsedTicks < OpenEffectDurationMs()) {
+                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(OpenEffectDurationMs());
 
                             if (fEffectBounceEnabled) {
                                 bounceOffset = std::sin(animProgress * 3.14159f * 3.0f) * (1.0f - animProgress) * 30.0f;
@@ -16288,8 +16560,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                                 popScale = 1.0f + std::sin(animProgress * 3.14159f * 2.0f) * 0.2f * (1.0f - animProgress);
                                 scaleX = popScale;
                                 scaleY = popScale;
+                            } else if (fEffectMeltEnabled || fEffectTornadoEnabled || fEffectBubblesEnabled) {
+                                isMelting = true;
                             } else if (fEffectExplodeEnabled) {
                                 isExploding = true;
+                                animProgress = 1.0f - animProgress;     // opening: the pieces fly together
                             } else {
                                 // No Effects selected: keep default identities (no animation offset)
                             }
@@ -16302,7 +16577,9 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                         glRotatef(rotationAngle, 0.0f, 0.0f, 1.0f);
                     }
                     glScalef(scaleX, scaleY, 1.0f);
-                    if (isExploding && animProgress > 0.0f) {
+                    if (isMelting && animProgress > 0.0f) {
+                        DrawOwnEffect(size, animProgress, 1u, false);
+                    } else if (isExploding && animProgress > 0.0f) {
                         // Shatter into a 5x5 grid of flying pieces with gravity drop
                         int cols = 5;
                         int rows = 5;
@@ -16393,11 +16670,12 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                     float scaleY = 1.0f;
             		float animProgress = 0.0f;
             		bool isExploding = false;
+            bool isMelting = false;
 
                     if (!fEffectAppName.empty() && item.name == fEffectAppName && fEffectAnimationStartTime > 0) {
                         uint32 elapsedTicks = SDL_GetTicks() - fEffectAnimationStartTime;
-						if (elapsedTicks < fSpinDurationMs) {
-                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(fSpinDurationMs);
+						if (elapsedTicks < OpenEffectDurationMs()) {
+                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(OpenEffectDurationMs());
 
                             if (fEffectBounceEnabled) {
                                 bounceOffset = std::sin(animProgress * 3.14159f * 3.0f) * (1.0f - animProgress) * 30.0f;
@@ -16418,8 +16696,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                                 popScale = 1.0f + std::sin(animProgress * 3.14159f * 2.0f) * 0.2f * (1.0f - animProgress);
                                 scaleX = popScale;
                                 scaleY = popScale;
+                            } else if (fEffectMeltEnabled || fEffectTornadoEnabled || fEffectBubblesEnabled) {
+                                isMelting = true;
                             } else if (fEffectExplodeEnabled) {
                                 isExploding = true;
+                                animProgress = 1.0f - animProgress;     // opening: the pieces fly together
                             } else {
                                 // No Effects selected: keep default identities (no animation offset)
                             }
@@ -16431,7 +16712,9 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                         glRotatef(rotationAngle, 0.0f, 0.0f, 1.0f);
                     }
                     glScalef(scaleX, scaleY, 1.0f);
-                    if (isExploding && animProgress > 0.0f) {
+                    if (isMelting && animProgress > 0.0f) {
+                        DrawOwnEffect(size, animProgress, static_cast<uint32>(std::hash<std::string>()(item.name)), false);
+                    } else if (isExploding && animProgress > 0.0f) {
                         // Shatter into a 5x5 grid of flying pieces with gravity drop
                         int cols = 5;
                         int rows = 5;
@@ -16701,11 +16984,12 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float scaleY = 1.0f;
                 float animProgress = 0.0f;
                 bool isExploding = false;
+            bool isMelting = false;
 
                 if (fEffectAppTeam != -1 && activeTaskWin.HasTeam(fEffectAppTeam) && fEffectAnimationStartTime > 0) {
                     uint32 elapsedTicks = SDL_GetTicks() - fEffectAnimationStartTime;
-                    if (elapsedTicks < fSpinDurationMs) {
-                        animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(fSpinDurationMs);
+                    if (elapsedTicks < OpenEffectDurationMs()) {
+                        animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(OpenEffectDurationMs());
 
                         if (fEffectBounceEnabled) {
                             bounceOffset = std::sin(animProgress * 3.14159f * 3.0f) * (1.0f - animProgress) * 30.0f;
@@ -16726,8 +17010,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                             popScale = 1.0f + std::sin(animProgress * 3.14159f * 2.0f) * 0.2f * (1.0f - animProgress);
                             scaleX = popScale;
                             scaleY = popScale;
+                        } else if (fEffectMeltEnabled || fEffectTornadoEnabled || fEffectBubblesEnabled) {
+                            isMelting = true;
                         } else if (fEffectExplodeEnabled) {
                             isExploding = true;
+                            animProgress = 1.0f - animProgress;     // opening: the pieces fly together
                         }
                     } else {
                         fEffectAppTeam = -1;
@@ -16735,8 +17022,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                     }
                 } else if (fClosingAppTeam != -1 && activeTaskWin.teamId == fClosingAppTeam && fCloseAnimationStartTime > 0) {
                     uint32 elapsedTicks = SDL_GetTicks() - fCloseAnimationStartTime;
-                    if (elapsedTicks < fSpinDurationMs) {
-						animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(fSpinDurationMs);
+                    if (elapsedTicks < CloseEffectDurationMs()) {
+						animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(CloseEffectDurationMs());
 						if (animProgress > 1.0f) animProgress = 1.0f;
 
                         if (fEffectCloseBounceEnabled) {
@@ -16758,14 +17045,17 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                             popScale = 1.0f + std::sin(animProgress * 3.14159f * 2.0f) * 0.2f * (1.0f - animProgress);
                             scaleX = popScale;
                             scaleY = popScale;
+                        } else if (fEffectCloseMeltEnabled || fEffectCloseTornadoEnabled || fEffectCloseBubblesEnabled) {
+                            isMelting = true;
                         } else if (fEffectCloseExplodeEnabled) {
                             isExploding = true;
                         }
                     } else {
-                        // Hard reset state variables so they never linger
-                        fClosingAppTeam = -1;
-                        fClosingAppName = "";
-                        fCloseAnimationStartTime = 0;
+                        // Over, between this frame's refresh of the list and its drawing: the icon is not shown again, and the
+                        // next refresh takes it off the dock (forgetting it here showed it whole for a frame, and let that
+                        // refresh take it for another program that had just closed, and play the effect once more)
+                        scaleX = 0.0f;
+                        scaleY = 0.0f;
                     }
                 }
 
@@ -16776,7 +17066,10 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                }
 	                glScalef(scaleX, scaleY, 1.0f);
 
-				if (isExploding && animProgress > 0.0f) {
+				if (isMelting && animProgress > 0.0f) {
+				    DrawOwnEffect(size, animProgress, static_cast<uint32>(std::hash<std::string>()(activeTaskWin.title)),
+				        fClosingAppTeam != -1 && activeTaskWin.teamId == fClosingAppTeam);
+				} else if (isExploding && animProgress > 0.0f) {
                         // Shatter into a 5x5 grid of flying pieces with gravity drop
                         int cols = 5;
                         int rows = 5;
@@ -17118,11 +17411,12 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float scaleY = 1.0f;
             float animProgress = 0.0f;
             bool isExploding = false;
+            bool isMelting = false;
 
             if (!fEffectAppName.empty() && fEffectAppName == "TrashBin" && fEffectAnimationStartTime > 0) {
                 uint32 elapsedTicks = SDL_GetTicks() - fEffectAnimationStartTime;
-					if (elapsedTicks < fSpinDurationMs) {
-                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(fSpinDurationMs);
+					if (elapsedTicks < OpenEffectDurationMs()) {
+                            animProgress = static_cast<float>(elapsedTicks) / static_cast<float>(OpenEffectDurationMs());
 
                             if (fEffectBounceEnabled) {
                                 bounceOffset = std::sin(animProgress * 3.14159f * 3.0f) * (1.0f - animProgress) * 30.0f;
@@ -17143,8 +17437,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                                 popScale = 1.0f + std::sin(animProgress * 3.14159f * 2.0f) * 0.2f * (1.0f - animProgress);
                                 scaleX = popScale;
                                 scaleY = popScale;
+                            } else if (fEffectMeltEnabled || fEffectTornadoEnabled || fEffectBubblesEnabled) {
+                                isMelting = true;
                             } else if (fEffectExplodeEnabled) {
                                 isExploding = true;
+                                animProgress = 1.0f - animProgress;     // opening: the pieces fly together
                             } else {
                                 // No Effects selected: keep default identities (no animation offset)
                             }
@@ -17156,7 +17453,9 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                         glRotatef(rotationAngle, 0.0f, 0.0f, 1.0f);
                     }
                     glScalef(scaleX, scaleY, 1.0f);
-					if (isExploding && animProgress > 0.0f) {
+					if (isMelting && animProgress > 0.0f) {
+					    DrawOwnEffect(renderingTrashSize, animProgress, 3u, false);
+					} else if (isExploding && animProgress > 0.0f) {
                         // Shatter into a 5x5 grid of flying pieces with gravity drop
                         int cols = 5;
                         int rows = 5;
@@ -18101,6 +18400,219 @@ private:
     // a fine light line round it, brightest at the near edge. Its colour is the panel's (or the wallpaper's picture, when
     // the panel follows it), lighter towards the near edge.
     // `under`: drawn behind what the buffer already holds (its colours are multiplied by their opacity there).
+    // "Melt": the icon, its texture bound, drawn around the origin as a lump of wax over a flame. It slumps unevenly, spreads in a
+    // pool along its foot, and drips fall from it across the shelf and over the shelf's front edge; at the end the wax fades.
+    // For a program that opens it runs backwards, the pool gathering itself into the icon. 'progress' runs from 0 to 1;
+    // 'seed' makes each icon melt in its own way.
+    void DrawMeltedIcon(float size, float progress, uint32 seed, bool closing) {
+        if (!closing) progress = 1.0f - progress;     // opening: from a pool into shape
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        auto chance = [seed](int n) {
+            const uint32 h = (seed ^ (static_cast<uint32>(n) * 2654435761u)) * 2246822519u;
+            return static_cast<float>((h >> 8) & 0xffff) / 65535.0f;
+        };
+        const float melt = smooth(progress / 0.8f), ending = smooth((progress - 0.8f) / 0.2f);
+        const float floorY = size / 2.0f;
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        // (warm from the flame)
+        auto wax = [&colour, melt](float alpha) {
+            glColor4f(colour[0], colour[1] * (1.0f - 0.06f * melt), colour[2] * (1.0f - 0.16f * melt), colour[3] * alpha);
+        };
+        const float phase = chance(1) * 6.2832f, phase2 = chance(2) * 6.2832f;
+        const int cols = 24, rows = 18;
+        auto point = [&](int column, int row) {
+            const float u = static_cast<float>(column) / cols, v = static_cast<float>(row) / rows;
+            const float uneven = 0.5f + 0.5f * std::sin(u * 11.0f + phase) * std::cos(u * 5.0f + phase2);
+            const float lost = melt * (0.50f + 0.38f * uneven);      // of the column's height
+            const float foot = v * v * v;
+            const float x = (u - 0.5f) * size * (1.0f + 0.55f * melt * foot)
+                + std::sin(v * 9.0f + u * 7.0f + phase + progress * 5.0f) * size * 0.025f * melt;
+            const float y = floorY - size * (1.0f - v) * (1.0f - lost) + size * 0.07f * melt * foot * (0.4f + uneven);
+            glTexCoord2f(u, v);
+            glVertex2f(x, y);
+        };
+        wax(1.0f - ending);
+        for (int row = 0; row < rows; ++row) {
+            glBegin(GL_QUAD_STRIP);
+            for (int column = 0; column <= cols; ++column) {
+                point(column, row);
+                point(column, row + 1);
+            }
+            glEnd();
+        }
+        // the drips: each a thread of the icon's own colours with a round drop at its end, which at last lets go
+        static const float kAcross[6] = { 0.30f, 0.41f, 0.50f, 0.59f, 0.70f, 0.46f };
+        for (int d = 0; d < 6; ++d) {
+            const float u = kAcross[d] + (chance(10 + d) - 0.5f) * 0.08f;
+            const float delay = 0.10f + chance(20 + d) * 0.35f;
+            const float run = std::max(0.0f, std::min(1.0f, (progress - delay) / (0.85f - delay)));
+            if (run <= 0.0f) continue;
+            const float x = (u - 0.5f) * size * (1.0f + 0.40f * melt);
+            const float top = floorY - size * 0.05f;
+            const float end = floorY + size * (0.22f + 0.30f * chance(30 + d)) * run * run;
+            const float halfTop = size * 0.045f, halfEnd = size * 0.022f;
+            glBegin(GL_QUAD_STRIP);
+            for (int step = 0; step <= 6; ++step) {
+                const float t = step / 6.0f;
+                const float y = top + (end - top) * t, half = halfTop + (halfEnd - halfTop) * t;
+                const float v = 0.56f + 0.14f * t;
+                glTexCoord2f(u - 0.02f, v); glVertex2f(x - half, y);
+                glTexCoord2f(u + 0.02f, v); glVertex2f(x + half, y);
+            }
+            glEnd();
+            auto drop = [&](float y, float radius, float stretch) {
+                glBegin(GL_TRIANGLE_FAN);
+                glTexCoord2f(u, 0.64f); glVertex2f(x, y);
+                for (int k = 0; k <= 16; ++k) {
+                    const float angle = k * 6.2832f / 16.0f;
+                    // (drawn out to a point at the top, as a falling drop is)
+                    const float up = std::sin(angle) < 0.0f ? stretch : 1.0f;
+                    glTexCoord2f(u + std::cos(angle) * 0.03f, 0.64f + std::sin(angle) * 0.03f);
+                    glVertex2f(x + std::cos(angle) * radius, y + std::sin(angle) * radius * up);
+                }
+                glEnd();
+            };
+            drop(end, size * 0.058f * std::min(1.0f, run * 2.0f), 1.5f);
+            const float falling = std::max(0.0f, std::min(1.0f, (progress - 0.55f - 0.04f * d) / 0.30f));
+            if (falling > 0.0f && falling < 1.0f)
+                drop(end + falling * falling * size * 0.8f, size * 0.040f, 2.2f);
+        }
+        glColor4f(colour[0], colour[1], colour[2], colour[3]);
+    }
+
+    // Melt, Tornado and Bubbles draw the icon themselves (its texture bound, around the origin): the one chosen for opening
+    // or for closing programs.
+    void DrawOwnEffect(float size, float progress, uint32 seed, bool closing) {
+        if (closing ? fEffectCloseTornadoEnabled : fEffectTornadoEnabled) DrawTornadoIcon(size, progress, closing);
+        else if (closing ? fEffectCloseBubblesEnabled : fEffectBubblesEnabled) DrawBubbledIcon(size, progress, seed, closing);
+        else DrawMeltedIcon(size, progress, seed, closing);
+    }
+
+    // "Tornado": the icon is drawn into a whirl, wide above and narrow below, swaying from side to side and getting smaller
+    // until it is gone. For a program that opens it is the other way round: it comes out of the whirl and grows.
+    void DrawTornadoIcon(float size, float progress, bool closing) {
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        const float gone = closing ? progress : 1.0f - progress;      // how far the whirl has taken it
+        const float twist = smooth(std::min(1.0f, gone * 1.6f));
+        const float scale = std::max(0.0f, 1.0f - smooth(gone));
+        const float alpha = 1.0f - smooth((gone - 0.82f) / 0.18f);
+        const float sway = std::sin(progress * 6.2832f * 3.5f) * size * 0.16f * std::sin(gone * 3.14159f);
+        const float lift = -size * 0.12f * std::sin(gone * 3.14159f);
+        const float spin = std::pow(gone, 1.5f) * 34.0f;             // round its upright axis, faster and faster
+        glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        glColor4f(colour[0], colour[1], colour[2], colour[3] * alpha);
+        const int cells = 24;
+        auto point = [&](int column, int row) {
+            const float u = static_cast<float>(column) / cells, v = static_cast<float>(row) / cells;
+            const float across = u - 0.5f;
+            // (the lower rows are a turn behind the upper ones: the corkscrew of a whirl)
+            const float angle = spin + twist * 3.2f * v;
+            const float width = std::cos(angle), depth = std::sin(angle);
+            const float funnel = 1.0f - twist * 0.68f * v;
+            const float bend = std::sin(v * 5.0f + progress * 19.0f) * size * 0.07f * twist * scale;
+            // darker as it turns edge on; the nearer side sits a little lower, as seen from above
+            const float light = 1.0f - 0.35f * twist * std::fabs(depth);
+            glColor4f(colour[0] * light, colour[1] * light, colour[2] * light, colour[3] * alpha);
+            glTexCoord2f(u, v);
+            glVertex2f(across * width * size * scale * funnel + bend + sway,
+                (v - 0.5f) * size * scale + across * depth * size * scale * 0.20f * twist + lift);
+        };
+        for (int row = 0; row < cells; ++row) {
+            glBegin(GL_QUAD_STRIP);
+            for (int column = 0; column <= cells; ++column) {
+                point(column, row);
+                point(column, row + 1);
+            }
+            glEnd();
+        }
+        // streaks of air going round the funnel
+        const float air = std::sin(std::max(0.0f, std::min(1.0f, gone)) * 3.14159f);
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glEnable(GL_LINE_SMOOTH);
+        glLineWidth(1.5f);
+        for (int ring = 0; ring < 6; ++ring) {
+            const float height = ring / 5.0f;                          // 0 at the top
+            const float wide = size * (0.62f - 0.45f * height) * (0.35f + 0.65f * scale);
+            const float y = (height - 0.5f) * size * (0.35f + 0.65f * scale) + lift;
+            const float x = sway + std::sin(height * 5.0f + progress * 19.0f) * size * 0.09f * twist;
+            const float start = progress * 31.0f + ring * 1.9f;
+            glBegin(GL_LINE_STRIP);
+            for (int step = 0; step <= 20; ++step) {
+                const float t = step / 20.0f, angle = start + t * 3.9f;
+                glColor4f(0.92f, 0.95f, 1.0f, 0.55f * air * t * colour[3]);
+                glVertex2f(x + std::cos(angle) * wide, y + std::sin(angle) * wide * 0.26f);
+            }
+            glEnd();
+        }
+        glPopAttrib();
+    }
+
+    // "Bubbles": a program that closes breaks up into see-through bubbles of many sizes that rise away from it as it fades;
+    // for one that opens, the bubbles sink down onto its place and the icon forms from them. (At the top of the screen the
+    // dock's "up" is downwards.)
+    void DrawBubbledIcon(float size, float progress, uint32 seed, bool closing) {
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        auto chance = [seed](int n) {
+            const uint32 h = (seed ^ (static_cast<uint32>(n) * 2654435761u)) * 2246822519u;
+            return static_cast<float>((h >> 8) & 0xffff) / 65535.0f;
+        };
+        const float away = closing ? progress : 1.0f - progress;      // how far the icon has gone into bubbles
+        const float direction = gDockLocation == kDockLocationTop ? 1.0f : -1.0f;
+        glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        const float shown = 1.0f - smooth((away - 0.12f) / 0.60f);
+        const float half = size * 0.5f * (1.0f - 0.12f * (1.0f - shown));
+        glColor4f(colour[0], colour[1], colour[2], colour[3] * shown);
+        glBegin(GL_QUADS);
+            glTexCoord2f(0.0f, 0.0f); glVertex2f(-half, -half);
+            glTexCoord2f(1.0f, 0.0f); glVertex2f(half, -half);
+            glTexCoord2f(1.0f, 1.0f); glVertex2f(half, half);
+            glTexCoord2f(0.0f, 1.0f); glVertex2f(-half, half);
+        glEnd();
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_LINE_SMOOTH);
+        glLineWidth(1.2f);
+        for (int b = 0; b < 26; ++b) {
+            const float delay = chance(100 + b) * 0.50f;
+            const float life = (away - delay) / (0.46f + 0.04f * chance(200 + b));
+            if (life <= 0.0f || life >= 1.0f) continue;
+            const float strength = smooth(life / 0.18f) * (1.0f - smooth((life - 0.62f) / 0.38f)) * colour[3];
+            const float radius = size * (0.045f + 0.15f * chance(300 + b) * chance(300 + b)) * (0.6f + 0.6f * life);
+            const float x = (chance(400 + b) - 0.5f) * size * (0.85f + 0.5f * life)
+                + std::sin(life * 9.0f + chance(500 + b) * 6.28f) * size * 0.07f;
+            const float y = (chance(600 + b) - 0.45f) * size * 0.75f
+                + direction * std::pow(life, 1.35f) * size * (0.7f + 0.8f * chance(700 + b));
+            // clear in the middle, tinted towards the rim
+            glBegin(GL_TRIANGLE_FAN);
+            glColor4f(0.80f, 0.91f, 1.0f, 0.05f * strength);
+            glVertex2f(x, y);
+            glColor4f(0.72f, 0.87f, 1.0f, 0.36f * strength);
+            for (int k = 0; k <= 24; ++k)
+                glVertex2f(x + std::cos(k * 6.2832f / 24.0f) * radius, y + std::sin(k * 6.2832f / 24.0f) * radius);
+            glEnd();
+            glColor4f(0.93f, 0.97f, 1.0f, 0.75f * strength);
+            glBegin(GL_LINE_LOOP);
+            for (int k = 0; k < 24; ++k)
+                glVertex2f(x + std::cos(k * 6.2832f / 24.0f) * radius, y + std::sin(k * 6.2832f / 24.0f) * radius);
+            glEnd();
+            // the light on it
+            glColor4f(1.0f, 1.0f, 1.0f, 0.85f * strength);
+            glBegin(GL_TRIANGLE_FAN);
+            for (int k = 0; k < 12; ++k)
+                glVertex2f(x - radius * 0.38f + std::cos(k * 6.2832f / 12.0f) * radius * 0.22f,
+                    y - radius * 0.40f + std::sin(k * 6.2832f / 12.0f) * radius * 0.16f);
+            glEnd();
+        }
+        glPopAttrib();
+    }
+
     void DrawShelf(const HaikuRect& plate, bool under) {
         auto paint = [under](float r, float g, float b, float a) {
             if (under) glColor4f(r * a, g * a, b * a, a);
@@ -19177,6 +19689,10 @@ static filter_result TrackerFadeFilter(BMessage* message, BHandler**, BMessageFi
         trashEvent.type = SDL_EVENT_WALLPAPER_CHANGED;
         trashEvent.user.code = 8;
         SDL_PushEvent(&trashEvent);
+        // (and Tracker's, which a theme may bring)
+        SDL_Event trackerEvent = trashEvent;
+        trackerEvent.user.code = 4;
+        SDL_PushEvent(&trackerEvent);
         gConfigViewMessenger.SendMessage('ictr');
         // The Tracker icon's menu is made by libtracker in this program, which keeps the icons it has drawn: SnakeTracker's
         // library lets them go when asked (found at run time: Haiku's own library has no such call)
@@ -19353,6 +19869,9 @@ void SaveConfiguration() {
             settingsMsg.AddBool("effect_illusion", fEffectIllusionEnabled);
             settingsMsg.AddBool("effect_wobble", fEffectWobbleEnabled);
             settingsMsg.AddBool("effect_explode", fEffectExplodeEnabled);
+            settingsMsg.AddBool("effect_melt", fEffectMeltEnabled);
+            settingsMsg.AddBool("effect_tornado", fEffectTornadoEnabled);
+            settingsMsg.AddBool("effect_bubbles", fEffectBubblesEnabled);
 
             // Close effects
             settingsMsg.AddBool("effect_close_bounce", fEffectCloseBounceEnabled);
@@ -19360,6 +19879,9 @@ void SaveConfiguration() {
             settingsMsg.AddBool("effect_close_illusion", fEffectCloseIllusionEnabled);
             settingsMsg.AddBool("effect_close_wobble", fEffectCloseWobbleEnabled);
             settingsMsg.AddBool("effect_close_explode", fEffectCloseExplodeEnabled);
+            settingsMsg.AddBool("effect_close_melt", fEffectCloseMeltEnabled);
+            settingsMsg.AddBool("effect_close_tornado", fEffectCloseTornadoEnabled);
+            settingsMsg.AddBool("effect_close_bubbles", fEffectCloseBubblesEnabled);
 
             // Save favorite paths
             for (const auto& fav : gFavoritePaths) {
@@ -19510,6 +20032,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("effect_illusion", &valBool) == B_OK) fEffectIllusionEnabled = valBool;
                 if (settingsMsg.FindBool("effect_wobble", &valBool) == B_OK) fEffectWobbleEnabled = valBool;
                 if (settingsMsg.FindBool("effect_explode", &valBool) == B_OK) fEffectExplodeEnabled = valBool;
+                if (settingsMsg.FindBool("effect_melt", &valBool) == B_OK) fEffectMeltEnabled = valBool;
 
                 // Close effects
                 if (settingsMsg.FindBool("effect_close_bounce", &valBool) == B_OK) fEffectCloseBounceEnabled = valBool;
@@ -19517,6 +20040,12 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("effect_close_illusion", &valBool) == B_OK) fEffectCloseIllusionEnabled = valBool;
                 if (settingsMsg.FindBool("effect_close_wobble", &valBool) == B_OK) fEffectCloseWobbleEnabled = valBool;
                 if (settingsMsg.FindBool("effect_close_explode", &valBool) == B_OK) fEffectCloseExplodeEnabled = valBool;
+                // (saved settings without it are from before there was Melt: nothing is added to what was chosen then)
+                fEffectCloseMeltEnabled = settingsMsg.FindBool("effect_close_melt", &valBool) == B_OK && valBool;
+                if (settingsMsg.FindBool("effect_tornado", &valBool) == B_OK) fEffectTornadoEnabled = valBool;
+                if (settingsMsg.FindBool("effect_bubbles", &valBool) == B_OK) fEffectBubblesEnabled = valBool;
+                if (settingsMsg.FindBool("effect_close_tornado", &valBool) == B_OK) fEffectCloseTornadoEnabled = valBool;
+                if (settingsMsg.FindBool("effect_close_bubbles", &valBool) == B_OK) fEffectCloseBubblesEnabled = valBool;
 
                 LoadDockedApps(settingsMsg);
                 LoadAppIcons(settingsMsg);

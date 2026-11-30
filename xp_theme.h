@@ -31,7 +31,117 @@ static const XpColours kXpDark = {
     { 54, 118, 52, 255 }, { 236, 236, 236, 255 }, { 150, 150, 158, 255 }, { 80, 80, 86, 255 }
 };
 
-static const XpColours& XpPalette() { return gTheme == kThemeXpDark ? kXpDark : kXpLight; }
+// The 11 style's own taskbar colour (eleven_theme.h, which comes after this file, has the rest of its colours).
+struct ElevenColoursBase { rgb_color bar; };
+static inline ElevenColoursBase ElevenBar(bool dark) {
+    return dark ? ElevenColoursBase{ { 28, 30, 36, 255 } } : ElevenColoursBase{ { 236, 240, 246, 255 } };
+}
+
+// A colour mixed towards another, `part` of the way.
+static inline rgb_color Toward(rgb_color from, rgb_color to, float part) {
+    return rgb_color{ static_cast<uint8>(from.red + (to.red - from.red) * part + 0.5f),
+        static_cast<uint8>(from.green + (to.green - from.green) * part + 0.5f),
+        static_cast<uint8>(from.blue + (to.blue - from.blue) * part + 0.5f), 255 };
+}
+
+static inline float Brightness(rgb_color c) { return 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue; }
+
+// The wallpaper's colour, when the theme's selector is to follow it and the picture has one.
+static inline bool WallpaperSelector(rgb_color& colour) {
+    if (!TaskbarThemeHas(kThemeSelectorPlain) || !gHaveWallpaperAccent) return false;
+    colour = gWallpaperAccent;
+    colour.alpha = 255;
+    return true;
+}
+
+static XpColours XpPalette() {
+    XpColours c = gTheme == kThemeXpDark ? kXpDark : kXpLight;
+    rgb_color accent;
+    if (WallpaperSelector(accent)) {
+        const rgb_color black = { 0, 0, 0, 255 };
+        // (dark enough for the white writing on it)
+        if (Brightness(accent) > 135.0f) accent = Toward(accent, black, 1.0f - 135.0f / Brightness(accent));
+        c.hover = accent;
+        c.active[0] = Toward(accent, black, 0.42f);
+        c.active[1] = Toward(accent, black, 0.2f);
+    }
+    return c;
+}
+
+// "Taskbar Background Follows Current Wallpaper": the wallpaper that lies behind a taskbar at the foot of the screen,
+// softly blurred, made to suit the style, and once more in a second shade for the tray's ground.
+class WallpaperStrip {
+public:
+    // false: not asked for, or the picture is not made yet.
+    bool Update(BRect bounds) {
+        if (!TaskbarThemeHas(kThemeBarPlain)) return false;
+        const int32 serial = atomic_get(const_cast<int32*>(&gDockBackdropSerial));
+        const int width = bounds.IntegerWidth() + 1, height = bounds.IntegerHeight() + 1;
+        if (serial == 0) return false;
+        if (fBar != nullptr && serial == fSerial && gTheme == fTheme && fBar->Bounds() == bounds.OffsetToCopy(B_ORIGIN))
+            return true;
+        BAutolock lock(gDockBackdropLock);
+        const int pw = gDockBackdrop.width, ph = gDockBackdrop.height;
+        if (pw < 2 || ph < 2 || gDockBackdrop.plain.size() < static_cast<size_t>(pw) * ph * 4) return false;
+        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
+        fBar.reset(new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32));
+        fTray.reset(new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32));
+        const bool xp = IsXpTheme(gTheme), dark = gTheme == kThemeXpDark || gTheme == kThemeElevenDark;
+        const ElevenColoursBase eleven = ElevenBar(dark);
+        for (int y = 0; y < height; ++y) {
+            // the XP style's gloss, from the top edge down: how much lighter or darker a row is
+            const float down = height > 1 ? static_cast<float>(y) / (height - 1) : 0.0f;
+            static const float at[5] = { 0.0f, 0.08f, 0.22f, 0.82f, 1.0f }, gain[5] = { 1.1f, 1.5f, 1.0f, 0.9f, 0.55f };
+            int k = 0;
+            while (k < 3 && down > at[k + 1]) ++k;
+            const float gloss = gain[k] + (gain[k + 1] - gain[k]) * (down - at[k]) / (at[k + 1] - at[k]);
+            const float v = std::max(0.0f, std::min(ph - 1.0f, (screenH - height + y + 0.5f) * ph / screenH - 0.5f));
+            const int v0 = static_cast<int>(v), v1 = std::min(ph - 1, v0 + 1);
+            uint8* bar = static_cast<uint8*>(fBar->Bits()) + y * fBar->BytesPerRow();
+            uint8* tray = static_cast<uint8*>(fTray->Bits()) + y * fTray->BytesPerRow();
+            for (int x = 0; x < width; ++x, bar += 4, tray += 4) {
+                const float u = std::max(0.0f, std::min(pw - 1.0f, (x + 0.5f) * pw / screenW - 0.5f));
+                const int u0 = static_cast<int>(u), u1 = std::min(pw - 1, u0 + 1);
+                float bgr[3];
+                for (int i = 0; i < 3; ++i) {
+                    auto p = [&](int px, int py) { return static_cast<float>(gDockBackdrop.plain[(py * pw + px) * 4 + i]); };
+                    const float top = p(u0, v0) + (p(u1, v0) - p(u0, v0)) * (u - u0);
+                    const float foot = p(u0, v1) + (p(u1, v1) - p(u0, v1)) * (u - u0);
+                    bgr[i] = top + (foot - top) * (v - v0);
+                }
+                float shade = 1.0f;
+                if (xp) {      // held where white writing reads on it, and glossy
+                    const float light = 0.114f * bgr[0] + 0.587f * bgr[1] + 0.299f * bgr[2];
+                    const float most = dark ? 60.0f : 110.0f;
+                    if (light > most) for (float& channel : bgr) channel *= most / light;
+                    else if (!dark && light < 55.0f) for (float& channel : bgr) channel += 55.0f - light;
+                    shade = gloss;
+                } else {       // under a veil of the style's own bar colour, light or dark
+                    const float veil = dark ? 0.55f : 0.5f;
+                    const float own[3] = { static_cast<float>(eleven.bar.blue), static_cast<float>(eleven.bar.green),
+                        static_cast<float>(eleven.bar.red) };
+                    for (int i = 0; i < 3; ++i) bgr[i] += (own[i] - bgr[i]) * veil;
+                }
+                for (int i = 0; i < 3; ++i) {
+                    bar[i] = static_cast<uint8>(std::min(255.0f, bgr[i] * shade + 0.5f));
+                    tray[i] = static_cast<uint8>(std::min(255.0f, bgr[i] * shade * 0.78f + 0.5f));
+                }
+                bar[3] = tray[3] = 255;
+            }
+        }
+        fSerial = serial;
+        fTheme = gTheme;
+        return true;
+    }
+
+    const BBitmap* Bar() const { return fBar.get(); }
+    const BBitmap* Tray() const { return fTray.get(); }
+
+private:
+    std::unique_ptr<BBitmap> fBar, fTray;
+    int32 fSerial = 0, fTheme = -1;
+};
 
 // A rectangle, rounded or not, filled from one colour at its top to another at its foot.
 static void XpFill(BView* v, BRect r, rgb_color top, rgb_color foot, float round = 0.0f) {
@@ -525,7 +635,9 @@ public:
         BGradientLinear bar(0, 0, 0, b.bottom);
         const float stops[5] = { 0.0f, 20.0f, 56.0f, 210.0f, 255.0f };
         for (int i = 0; i < 5; ++i) bar.AddColor(c.bar[i], stops[i]);
-        v->FillRect(b, bar);
+        const bool pictured = fStrip.Update(b);
+        if (pictured) v->DrawBitmap(fStrip.Bar(), b.LeftTop());
+        else v->FillRect(b, bar);
 
         // the Start button: square at the screen's edge, round at the other end
         fLaunch.Set(0, 0, 97, b.bottom);
@@ -563,9 +675,15 @@ public:
         for (size_t i = 0; i < fTasks.size(); ++i) {
             const Task& task = fTasks[i];
             const BRect button(from + i * width, 3, from + (i + 1) * width - 3, b.bottom - 2);
-            XpFill(v, button, task.active ? c.active[0] : c.task[0], task.active ? c.active[1] : c.task[1], 3);
+            rgb_color ignored;
+            if (!pictured || (task.active && WallpaperSelector(ignored)))
+                XpFill(v, button, task.active ? c.active[0] : c.task[0], task.active ? c.active[1] : c.task[1], 3);
             v->SetDrawingMode(B_OP_ALPHA);
             v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+            if (pictured && !(task.active && WallpaperSelector(ignored))) {     // glass over the wallpaper
+                v->SetHighColor(task.active ? rgb_color{ 0, 0, 0, 110 } : rgb_color{ 255, 255, 255, 36 });
+                v->FillRoundRect(button, 3, 3);
+            }
             v->SetHighColor(rgb_color{ 255, 255, 255, static_cast<uint8>(task.active ? 20 : 70) });
             v->StrokeLine(BPoint(button.left + 3, button.top), BPoint(button.right - 3, button.top));
             v->SetHighColor(rgb_color{ 0, 0, 0, 90 });
@@ -594,7 +712,8 @@ protected:
         fill.AddColor(c.bar[1], 20.0f);
         fill.AddColor(c.tray[0], 56.0f);
         fill.AddColor(c.tray[1], 255.0f);
-        v->FillRect(ground, fill);
+        if (fStrip.Update(Bounds())) v->DrawBitmap(fStrip.Tray(), ground, ground);
+        else v->FillRect(ground, fill);
         v->SetHighColor(c.trayEdge);
         v->StrokeLine(ground.LeftTop() + BPoint(0, 4), ground.LeftBottom());
     }
@@ -623,6 +742,7 @@ protected:
 
 private:
     float fWidgetRoom = 0;      // how much further left the tray's ground starts, for the widgets
+    WallpaperStrip fStrip;      // the taskbar's background when it follows the wallpaper
 };
 
 static BView* NewXpTaskbar(BRect frame) { return new XpTaskbarView(frame); }

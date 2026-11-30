@@ -29,7 +29,24 @@ static const ElevenColours kElevenDark = {
     { 238, 240, 244, 255 }, { 160, 164, 174, 255 }, { 55, 58, 68, 255 }
 };
 
-static const ElevenColours& ElevenPalette() { return gTheme == kThemeElevenDark ? kElevenDark : kElevenLight; }
+static const ElevenColours& ElevenOwn() { return gTheme == kThemeElevenDark ? kElevenDark : kElevenLight; }
+
+// The theme's colours, with the wallpaper's for what is selected or in front when the theme says so.
+static ElevenColours ElevenPalette() {
+    ElevenColours c = ElevenOwn();
+    rgb_color accent;
+    if (WallpaperSelector(accent)) {
+        const bool dark = gTheme == kThemeElevenDark;
+        const float light = Brightness(accent);
+        if (!dark && light > 120.0f) accent = Toward(accent, rgb_color{ 0, 0, 0, 255 }, 1.0f - 120.0f / light);
+        if (dark && light < 160.0f) accent = Toward(accent, rgb_color{ 255, 255, 255, 255 }, (160.0f - light) / (255.0f - light));
+        c.accent = accent;
+        c.tile = Toward(c.panel, accent, dark ? 0.34f : 0.24f);
+        c.hover = Toward(c.bar, accent, dark ? 0.26f : 0.2f);
+        c.front = Toward(c.bar, accent, dark ? 0.44f : 0.36f);
+    }
+    return c;
+}
 
 // The Start button's emblem: a blue leaf on its side, hDesktop's own drawing, `size` pixels across.
 static void ElevenEmblem(BView* v, BPoint at, float size) {
@@ -91,6 +108,8 @@ static BBitmap* ElevenFileIcon(const std::string& path, int size) {
 // The Start menu
 // -------------------------------------------------------------------------
 static const float kElevenMenuWidth = 600.0f, kElevenMenuHeight = 620.0f, kElevenFoot = 62.0f;
+static const int kElevenCorner = 10;          // the Start menu's corners' radius
+static const int kElevenMenuAlpha = 224;      // its background on a composited desktop: 12 % see-through
 static BMessenger gElevenStart;
 static bigtime_t gElevenStartClosed = 0;
 
@@ -105,8 +124,8 @@ struct ElevenItem {
 
 class ElevenStartView : public BufferedView {
 public:
-    ElevenStartView(BRect frame, const BMessenger& taskbar, BBitmap* behind)
-        : BufferedView(frame, "eleven_start"), fTaskbar(taskbar), fBehind(behind) {
+    ElevenStartView(BRect frame, const BMessenger& taskbar, BBitmap* behind, bool seeThrough)
+        : BufferedView(frame, "eleven_start"), fTaskbar(taskbar), fBehind(behind), fSeeThrough(seeThrough) {
         Gather();
     }
     ~ElevenStartView() override {
@@ -166,7 +185,7 @@ public:
             const bool lit = static_cast<int32>(i) == fLit || (static_cast<int32>(i) == fChosen && !fSearch.empty());
             const bool pill = item.command == 'elal' || item.command == 'elbk';
             if (pill) {
-                v->SetHighColor(lit ? c.field : c.tile);
+                v->SetHighColor(lit ? c.field : ElevenOwn().tile);
                 v->FillRoundRect(item.area, 5, 5);
                 v->SetHighColor(c.rim);
                 v->StrokeRoundRect(item.area, 5, 5);
@@ -344,7 +363,38 @@ public:
         BufferedView::MessageReceived(message);
     }
 
-private:
+    // On a composited desktop the menu's background lets the screen behind it show through. What is drawn on it stays
+    // solid: a pixel is the more opaque the further its color is from the background's, so that the soft edges of text and
+    // icons get no outline. The corners are cut out. (The alpha is not premultiplied, as for the app drawer's panel.)
+    void Finish(BBitmap& picture) override {
+        if (!fSeeThrough) return;
+        const ElevenColours& c = ElevenPalette();
+        const int width = picture.Bounds().IntegerWidth() + 1, height = picture.Bounds().IntegerHeight() + 1;
+        const int foot = static_cast<int>(picture.Bounds().bottom - kElevenFoot);
+        const int round = kElevenCorner, full = 64;      // (this far from the background's color is solid)
+        for (int y = 0; y < height; ++y) {
+            uint8* p = static_cast<uint8*>(picture.Bits()) + y * picture.BytesPerRow();
+            const rgb_color panel = y >= foot ? c.foot : c.panel;
+            const int cornerY = std::min(y, height - 1 - y);
+            for (int x = 0; x < width; ++x, p += 4) {
+                const int cornerX = std::min(x, width - 1 - x);
+                if (cornerX < round && cornerY < round) {
+                    const float distance = hypotf(round - cornerX - 0.5f, round - cornerY - 0.5f);
+                    const float inside = std::max(0.0f, std::min(1.0f, round - distance + 0.5f));
+                    const float rim = std::max(0.0f, std::min(1.0f, distance - (round - 1.5f)));
+                    p[0] = static_cast<uint8>(panel.blue * (1 - rim) + c.rim.blue * rim + 0.5f);
+                    p[1] = static_cast<uint8>(panel.green * (1 - rim) + c.rim.green * rim + 0.5f);
+                    p[2] = static_cast<uint8>(panel.red * (1 - rim) + c.rim.red * rim + 0.5f);
+                    p[3] = static_cast<uint8>((kElevenMenuAlpha + (255 - kElevenMenuAlpha) * rim) * inside + 0.5f);
+                    continue;
+                }
+                const int far = std::min(full, std::max(std::abs(p[0] - panel.blue),
+                    std::max(std::abs(p[1] - panel.green), std::abs(p[2] - panel.red))));
+                p[3] = static_cast<uint8>(kElevenMenuAlpha + (255 - kElevenMenuAlpha) * far / full);
+            }
+        }
+    }
+
     // the scroll bar's handle
     BRect Thumb() const {
         const float all = static_cast<float>(fRows + fMostScroll);
@@ -399,7 +449,7 @@ private:
     // pixel (the server's own round shapes leave coloured fringes against a picture).
     void Corners(BView* v, const ElevenColours& c) {
         if (fBehind == nullptr) return;
-        const int width = Bounds().IntegerWidth() + 1, height = Bounds().IntegerHeight() + 1, round = 10;
+        const int width = Bounds().IntegerWidth() + 1, height = Bounds().IntegerHeight() + 1, round = kElevenCorner;
         for (int corner = 0; corner < 4; ++corner) {
             for (int j = 0; j < round; ++j) {
                 for (int i = 0; i < round; ++i) {
@@ -602,7 +652,8 @@ private:
     }
 
     BMessenger fTaskbar;
-    std::unique_ptr<BBitmap> fBehind;
+    std::unique_ptr<BBitmap> fBehind;      // the screen behind the menu, for its corners (without a compositor)
+    bool fSeeThrough;
     std::map<std::string, BBitmap*> fIcons;
     std::vector<ElevenItem> fPinned, fRecent, fShown;
     std::vector<std::pair<std::string, std::string> > fPrograms;
@@ -637,7 +688,8 @@ public:
         const ElevenColours& c = ElevenPalette();
         const BRect b = Bounds();
         v->SetHighColor(c.bar);
-        v->FillRect(b);
+        if (fStrip.Update(b)) v->DrawBitmap(fStrip.Bar(), b.LeftTop());
+        else v->FillRect(b);
         v->SetHighColor(c.barLine);
         v->StrokeLine(BPoint(0, 0), BPoint(b.right, 0));
         v->SetFlags(v->Flags() | B_SUBPIXEL_PRECISE);
@@ -762,8 +814,19 @@ protected:
 
     // (the tray's pictures get a ground of their own)
     void TrayGround(BView* v, BRect area) override {
-        v->SetHighColor(ElevenPalette().tray);
-        v->FillRoundRect(BRect(area.left, 10, area.right, Bounds().bottom - 10), 6, 6);
+        const BRect ground(area.left, 10, area.right, Bounds().bottom - 10);
+        if (fStrip.Update(Bounds())) {     // see-through, so that the wallpaper goes on under it
+            rgb_color colour = ElevenPalette().tray;
+            colour.alpha = 140;
+            v->SetDrawingMode(B_OP_ALPHA);
+            v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+            v->SetHighColor(colour);
+            v->FillRoundRect(ground, 6, 6);
+            v->SetDrawingMode(B_OP_COPY);
+        } else {
+            v->SetHighColor(ElevenPalette().tray);
+            v->FillRoundRect(ground, 6, 6);
+        }
     }
 
     // On the light ground the white writing of an item (a temperature, say: such items are wider than they are high) is
@@ -796,12 +859,14 @@ protected:
         const float height = std::min(kElevenMenuHeight, bar.top - screen.top - 20);
         const float left = std::floor((screen.left + screen.right - kElevenMenuWidth) / 2);
         BRect frame(left, bar.top - 12 - height, left + kElevenMenuWidth - 1, bar.top - 13);
+        const bool seeThrough = gCompositor;
         BBitmap* behind = nullptr;
-        BScreen(B_MAIN_SCREEN_ID).GetBitmap(&behind, false, &frame);
+        if (!seeThrough) BScreen(B_MAIN_SCREEN_ID).GetBitmap(&behind, false, &frame);
         // (a window like any other, so that it can be typed into)
         BWindow* window = new BWindow(frame, "hDesktop start menu", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
-            B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_WILL_ACCEPT_FIRST_CLICK);
-        window->AddChild(new ElevenStartView(frame.OffsetToCopy(B_ORIGIN), BMessenger(this), behind));
+            B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_WILL_ACCEPT_FIRST_CLICK
+                | (seeThrough ? hdTransparentPopupFlag() : 0u));
+        window->AddChild(new ElevenStartView(frame.OffsetToCopy(B_ORIGIN), BMessenger(this), behind, seeThrough));
         gElevenStart = BMessenger(window);
         window->Show();
         be_roster->ActivateApp(be_app->Team());
@@ -861,6 +926,7 @@ private:
 
     std::vector<Entry> fEntries;
     int32 fHover = -1;
+    WallpaperStrip fStrip;      // the taskbar's background when it follows the wallpaper
 };
 
 static BView* NewElevenTaskbar(BRect frame) { return new ElevenTaskbarView(frame); }

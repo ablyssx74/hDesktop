@@ -244,6 +244,7 @@ public:
         fCanvas->SetDrawingMode(B_OP_COPY);
         Paint(fCanvas);
         fCanvas->Sync();
+        Finish(*fBuffer);
         fBuffer->Unlock();
         SetDrawingMode(B_OP_COPY);
         DrawBitmap(fBuffer, bounds, bounds);
@@ -251,6 +252,8 @@ public:
     }
 
     virtual void Paint(BView* v) = 0;
+    // (the picture painted, before it goes on the screen: for what changes its pixels, such as their alpha)
+    virtual void Finish(BBitmap&) {}
 
     // Painted whole into the picture, only `area` of it put on the screen (for what moves often).
     void RedrawArea(BRect area) {
@@ -262,6 +265,7 @@ public:
         fCanvas->SetDrawingMode(B_OP_COPY);
         Paint(fCanvas);
         fCanvas->Sync();
+        Finish(*fBuffer);
         fBuffer->Unlock();
         SetDrawingMode(B_OP_COPY);
         DrawBitmap(fBuffer, area, area);
@@ -410,6 +414,7 @@ public:
         const int32 changes = atomic_get(&gDockedChanges);
         if (changes != fDockedChanges || system_time() - fRead > 3000000) ReadPrograms();
         fDockedChanges = changes;
+        UpdateMonitorTip();
         Redraw();
     }
 
@@ -511,6 +516,7 @@ public:
         const BPoint now = (transit == B_EXITED_VIEW || transit == B_OUTSIDE_VIEW) ? BPoint(-1, -1) : where;
         const int before = RowAt(fPointer), after = RowAt(now);
         fPointer = now;
+        UpdateMonitorTip();
         if (before != after) Redraw();
     }
 
@@ -823,6 +829,45 @@ private:
         fGroups.swap(groups);
     }
 
+    // what a monitor's bar stands for, told while the pointer rests on its row
+    std::string MonitorText(int meter) const {
+        auto size = [](double bytes) {
+            BString text;
+            if (bytes >= 1024.0 * 1024.0 * 1024.0) text.SetToFormat("%.1f GiB", bytes / (1024.0 * 1024.0 * 1024.0));
+            else text.SetToFormat("%.0f MiB", bytes / (1024.0 * 1024.0));
+            return std::string(text.String());
+        };
+        const int percent[4] = { static_cast<int>(fCpu * 100.0f + 0.5f), static_cast<int>(fMemory * 100.0f + 0.5f),
+            static_cast<int>(fSwap * 100.0f + 0.5f), static_cast<int>(fDisk * 100.0f + 0.5f) };
+        BString text;
+        if (meter == 0) {
+            text.SetToFormat("CPU: %d%% used\n%u processor%s", percent[0], static_cast<unsigned>(fCpus), fCpus == 1 ? "" : "s");
+        } else if (meter == 2 && fSwapTotal <= 0) {
+            text = "Swap: none set up";
+        } else {
+            const double used = meter == 1 ? fMemoryUsed : meter == 2 ? fSwapUsed : fDiskUsed;
+            const double total = meter == 1 ? fMemoryTotal : meter == 2 ? fSwapTotal : fDiskTotal;
+            BString name(meter == 1 ? "Memory" : meter == 2 ? "Swap" : "Disk");
+            if (meter == 3 && !fDiskName.empty()) name << " \"" << fDiskName.c_str() << "\"";
+            text.SetToFormat("%s: %d%% used\n%s of %s\n%s free", name.String(), percent[meter], size(used).c_str(),
+                size(total).c_str(), size(std::max(0.0, total - used)).c_str());
+        }
+        return text.String();
+    }
+
+    // the tooltip of the monitor's row under the pointer (kept up to date while it rests there), or none
+    void UpdateMonitorTip() {
+        int over = -1;
+        for (int i = 0; i < 4; ++i)
+            if (fMeterRows[i].IsValid() && fMeterRows[i].Contains(fPointer)) over = i;
+        if (over >= 0) {
+            SetToolTip(MonitorText(over).c_str());
+        } else if (fMonitorTipped) {
+            SetToolTip(static_cast<const char*>(nullptr));
+        }
+        fMonitorTipped = over >= 0;
+    }
+
     void Sample() {
         system_info info;
         if (get_system_info(&info) != B_OK) return;
@@ -840,9 +885,19 @@ private:
         fMemory = info.max_pages > 0 ? static_cast<float>(info.used_pages) / info.max_pages : 0.0f;
         fSwap = info.max_swap_pages > 0
             ? static_cast<float>(info.max_swap_pages - info.free_swap_pages) / info.max_swap_pages : 0.0f;
+        fMemoryTotal = static_cast<double>(info.max_pages) * B_PAGE_SIZE;
+        fMemoryUsed = static_cast<double>(info.used_pages) * B_PAGE_SIZE;
+        fSwapTotal = static_cast<double>(info.max_swap_pages) * B_PAGE_SIZE;
+        fSwapUsed = static_cast<double>(info.max_swap_pages - info.free_swap_pages) * B_PAGE_SIZE;
         BVolume boot;
         BVolumeRoster().GetBootVolume(&boot);
-        if (boot.Capacity() > 0) fDisk = 1.0f - static_cast<float>(boot.FreeBytes()) / boot.Capacity();
+        if (boot.Capacity() > 0) {
+            fDisk = 1.0f - static_cast<float>(boot.FreeBytes()) / boot.Capacity();
+            fDiskTotal = static_cast<double>(boot.Capacity());
+            fDiskUsed = static_cast<double>(boot.Capacity() - boot.FreeBytes());
+            char name[B_FILE_NAME_LENGTH];
+            if (boot.GetName(name) == B_OK) fDiskName = name;
+        }
     }
 
     float PaintMonitor(BView* v, float bottom) {
@@ -850,11 +905,13 @@ private:
         const float height = kHeaderHeight + (closed ? 0.0f : 4 * 18.0f + 4.0f);
         float y = bottom - height + 1;
         y = Header(v, y, "System Monitor", closed, true);
+        for (BRect& row : fMeterRows) row = BRect();
         if (!closed) {
             const struct { const char* label; float level; } meters[] = {
                 { "CPU", fCpu }, { "Mem", fMemory }, { "Swap", fSwap }, { "Disk", fDisk } };
             y += 3;
             for (const auto& meter : meters) {
+                fMeterRows[&meter - meters] = BRect(1, y - 1, Bounds().right, y + 16);
                 MonitorPicture(v, meter.label, BPoint(7, y + 2));
                 const BRect well(26, y + 1, Bounds().right - 6, y + 15);
                 Sunken(v, well, kWell);
@@ -1094,6 +1151,10 @@ private:
     int32 fDockedChanges = 0;
     uint32 fCpus = 1;
     float fCpu = 0, fMemory = 0, fSwap = 0, fDisk = 0;
+    double fMemoryUsed = 0, fMemoryTotal = 0, fSwapUsed = 0, fSwapTotal = 0, fDiskUsed = 0, fDiskTotal = 0;   // bytes
+    std::string fDiskName;
+    BRect fMeterRows[4];
+    bool fMonitorTipped = false;
 };
 
 // -------------------------------------------------------------------------
