@@ -169,6 +169,7 @@ bool dockAlwaysOnTop = false;      // (a first start on a composited desktop tur
 enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
     kThemeCount = 7 };
 int32 gTheme = kThemeDefault;
+static std::string gUserDecorator;     // the window decorator in use before a theme brought its own (see SwitchWindowDecorator)
 static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme == kThemeQnxDark; }
 static inline bool IsXpTheme(int32 theme) { return theme == kThemeXp || theme == kThemeXpDark; }
 // a theme with a desktop of its own, in place of the dock
@@ -413,6 +414,20 @@ float fBaseIconSize = 48.0f;
 // Peak hover magnification of the dock icons/widgets (1.0 = no zoom). 1.8
 // was the fixed value before this became a Config slider.
 float fIconZoom = 1.8f;
+// How much of that peak a part gets whose resting center is `distance` pixels from the pointer: a bell curve, as it was
+// within 110 pixels, then fading to nothing at kDockZoomReach. It must reach nothing without a step: it was cut off at 180
+// pixels, where it still gave over a third of the zoom, so a part (the wide tray most of all) jumped as the pointer moved.
+static const float kDockZoomReach = 270.0f;
+static inline float DockZoomFalloff(float distance) {
+    if (distance >= kDockZoomReach) return 0.0f;
+    const float ratio = distance / 180.0f;
+    float bell = std::exp(-ratio * ratio);
+    if (distance > 110.0f) {
+        const float t = (distance - 110.0f) / (kDockZoomReach - 110.0f);
+        bell *= 1.0f - t * t * (3.0f - 2.0f * t);
+    }
+    return bell;
+}
 float maxDockHeight = 160.0f;
 float fDockAlpha = 0.32f;
 uint32 fSpinDurationMs = 750;
@@ -1618,7 +1633,7 @@ class WorkspacePreviewWindow;
 extern ThumbnailPreviewWindow* gActiveThumbnailPreview;
 extern TitleListPreviewWindow* gActiveTitleListPreview;
 extern WorkspacePreviewWindow* gActiveWorkspacePreview;
-// The BDirectWindow of the thumbnails' capture (a 4x4 square in the corner of the screen): shown while thumbnails are on
+// The BDirectWindow of the thumbnails' capture (a 4x4 square just off the screen): shown while thumbnails are on
 void SetDirectCaptureWindowVisible(bool visible);
 
 static std::atomic<int> gPillPopupCount(0);
@@ -5120,6 +5135,25 @@ static void MatchWindowDecorator(int32 theme) {
     if (!other.empty()) BPrivate::set_decorator(BString(other.c_str()));
 }
 
+// A theme chosen in the settings brings its window frames. The decorator in use until then is remembered, and comes back
+// with the default theme. One chosen by hand in the meantime stays, and is the one remembered from then on.
+static void SwitchWindowDecorator(int32 theme) {
+    BString current;             // (the add-on's path, or "Default")
+    if (!BPrivate::get_decorator(current)) return;
+    BString name = current;
+    const int32 slash = name.FindLast('/');
+    if (slash >= 0) name.Remove(0, slash + 1);
+    const bool aThemes = IsThemeDecorator(name.String());
+    if (!aThemes) gUserDecorator = current.String();
+    if (IsShellTheme(theme)) {
+        const std::string wanted = FindDecorator(ThemeDecoratorName(theme), aThemes ? current.String() : nullptr);
+        if (!wanted.empty() && wanted != current.String()) BPrivate::set_decorator(BString(wanted.c_str()));
+    } else if (aThemes && !gUserDecorator.empty()
+            && (gUserDecorator == "Default" || BEntry(gUserDecorator.c_str()).Exists())) {
+        BPrivate::set_decorator(BString(gUserDecorator.c_str()));
+    }
+}
+
 // hDesktop's helper programs lie beside hDesktop (a build that is not installed) or in a data directory.
 static bool FindHelper(const char* name, entry_ref& ref) {
     std::vector<std::string> paths;
@@ -5227,11 +5261,11 @@ public:
 
 static const char* ThemeDescription(int32 theme) {
     if (IsElevenTheme(theme)) return "11 style: a taskbar with the programs in its middle and a Start menu with a\n"
-        "search line, in the look of Windows 11. The \"11\" window decorator, if in\nuse, turns light or dark with the theme.";
-    if (IsXpTheme(theme)) return "XP style: a taskbar with a Start menu in two columns, in the look of\nWindows XP. The \"xp\" "
-        "window decorator, if in use, turns light or dark\nwith the theme.";
-    return "QNX: a shelf on the right and a taskbar at the bottom,\nin the look of QNX Neutrino. The \"qnx\" window decorator,\n"
-        "if in use, turns light or dark with the theme.";
+        "search line, in the look of Windows 11. It brings the \"11\" window decorator;\nthe default theme brings back yours.";
+    if (IsXpTheme(theme)) return "XP style: a taskbar with a Start menu in two columns, in the look of\nWindows XP. It brings the "
+        "\"xp\" window decorator; the default theme\nbrings back yours.";
+    return "QNX: a shelf on the right and a taskbar at the bottom,\nin the look of QNX Neutrino. It brings the \"qnx\" window "
+        "decorator;\nthe default theme brings back yours.";
 }
 
 class ConfigPane : public BView {
@@ -6765,6 +6799,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                     : message->what == MSG_THEME_XP_DARK ? kThemeXpDark
                     : message->what == MSG_THEME_ELEVEN ? kThemeEleven
                     : message->what == MSG_THEME_ELEVEN_DARK ? kThemeElevenDark : kThemeDefault;   // (the main loop changes over)
+                SwitchWindowDecorator(gTheme);
                 fThemeHelp->SetToolTip(ThemeDescription(gTheme));
                 fHideDeskbarCheckbox->SetValue(gHideDeskbar[gTheme] ? B_CONTROL_ON : B_CONTROL_OFF);
                 ShowQnxOptions(gTheme);
@@ -8634,12 +8669,9 @@ static void UpdateDirectCaptureGeometry(const direct_buffer_info& info, int mode
         return;
     }
 
-    // window_bounds is set by app_server on every non-STOP connection event
-    // (DirectWindowInfo::SetState(), confirmed by hrecord's own research
-    // reading its actual source).
-    const uint8* desktopOrigin = (const uint8*)info.bits
-        - (size_t)info.window_bounds.top * info.bytes_per_row
-        - (size_t)info.window_bounds.left * bytesPerPixel;
+    // `bits` is the frame buffer itself, the screen's origin, wherever the window
+    // is (DirectWindowInfo::SetState()); the window is off the screen.
+    const uint8* desktopOrigin = (const uint8*)info.bits;
 
     gDirectDesktopOrigin.store(desktopOrigin, std::memory_order_relaxed);
     gDirectBytesPerRow.store(info.bytes_per_row, std::memory_order_relaxed);
@@ -8801,7 +8833,8 @@ DirectCaptureWindow* gDirectCaptureWindow = nullptr;
 // Constructed and Show()n on this same thread, so there's no cross-thread
 // BWindow-lock hazard to work around either.
 static bool SetupDirectCaptureVerify() {
-    BRect frame(0, 0, 3, 3); // tiny, borderless, pinned to the corner
+    // tiny, borderless, and off the screen (it showed as a white dot in the corner): it is only there for the pointer
+    BRect frame(-20, -20, -17, -17);
     gDirectCaptureWindow = new DirectCaptureWindow(frame);
 
     if (!gDirectCaptureWindow->SupportsWindowMode()) {
@@ -8836,12 +8869,10 @@ static bool SetupDirectCaptureVerify() {
         return false;
     }
 
-    const uint8* desktopOrigin = (const uint8*)info.bits
-        - (size_t)info.window_bounds.top * info.bytes_per_row
-        - (size_t)info.window_bounds.left * bytesPerPixel;
+    const uint8* desktopOrigin = (const uint8*)info.bits;
 
     // The actual safety test: read one pixel well outside this window's
-    // own tiny (4x4, top-left corner) bounds -- the screen's own center --
+    // own tiny (4x4, off the screen) bounds -- the screen's own center --
     // and compare it against a BScreen::ReadBitmap() of that same point.
     BScreen screen;
     BRect screenFrame = screen.Frame();
@@ -8901,7 +8932,7 @@ static bool SetupDirectCaptureVerify() {
     return true;
 }
 
-// The window shows only while thumbnails are on: it is a tiny square in the corner of the screen, so it is hidden when the
+// The window shows only while thumbnails are on: it is a tiny square off the screen, and is hidden when the
 // thumbnails are turned off, and when the setup found no use for it. (Show() and Hide() of a window nest: the state is
 // checked, not just set. A program that records, like hrecord, ends the process that has its window; this one keeps running.)
 void SetDirectCaptureWindowVisible(bool visible) {
@@ -13880,12 +13911,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
 
                 float scale = 1.0f;
-                // FIX: Base magnification on the total 2D distance sphere (180.0f radius provides excellent glide feel)
-                if (fCursorIsInsideHitbox && distance2D < 180.0f) {
-                    float ratio = distance2D / 180.0f;
-
-                    // Smooth Gaussian bell-curve falloff transitions perfectly in all directions
-                    scale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                    scale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
 
                 float finalSize = baseSize * scale;
@@ -13923,12 +13950,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float distanceTrash2D = std::sqrt(distanceTrashX * distanceTrashX + distanceTrashY * distanceTrashY);
 
             float trashScale = 1.0f;
-            // FIX: Rely purely on the 2D radial distance sphere (matching your 180.0f radius baseline)
-            if (fCursorIsInsideHitbox && distanceTrash2D < 180.0f) {
-                float ratio = distanceTrash2D / 180.0f;
-
-                // Smooth Gaussian bell-curve falloff transitions cleanly in all 360 degrees
-                trashScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+            if (fCursorIsInsideHitbox && distanceTrash2D < kDockZoomReach) {
+                trashScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceTrash2D);
             }
 
             float finalTrashSize = baseTrashSize * trashScale;
@@ -13971,11 +13994,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	        float trayScale = 1.0f;
 	        // FIX: Base magnification entirely on the 2D radial distance sphere
-	        if (fCursorIsInsideHitbox && distanceTray2D < 180.0f) {
-	            float ratio = distanceTray2D / 180.0f;
-
-	            // Smooth Gaussian bell-curve falloff transitions cleanly in all directions
-	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * std::exp(-ratio * ratio);
+	        if (fCursorIsInsideHitbox && distanceTray2D < kDockZoomReach) {
+	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * DockZoomFalloff(distanceTray2D);
 	        }
 
 	        dynamicWidths.push_back(baselineTrayWidth * trayScale);
@@ -14003,10 +14023,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceClock2D = std::sqrt(distanceClockX * distanceClockX + distanceClockY * distanceClockY);
 
                 float clockScale = 1.0f;
-                // FIX: Base magnification entirely on the unified 180.0f radial distance circle
-                if (fCursorIsInsideHitbox && distanceClock2D < 180.0f) {
-                    float ratio = distanceClock2D / 180.0f;
-                    clockScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceClock2D < kDockZoomReach) {
+                    clockScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceClock2D);
                 }
 
                 dynamicWidths.push_back(baselineClockLayoutWidth * clockScale);
@@ -14025,9 +14043,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
                 const float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
-                if (fCursorIsInsideHitbox && distance2D < 180.0f) {
-                    const float ratio = distance2D / 180.0f;
-                    eyeballsScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                    eyeballsScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
                 eyeballsWidth = baseEyeballsWidth * eyeballsScale;
                 progressiveX += eyeballsWidth;
@@ -14051,9 +14068,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceVol2D = std::sqrt(distanceVolX * distanceVolX + distanceVolY * distanceVolY);
 
                 float volScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceVol2D < 180.0f) {
-                    float ratio = distanceVol2D / 180.0f;
-                    volScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceVol2D < kDockZoomReach) {
+                    volScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceVol2D);
                 }
 
                 dynamicWidths.push_back(scaledBaseVolumeWidth * volScale);
@@ -14080,9 +14096,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceCpu2D = std::sqrt(distanceCpuX * distanceCpuX + distanceCpuY * distanceCpuY);
 
                 float cpuScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceCpu2D < 180.0f) {
-                    float ratio = distanceCpu2D / 180.0f;
-                    cpuScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceCpu2D < kDockZoomReach) {
+                    cpuScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceCpu2D);
                 }
 
                 float finalCpuWidth = scaledCpuGraphWidth * cpuScale;
@@ -14109,9 +14124,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceWorkspace2D = std::sqrt(distanceWorkspaceX * distanceWorkspaceX + distanceWorkspaceY * distanceWorkspaceY);
 
                 float workspaceScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceWorkspace2D < 180.0f) {
-                    float ratio = distanceWorkspace2D / 180.0f;
-                    workspaceScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceWorkspace2D < kDockZoomReach) {
+                    workspaceScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceWorkspace2D);
                 }
 
                 float finalWorkspaceWidth = scaledWorkspaceWidth * workspaceScale;
@@ -15587,12 +15601,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
 
                 float scale = 1.0f;
-                // FIX: Base magnification on the total 2D distance sphere (180.0f radius provides excellent glide feel)
-                if (fCursorIsInsideHitbox && distance2D < 180.0f) {
-                    float ratio = distance2D / 180.0f;
-
-                    // Smooth Gaussian bell-curve falloff transitions perfectly in all directions
-                    scale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                    scale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
 
                 float finalSize = baseSize * scale;
@@ -15630,12 +15640,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float distanceTrash2D = std::sqrt(distanceTrashX * distanceTrashX + distanceTrashY * distanceTrashY);
 
             float trashScale = 1.0f;
-            // FIX: Rely purely on the 2D radial distance sphere (matching your 180.0f radius baseline)
-            if (fCursorIsInsideHitbox && distanceTrash2D < 180.0f) {
-                float ratio = distanceTrash2D / 180.0f;
-
-                // Smooth Gaussian bell-curve falloff transitions cleanly in all 360 degrees
-                trashScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+            if (fCursorIsInsideHitbox && distanceTrash2D < kDockZoomReach) {
+                trashScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceTrash2D);
             }
 
             float finalTrashSize = baseTrashSize * trashScale;
@@ -15678,11 +15684,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	        float trayScale = 1.0f;
 	        // FIX: Base magnification entirely on the 2D radial distance sphere
-	        if (fCursorIsInsideHitbox && distanceTray2D < 180.0f) {
-	            float ratio = distanceTray2D / 180.0f;
-
-	            // Smooth Gaussian bell-curve falloff transitions cleanly in all directions
-	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * std::exp(-ratio * ratio);
+	        if (fCursorIsInsideHitbox && distanceTray2D < kDockZoomReach) {
+	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * DockZoomFalloff(distanceTray2D);
 	        }
 
 	        dynamicWidths.push_back(baselineTrayWidth * trayScale);
@@ -15710,10 +15713,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceClock2D = std::sqrt(distanceClockX * distanceClockX + distanceClockY * distanceClockY);
 
                 float clockScale = 1.0f;
-                // FIX: Base magnification entirely on the unified 180.0f radial distance circle
-                if (fCursorIsInsideHitbox && distanceClock2D < 180.0f) {
-                    float ratio = distanceClock2D / 180.0f;
-                    clockScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceClock2D < kDockZoomReach) {
+                    clockScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceClock2D);
                 }
 
                 dynamicWidths.push_back(baselineClockLayoutWidth * clockScale);
@@ -15732,9 +15733,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
                 const float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
-                if (fCursorIsInsideHitbox && distance2D < 180.0f) {
-                    const float ratio = distance2D / 180.0f;
-                    eyeballsScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                    eyeballsScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
                 eyeballsWidth = baseEyeballsWidth * eyeballsScale;
                 progressiveX += eyeballsWidth;
@@ -15758,9 +15758,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceVol2D = std::sqrt(distanceVolX * distanceVolX + distanceVolY * distanceVolY);
 
                 float volScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceVol2D < 180.0f) {
-                    float ratio = distanceVol2D / 180.0f;
-                    volScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceVol2D < kDockZoomReach) {
+                    volScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceVol2D);
                 }
 
                 dynamicWidths.push_back(scaledBaseVolumeWidth * volScale);
@@ -15787,9 +15786,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceCpu2D = std::sqrt(distanceCpuX * distanceCpuX + distanceCpuY * distanceCpuY);
 
                 float cpuScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceCpu2D < 180.0f) {
-                    float ratio = distanceCpu2D / 180.0f;
-                    cpuScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceCpu2D < kDockZoomReach) {
+                    cpuScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceCpu2D);
                 }
 
                 float finalCpuWidth = scaledCpuGraphWidth * cpuScale;
@@ -15816,9 +15814,8 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceWorkspace2D = std::sqrt(distanceWorkspaceX * distanceWorkspaceX + distanceWorkspaceY * distanceWorkspaceY);
 
                 float workspaceScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceWorkspace2D < 180.0f) {
-                    float ratio = distanceWorkspace2D / 180.0f;
-                    workspaceScale = 1.0f + (fIconZoom - 1.0f) * std::exp(-ratio * ratio);
+                if (fCursorIsInsideHitbox && distanceWorkspace2D < kDockZoomReach) {
+                    workspaceScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceWorkspace2D);
                 }
 
                 float finalWorkspaceWidth = scaledWorkspaceWidth * workspaceScale;
@@ -18990,6 +18987,7 @@ void SaveConfiguration() {
             settingsMsg.AddBool("auto_raise", dockAlwaysOnTop);
             settingsMsg.AddBool("maximize_to_dock", gKeepMaximizedClear);
             settingsMsg.AddInt32("theme", gTheme);
+            if (!gUserDecorator.empty()) settingsMsg.AddString("user_decorator", gUserDecorator.c_str());
             settingsMsg.AddBool("hide_deskbar_default", gHideDeskbar[kThemeDefault]);
             settingsMsg.AddBool("hide_deskbar_qnx", gHideDeskbar[kThemeQnx]);
             settingsMsg.AddBool("hide_deskbar_qnx_dark", gHideDeskbar[kThemeQnxDark]);
@@ -19111,6 +19109,10 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("maximize_to_dock", &valBool) == B_OK) gKeepMaximizedClear = valBool;
                 if (settingsMsg.FindInt32("theme", &valInt32) == B_OK)
                     gTheme = IsShellTheme(valInt32) ? valInt32 : kThemeDefault;
+                {
+                    const char* decorator = nullptr;
+                    if (settingsMsg.FindString("user_decorator", &decorator) == B_OK) gUserDecorator = decorator;
+                }
                 if (settingsMsg.FindBool("hide_deskbar_default", &valBool) == B_OK) gHideDeskbar[kThemeDefault] = valBool;
                 if (settingsMsg.FindBool("hide_deskbar_qnx", &valBool) == B_OK) gHideDeskbar[kThemeQnx] = valBool;
                 if (settingsMsg.FindBool("hide_deskbar_qnx_dark", &valBool) == B_OK) gHideDeskbar[kThemeQnxDark] = valBool;
@@ -20165,6 +20167,8 @@ int main(int argc, char* argv[]) {
         // EDGE-TRIGGERED NATIVE HOVER LAYERING SYSTEM
         // =========================================================================
         static bool lastHoverState = false;
+        static team_id raisedOverTeam = -1;     // the program in front when Auto-Raise brought the dock forward
+        static uint32 restingFlags = 0;         // the dock window's own flags, as before Auto-Raise brought it forward
 
         // FIX: Drive the focus rules smoothly by tracking the physical plate status alongside visibility state
         if (dockAlwaysOnTop && ((cursorIsOverPhysicalPlate != lastHoverState) || (dockState == STATE_VISIBLE && lastHoverState))) {
@@ -20212,6 +20216,10 @@ int main(int argc, char* argv[]) {
                             // physical plate AND the dock animation has successfully finished deploying (STATE_VISIBLE)
                             if (cursorIsOverPhysicalPlate && dockState == STATE_VISIBLE) {
                                 if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL) {
+                                    app_info inFront;
+                                    raisedOverTeam = (be_roster != nullptr && be_roster->GetActiveAppInfo(&inFront) == B_OK
+                                        && inFront.team != be_app->Team()) ? inFront.team : -1;
+                                    restingFlags = flags;
                                     win->SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
                                     flags &= ~B_AVOID_FRONT;
                                     flags &= ~B_AVOID_FOCUS;
@@ -20221,13 +20229,20 @@ int main(int argc, char* argv[]) {
                                 // Return to normal depth layering when hidden or in transparent space
                                 if (win->Feel() != B_NORMAL_WINDOW_FEEL) {
                                     win->SetFeel(B_NORMAL_WINDOW_FEEL);
-                                    flags |= B_AVOID_FRONT;
-                                    flags |= B_AVOID_FOCUS;
+                                    // Exactly the flags it had. (A dock that kept B_AVOID_FOCUS from here was still brought
+                                    // forward by a click, got no focus, and so was never sent back: see the focus events above.)
+                                    if (restingFlags != 0) flags = restingFlags;
                                     win->SendBehind(nullptr);
 
+                                    // The front goes back to whoever has it, and when that is hDesktop (coming forward made
+                                    // it so) to the program that had it before. Activating hDesktop here brought the dock's
+                                    // window back over every other one, where it stayed, hidden by Auto-Hide but still
+                                    // covering the windows below it.
                                     app_info currentActiveInfo;
                                     if (be_roster && be_roster->GetActiveAppInfo(&currentActiveInfo) == B_OK) {
-                                        be_roster->ActivateApp(currentActiveInfo.team);
+                                        const team_id next = currentActiveInfo.team != be_app->Team()
+                                            ? currentActiveInfo.team : raisedOverTeam;
+                                        if (next >= 0) be_roster->ActivateApp(next);
                                     }
                                 }
                             }
