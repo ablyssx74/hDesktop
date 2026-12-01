@@ -12066,8 +12066,16 @@ public:
         int32 buttons = 0;
         if (Window() != nullptr && Window()->CurrentMessage() != nullptr) Window()->CurrentMessage()->FindInt32("buttons", &buttons);
         const uint32 now = HdSdlButtonMask((uint32)buttons);
-        const uint32 added = now & ~gCompButtons;
+        uint32 added = now & ~gCompButtons;
         gCompMouseX = (int32)where.x; gCompMouseY = (int32)where.y;
+        // A press with nothing new in it is one whose release was never seen: after a window is brought to the front or
+        // restored the release goes elsewhere for a while. The dock took its next click for a held button and let it
+        // go by, which was the wait. A MouseDown is always a press: the missed release is made up for.
+        if (added == 0) {
+            for (uint32 bit : { (uint32)SDL_BUTTON_LMASK, (uint32)SDL_BUTTON_MMASK, (uint32)SDL_BUTTON_RMASK })
+                if (gCompButtons & bit) HdPushMouseButton(false, bit, (int)where.x, (int)where.y);
+            added = now;
+        }
         gCompButtons = now;
         for (uint32 bit : { (uint32)SDL_BUTTON_LMASK, (uint32)SDL_BUTTON_MMASK, (uint32)SDL_BUTTON_RMASK })
             if (added & bit) HdPushMouseButton(true, bit, (int)where.x, (int)where.y);
