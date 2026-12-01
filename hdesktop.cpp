@@ -19708,9 +19708,128 @@ public:
     bool fLeafMenuIsActive = false;
     // Any menu open (stock or pill): the dock then opens no hover popup, and closes the ones that are open.
     bool MenuPopupOpen() const { return fTrackerMenuIsActive || fLeafMenuIsActive || fCpuMenuIsActive || PillPopupOpen(); }
+
+    // The icons as last drawn, each with its name: the places a bird of the animated wallpaper may sit on.
+    void IconPlaces(std::vector<std::pair<std::string, BRect>>& places) const {
+        for (const DockSpan& span : fDockSpans) {
+            if (span.key == "tray" || span.key == "clock" || span.key == "eyes" || span.key == "volume"
+                    || span.key == "cpu" || span.key == "workspaces" || span.key.empty())
+                continue;
+            places.push_back({ span.key, BRect(span.left, fTrashRect.top, span.right, fTrashRect.bottom) });
+        }
+    }
 	uint32 fLastLeafMenuCloseTime = 0;
 };
 
+
+// Birds of SnakeTracker's animated wallpaper rest on the dock's icons. The Desktop that draws them is below the dock's
+// window, so it asks where the icons are ('hdBq', answered with their places) and sends the pictures of the birds that
+// are at the dock ('hdBd'), which are drawn over the dock here. The messages arrive on the application's thread; the main
+// loop leaves the icons' places for them, and draws.
+struct VisitingBird {
+    BRect frame;                      // on the screen
+    int width, height, row;
+    std::vector<uint8> pixels;        // BGRA
+    bool operator==(const VisitingBird& other) const {
+        return frame == other.frame && width == other.width && height == other.height && pixels == other.pixels;
+    }
+};
+static BLocker gBirdLock("visiting birds");
+static std::vector<VisitingBird> gBirds;
+static bool gBirdsChanged = false;
+static bigtime_t gBirdsHeard = 0;
+static std::vector<std::pair<std::string, BRect>> gBirdIcons;     // where a bird may sit now (screen places)
+static BRect gBirdDockWindow;
+
+static filter_result VisitingBirdsFilter(BMessage* message, BHandler**, BMessageFilter*) {
+    BAutolock lock(gBirdLock);
+    if (message->what == 'hdBq') {
+        BMessage reply('hdBa');
+        for (const auto& icon : gBirdIcons) {
+            reply.AddRect("icon", icon.second);
+            reply.AddString("key", icon.first.c_str());
+        }
+        reply.AddRect("window", gBirdDockWindow);
+        message->SendReply(&reply);
+        return B_SKIP_MESSAGE;
+    }
+    std::vector<VisitingBird> birds;
+    VisitingBird bird;
+    int32 width, height, row;
+    const void* data;
+    ssize_t size;
+    for (int32 i = 0; i < 8 && message->FindRect("frame", i, &bird.frame) == B_OK
+            && message->FindInt32("width", i, &width) == B_OK && message->FindInt32("height", i, &height) == B_OK
+            && message->FindInt32("row", i, &row) == B_OK
+            && message->FindData("pixels", B_RAW_TYPE, i, &data, &size) == B_OK; ++i) {
+        if (width < 1 || height < 1 || width > 1024 || height > 1024 || row < width * 4 || row % 4 != 0
+                || size < static_cast<ssize_t>(row) * height)
+            continue;
+        bird.width = width;
+        bird.height = height;
+        bird.row = row;
+        bird.pixels.assign(static_cast<const uint8*>(data), static_cast<const uint8*>(data) + static_cast<size_t>(row) * height);
+        birds.push_back(bird);
+    }
+    gBirdsHeard = system_time();
+    if (!(birds == gBirds)) {      // (a bird sitting still is not drawn again and again)
+        gBirds.swap(birds);
+        gBirdsChanged = true;
+    }
+    return B_SKIP_MESSAGE;
+}
+
+// Whether the dock is to be drawn again for them; they go when nothing has been heard for a second.
+static bool VisitingBirdsChanged() {
+    BAutolock lock(gBirdLock);
+    if (!gBirds.empty() && system_time() - gBirdsHeard > 1000000) {
+        gBirds.clear();
+        gBirdsChanged = true;
+    }
+    const bool changed = gBirdsChanged;
+    gBirdsChanged = false;
+    return changed;
+}
+
+// Over everything the dock has drawn (its drawing coordinates are the screen's).
+static void DrawVisitingBirds() {
+    BAutolock lock(gBirdLock);
+    if (gBirds.empty()) return;
+    static GLuint texture = 0;
+    if (texture == 0) glGenTextures(1, &texture);
+    glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_COLOR_BUFFER_BIT | GL_TEXTURE_BIT);
+    glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+    glMatrixMode(GL_MODELVIEW);
+    glPushMatrix();
+    glLoadIdentity();
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glEnable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (const VisitingBird& bird : gBirds) {
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, bird.row / 4);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, bird.width, bird.height, 0, GL_BGRA, GL_UNSIGNED_BYTE, bird.pixels.data());
+        const float left = bird.frame.left, top = bird.frame.top;
+        const float right = left + bird.width, bottom = top + bird.height;
+        glBegin(GL_QUADS);
+            glTexCoord2f(0.0f, 0.0f); glVertex2f(left, top);
+            glTexCoord2f(1.0f, 0.0f); glVertex2f(right, top);
+            glTexCoord2f(1.0f, 1.0f); glVertex2f(right, bottom);
+            glTexCoord2f(0.0f, 1.0f); glVertex2f(left, bottom);
+        glEnd();
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glPopMatrix();
+    glPopClientAttrib();
+    glPopAttrib();
+}
 
 // SnakeTracker's message 'SnkF' (its change of the desktop picture begins): handed to the main loop as an SDL event.
 static bigtime_t gTrackerFadeStart = 0;
@@ -20639,6 +20758,8 @@ int main(int argc, char* argv[]) {
     WallpaperWatcher wallpaperWatcher;
     if (be_app != nullptr && be_app->Lock()) {
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'hdwa', FreeScreenAreaFilter));
+        be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'hdBq', VisitingBirdsFilter));
+        be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'hdBd', VisitingBirdsFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkF', TrackerFadeFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, 'SnkI', TrackerFadeFilter));
         be_app->AddCommonFilter(new BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE, IconThemes::kChanged, TrackerFadeFilter));
@@ -21256,6 +21377,20 @@ int main(int argc, char* argv[]) {
         if (showSystemTray && ApplyLiveTrayPictures())
             needsRender = true;
 
+        if (VisitingBirdsChanged())
+            needsRender = true;
+        {
+            // where a bird may sit: nowhere while the pointer is at the dock (it zooms, and is being used), while the dock
+            // is away or slides, or in the themes with a taskbar
+            std::vector<std::pair<std::string, BRect>> places;
+            if (dockState == STATE_VISIBLE && !cursorIsInsideDock && !desktopEngine.MenuPopupOpen()
+                    && !IsShellTheme(gTheme) && !ThemeTaskbarThere() && lastSetH > 0)
+                desktopEngine.IconPlaces(places);
+            BAutolock lock(gBirdLock);
+            gBirdIcons.swap(places);
+            gBirdDockWindow.Set(0, lastSetY, screenWidth - 1, lastSetY + lastSetH - 1);
+        }
+
         // the eyes look after the pointer wherever it goes, while the dock is on the screen
         gEyesMouseX = static_cast<float>(localMouseX);
         gEyesMouseY = static_cast<float>(adjustedMouseY);
@@ -21330,10 +21465,12 @@ int main(int argc, char* argv[]) {
             if (gCompositor) {
                 gDockOffscreen.Bind();
                 desktopEngine.RenderFrame(currentY);
+                DrawVisitingBirds();
                 gDockOffscreen.Present(screenWidth, dockPanelH);
                 gDockOffscreen.Unbind();
             } else {
                 desktopEngine.RenderFrame(currentY);
+                DrawVisitingBirds();
                 SDL_GL_SwapWindow(window);
             }
             needsRender = false;
