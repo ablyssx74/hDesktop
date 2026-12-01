@@ -9315,6 +9315,11 @@ public:
         return err == B_OK;
     }
 
+    bool IsConnected() {
+        BAutolock lock(fLock);
+        return fConnected;
+    }
+
     direct_buffer_info Snapshot() {
         fLock.Lock();
         direct_buffer_info copy = fInfo;
@@ -9457,6 +9462,18 @@ void SetDirectCaptureWindowVisible(bool visible) {
     else if (!visible && !gDirectCaptureWindow->IsHidden())
         gDirectCaptureWindow->Hide();
     gDirectCaptureWindow->Unlock();
+}
+
+// On the way out: the capture window is never destroyed. BDirectWindow's destructor waits for app_server to disconnect it,
+// for good: should that already have gone wrong (app_server gives up on a program that does not answer in time, and the
+// thread that would hear of it ends), hDesktop stayed there instead of quitting. So the window is hidden, which
+// disconnects it in the ordinary case, and the program is then ended with it still there: the system takes it away with
+// the rest. False: there is no such window, and the program can end in the ordinary way.
+static bool LeaveDirectCaptureWindow() {
+    if (gDirectCaptureWindow == nullptr) return false;
+    SetDirectCaptureWindowVisible(false);
+    for (int i = 0; gDirectCaptureWindow->IsConnected() && i < 100; i++) snooze(10000);
+    return true;
 }
 
 static void SetupDirectCaptureIfNeeded() {
@@ -21394,6 +21411,11 @@ int main(int argc, char* argv[]) {
     if (gDockNativeWindow != nullptr) { if (gDockNativeWindow->Lock()) gDockNativeWindow->Quit(); gDockNativeWindow = nullptr; }
     SDL_GL_DeleteContext(glContext);
     SDL_DestroyWindow(window);
+    if (LeaveDirectCaptureWindow()) {      // (SDL_Quit() would destroy it, with the application's other windows)
+        std::cout.flush();
+        fflush(nullptr);
+        _exit(0);
+    }
     SDL_Quit();
     curl_global_cleanup();
     return 0;
