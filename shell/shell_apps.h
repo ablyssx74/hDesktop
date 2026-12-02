@@ -7,6 +7,9 @@
 #include <Entry.h>
 #include <Locker.h>
 #include <OS.h>
+#include <Directory.h>
+#include <Node.h>
+#include <NodeInfo.h>
 #include <Path.h>
 #include <SupportDefs.h>
 
@@ -276,5 +279,76 @@ struct DockRequest {
     std::string iconKey;     // an app's icon to change (see gAppIcons) ...
     std::vector<uint8> icon; // ... to this picture; empty: back to its own
 };
+
+// The programs the app drawer shows, one by one: those of the system's apps, demos and preferences folders (a program in
+// a folder of its own stands for that folder): the entry, a name to use instead of its own (or none), and its folder.
+template<typename Add>
+static void ForEachProgram(Add add) {
+	    const char* paths[] = { "/boot/system/apps", "/boot/system/demos", "/boot/system/preferences" };
+
+	    for (int p = 0; p < 3; p++) {
+	        BDirectory dir(paths[p]);
+	        if (dir.InitCheck() != B_OK) continue;
+
+	        BEntry entry;
+	        while (dir.GetNextEntry(&entry) == B_OK) {
+	            if (entry.IsDirectory()) {
+	                char folderName[B_FILE_NAME_LENGTH];
+	                if (entry.GetName(folderName) != B_OK) continue;
+
+	                BDirectory subDir(&entry);
+	                if (subDir.InitCheck() == B_OK) {
+	                    BEntry subEntry;
+
+	                    // Track choices across the folder inspection sweep
+	                    BEntry bestAppEntry;
+	                    char bestAppName[B_FILE_NAME_LENGTH] = {0};
+	                    while (subDir.GetNextEntry(&subEntry) == B_OK) {
+	                        char subName[B_FILE_NAME_LENGTH];
+	                        if (subEntry.GetName(subName) != B_OK) continue;
+
+	                        BNode subNode(&subEntry);
+	                        BNodeInfo subNodeInfo(&subNode);
+	                        char mimeType[B_MIME_TYPE_LENGTH] = {0};
+	                        subNodeInfo.GetType(mimeType);
+
+	                        // Is this an executable file or a wrapper matching the folder metadata name?
+	                        if (strcmp(mimeType, "application/x-vnd.Be-elfexecutable") == 0 ||
+	                            strcmp(mimeType, "text/x-source-code") == 0 || // Catch shell script wrappers
+	                            strstr(subName, folderName) != nullptr) {
+
+	                            // Check if this specific item contains the vector icon asset
+	                            attr_info attrInfo;
+								if (subNode.GetAttrInfo("BEOS:ICON", &attrInfo) == B_OK) {
+								    bestAppEntry = subEntry;
+								    strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
+								    break;
+								}
+	                            // Backup: Save the first binary we encounter if no custom icon wrapper presents itself
+	                            if (bestAppName[0] == '\0') {
+	                                bestAppEntry = subEntry;
+	                                strncpy(bestAppName, subName, B_FILE_NAME_LENGTH);
+	                            }
+	                        }
+	                    }
+
+	                    // If we found a valid launcher target inside the folder, register it!
+	                    if (bestAppName[0] != '\0') {
+	                        add(bestAppEntry, static_cast<const char*>(bestAppName), &entry);
+	                    } else {
+	                        // Fallback: Show the parent folder itself if completely empty of executables
+	                        add(entry, static_cast<const char*>(folderName), static_cast<BEntry*>(nullptr));
+	                    }
+	                }
+	            }
+	            else {
+	                // Top level system preferences and apps (but one that another stands in for)
+	                BPath at;
+	                if (entry.GetPath(&at) == B_OK && IsReplacedProgram(at.Path())) continue;
+	                add(entry, static_cast<const char*>(nullptr), static_cast<BEntry*>(nullptr));
+	            }
+	        }
+	    }
+}
 
 #endif

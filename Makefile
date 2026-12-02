@@ -70,7 +70,7 @@ LDFLAGS = $(INCLUDE) -Wl,--gc-sections -s $(SNAKE_RPATH)
 # Master target execution rule
 all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET)
 
-$(HELPER_TARGET): tray_helper.cpp tray_helper.h tray_helper.rdef
+$(HELPER_TARGET): tray_helper.cpp shell/tray_helper.h tray_helper.rdef
 	$(HELPER_CXX) -O2 -Wall -I/boot/system/develop/headers/private/interface -o $(HELPER_TARGET) tray_helper.cpp -lbe
 	rc -o tray_helper.rsrc tray_helper.rdef
 	xres -o $(HELPER_TARGET) tray_helper.rsrc
@@ -92,7 +92,7 @@ $(RESTORE_TARGET): icon_restore.cpp icon_theme.h
 	$(CXX) -O2 -Wall -Wno-multichar $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(RESTORE_TARGET) icon_restore.cpp -lbe -ltranslation -lshared
 	mimeset -f $(RESTORE_TARGET)
 
-hdesktop.o: tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
+hdesktop.o: shell/tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)

@@ -13,7 +13,7 @@
 #include <Window.h>
 #include <string.h>
 
-#include "tray_helper.h"
+#include "shell/tray_helper.h"
 
 // BView::GetToolTipAt() is for a view itself; it is what the system asks when the pointer rests on one, so an item that
 // makes its tool tip there, or sets one, answers it.
