@@ -7,6 +7,11 @@
 // A program of its own so that none of this happens inside the one that draws the dock with OpenGL. hDesktop runs a copy of
 // it from the cache folder, as the installed one is replaced along with the rest of the package.
 #include <Alert.h>
+#include <ScrollView.h>
+#include <TextView.h>
+#include <Url.h>
+#include <Font.h>
+#include <strings.h>
 #include <Application.h>
 #include <Button.h>
 #include <Directory.h>
@@ -56,6 +61,7 @@ static bool sThemes = false;
 
 struct Package {
     std::string name, url, hash;
+    int64 size = 0;
 };
 
 // ---- GitHub ----
@@ -88,6 +94,167 @@ static size_t ToString(char* data, size_t size, size_t count, void* into) {
     return size * count;
 }
 
+// ---- what changed ----
+
+// The notes of the release, as plain text (set by AskForRelease), and the page of the release on GitHub.
+static std::string sNotes;
+static std::string sReleasePage;
+
+static std::string TrimmedLine(std::string line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+    size_t start = 0;
+    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
+    return line.substr(start);
+}
+
+// The release's description (markdown) as the window shows it: the notes of this version only (up to the notes of the earlier
+// ones, "Tested", "Install" and the like), as plain text with bullets.
+static std::string NotesFromBody(const std::string& body) {
+    std::vector<std::string> lines;
+    for (size_t at = 0; at <= body.size();) {
+        size_t end = body.find('\n', at);
+        if (end == std::string::npos) end = body.size();
+        lines.push_back(TrimmedLine(body.substr(at, end - at)));
+        at = end + 1;
+    }
+    size_t first = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {       // (after "What's new", when the notes have that heading)
+        if (strncasecmp(lines[i].c_str(), "## what", 7) == 0) { first = i + 1; break; }
+    }
+    std::string out;
+    for (size_t i = first; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (i == first && first == 0 && !line.empty() && line[0] == '#' && line.compare(0, 2, "##") != 0) continue;   // (the title)
+        if (strncmp(line.c_str(), "Since ", 6) == 0) break;
+        if (strncmp(line.c_str(), "## ", 3) == 0) {
+            const char* name = line.c_str() + 3;
+            if (strncasecmp(name, "Tested", 6) == 0 || strncasecmp(name, "Install", 7) == 0
+                || strncasecmp(name, "Packages", 8) == 0 || strncasecmp(name, "Checksums", 9) == 0) break;
+        }
+        std::string text = line;
+        while (!text.empty() && text[0] == '#') text.erase(0, 1);
+        if (!text.empty() && text[0] == ' ' && line[0] == '#') text.erase(0, 1);
+        if (text.compare(0, 2, "- ") == 0 || text.compare(0, 2, "* ") == 0) text = std::string("\xE2\x80\xA2 ") + text.substr(2);
+        // (plain text: no **bold**, `code` or [text](address))
+        std::string plain;
+        for (size_t k = 0; k < text.size(); ++k) {
+            if (text.compare(k, 2, "**") == 0) { ++k; continue; }
+            if (text[k] == '`') continue;
+            if (text[k] == '[') {
+                const size_t close = text.find("](", k);
+                const size_t paren = close == std::string::npos ? close : text.find(')', close);
+                if (paren != std::string::npos) {
+                    plain += text.substr(k + 1, close - k - 1);
+                    k = paren;
+                    continue;
+                }
+            }
+            plain += text[k];
+        }
+        if (plain.empty() && (out.empty() || out.compare(out.size() - 2, 2, "\n\n") == 0)) continue;   // (no blank run)
+        out += plain;
+        out += '\n';
+    }
+    while (!out.empty() && out.back() == '\n') out.pop_back();
+    if (out.size() > 8000) {
+        out.resize(8000);
+        out += "\n\xE2\x80\xA6";
+    }
+    return out;
+}
+
+// "What changed": the question a newer version asks, with the notes of the release in a box. Not now, Download, or the release's
+// page on GitHub.
+class QuestionWindow : public BWindow {
+public:
+    QuestionWindow(const char* title, const std::string& headline, const std::string& detail, const std::string& notes,
+            const std::string& installs, BMessenger answer, uint32 answerWhat)
+        : BWindow(BRect(0, 0, 520, 300), title, B_TITLED_WINDOW,
+            B_AUTO_UPDATE_SIZE_LIMITS | B_NOT_ZOOMABLE | B_ASYNCHRONOUS_CONTROLS),
+          fAnswer(answer), fWhat(answer.IsValid() ? answerWhat : 0) {
+        BStringView* head = new BStringView("headline", headline.c_str());
+        BFont bold(be_bold_font);
+        head->SetFont(&bold);
+        BStringView* info = new BStringView("detail", detail.c_str());
+        info->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+        BTextView* text = new BTextView("notes");
+        text->SetText(notes.c_str());
+        text->MakeEditable(false);
+        text->SetWordWrap(true);
+        text->SetStylable(false);
+        text->SetViewUIColor(B_DOCUMENT_BACKGROUND_COLOR);
+        text->SetFontAndColor(be_plain_font, B_FONT_ALL, nullptr);
+        text->SetInsets(8, 6, 8, 6);
+        BScrollView* scroll = new BScrollView("notes scroll", text, 0, false, true);
+        scroll->SetExplicitMinSize(BSize(480, 150));
+        scroll->SetExplicitPreferredSize(BSize(520, 220));
+        BStringView* what = new BStringView("what", notes.empty() ? "" : "What changed:");
+        BStringView* does = new BStringView("installs", installs.c_str());
+        does->SetExplicitMaxSize(BSize(B_SIZE_UNLIMITED, B_SIZE_UNSET));
+        does->SetTruncation(B_TRUNCATE_END);
+        fPage = new BButton("page", "Show on GitHub", new BMessage(kMsgPage));
+        fPage->SetEnabled(!sReleasePage.empty());
+        BButton* later = new BButton("later", "Not now", new BMessage(kMsgLater));
+        BButton* download = new BButton("download", "Download", new BMessage(kMsgDownload));
+        download->MakeDefault(true);
+        BLayoutBuilder::Group<>(this, B_VERTICAL, 8)
+            .SetInsets(14, 14, 14, 14)
+            .Add(head)
+            .Add(info)
+            .Add(what)
+            .Add(scroll, 10.0f)
+            .Add(does)
+            .AddGroup(B_HORIZONTAL, 8)
+                .Add(fPage)
+                .AddGlue()
+                .Add(later)
+                .Add(download)
+                .End()
+            .End();
+        if (notes.empty()) {
+            what->Hide();
+            scroll->Hide();
+        }
+        CenterOnScreen();
+    }
+
+    void MessageReceived(BMessage* message) override {
+        switch (message->what) {
+            case kMsgPage: {
+                BUrl page(sReleasePage.c_str(), true);
+                page.OpenWithPreferredApplication();
+                break;
+            }
+            case kMsgLater:
+                PostMessage(B_QUIT_REQUESTED);
+                break;
+            case kMsgDownload: {
+                BMessage answer(fWhat);
+                answer.AddInt32("which", 1);
+                fAnswered = true;
+                fAnswer.SendMessage(&answer);
+                Hide();
+                Quit();
+                break;
+            }
+            default:
+                BWindow::MessageReceived(message);
+        }
+    }
+
+    bool QuitRequested() override {
+        if (!fAnswered) be_app->PostMessage(B_QUIT_REQUESTED);
+        return true;
+    }
+
+private:
+    enum { kMsgPage = 'qwpg', kMsgLater = 'qwlt', kMsgDownload = 'qwdl' };
+    BMessenger fAnswer;
+    uint32 fWhat;
+    bool fAnswered = false;
+    BButton* fPage;
+};
+
 // The package of that version for this system among the files of a release: its name, address and checksum.
 static bool FindPackage(const std::string& answer, const std::string& version, Package& package) {
 #if defined(__i386__)
@@ -106,6 +273,10 @@ static bool FindPackage(const std::string& answer, const std::string& version, P
     BMessage release, assets, asset;
     if (BPrivate::BJson::Parse(answer.c_str(), release) != B_OK || release.GetBool("draft", false)
         || release.GetBool("prerelease", false) || release.FindMessage("assets", &assets) != B_OK) return false;
+    BString body, page;
+    release.FindString("body", &body);
+    sNotes = NotesFromBody(body.String());
+    if (release.FindString("html_url", &page) == B_OK && page.IStartsWith("https://github.com/")) sReleasePage = page.String();
     for (int32 i = 0; assets.FindMessage(std::to_string(i).c_str(), &asset) == B_OK; ++i) {
         BString file, address, digest;
         if (asset.FindString("name", &file) != B_OK || asset.FindString("browser_download_url", &address) != B_OK) continue;
@@ -118,6 +289,12 @@ static bool FindPackage(const std::string& answer, const std::string& version, P
         package.name = file.String();
         package.url = address.String();
         package.hash = digest.ToLower().String();
+        {
+            double size = 0;
+            int64 whole = 0;
+            if (asset.FindInt64("size", &whole) == B_OK) package.size = whole;
+            else if (asset.FindDouble("size", &size) == B_OK) package.size = (int64)size;
+        }
         return true;
     }
     return false;
@@ -539,6 +716,20 @@ public:
         : BApplication(HDESKTOP_UPDATE_HELPER_SIGNATURE), fVersion(version), fRunning(running), fPackage(package) {}
 
     void ReadyToRun() override {
+        if (!sThemes) {
+        const std::string title = "hDesktop Update";
+        std::string detail = "hDesktop " + fVersion;
+        if (!fRunning.empty()) detail += " is ready. You have " + fRunning + ".";
+        else detail += " is ready.";
+        int64 total = fPackage.size;
+        char size[48] = "";
+        if (total > 0) snprintf(size, sizeof(size), " (%.1f MiB)", total / 1048576.0);
+        std::string installs = std::string("Downloads the package for this system") + size + "; the checksum is checked, and it is installed only when you say so.";
+        QuestionWindow* question = new QuestionWindow(title.c_str(), "A newer version of hDesktop is available",
+            detail, sNotes, installs, BMessenger(this), kMsgAnswer);
+        question->Show();
+            return;
+        }
         BString question;
         if (sThemes) {
             question << "Download the icon themes (Nuvola, IcOsX, Gartoon and Kids) from hDesktop's releases on GitHub?\n\n"
