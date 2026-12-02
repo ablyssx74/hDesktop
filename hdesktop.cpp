@@ -151,7 +151,6 @@ class HaikuGlDesktopEngine;
 class HaikuAppDrawerWindow;
 HaikuAppDrawerWindow* gActiveDrawerInstance = nullptr;
 BWindow* gActiveConfigInstance = nullptr;
-std::set<std::string> gFavoritePaths;
 bool gDebugEnabled = false; // Set by -d / --debug on the command line
 
 // Prints only when hdesktop was launched with -d / --debug; a no-op otherwise.
@@ -724,77 +723,8 @@ static bool IsSameDockEntry(const TaskbarItem& a, const TaskbarItem& b) {
 }
 
 #include "shell/shell_apps.h"
+#include "shell/shell_settings.h"
 
-static void SaveAppIcons(BMessage& settings) {
-    BAutolock lock(gDockedLock);
-    for (const auto& icon : gAppIcons) {
-        BMessage entry;
-        entry.AddString("app", icon.first.c_str());
-        entry.AddData("picture", B_RAW_TYPE, icon.second.data.data(), icon.second.data.size(), false);
-        settings.AddMessage("app_icon", &entry);
-    }
-}
-
-static void LoadAppIcons(const BMessage& settings) {
-    {
-        BAutolock lock(gDockedLock);
-        gAppIcons.clear();
-    }
-    BMessage entry;
-    for (int32 i = 0; settings.FindMessage("app_icon", i, &entry) == B_OK; ++i) {
-        const char* app = nullptr;
-        const void* data = nullptr;
-        ssize_t size = 0;
-        if (entry.FindString("app", &app) != B_OK || entry.FindData("picture", B_RAW_TYPE, &data, &size) != B_OK || size <= 0)
-            continue;
-        const uint8* bytes = static_cast<const uint8*>(data);
-        SetAppIcon(app, std::vector<uint8>(bytes, bytes + size));
-    }
-}
-
-static void SaveDockedApps(BMessage& settings) {
-    BAutolock lock(gDockedLock);
-    for (size_t i = 0; i < gDockedApps.size(); ++i) {
-        const DockedApp& app = gDockedApps[i];
-        BMessage entry;
-        entry.AddString("name", app.name.c_str());
-        entry.AddString("path", app.path.c_str());
-        entry.AddString("signature", app.signature.c_str());
-        for (size_t a = 0; a < app.args.size(); ++a) entry.AddString("arg", app.args[a].c_str());
-        entry.AddBool("wine", app.wine);
-        entry.AddString("wine_prefix", app.winePrefix.c_str());
-        entry.AddString("wine_image", app.wineImage.c_str());
-        entry.AddString("wine_cwd", app.wineCwd.c_str());
-        entry.AddString("wine_icon", app.wineIcon.c_str());
-        settings.AddMessage("docked_app", &entry);
-    }
-}
-
-static void LoadDockedApps(const BMessage& settings) {
-    {
-        BAutolock lock(gDockedLock);
-        gDockedApps.clear();
-    }
-    BMessage entry;
-    for (int32 i = 0; settings.FindMessage("docked_app", i, &entry) == B_OK; ++i) {
-        DockedApp app;
-        auto text = [&entry](const char* field) {
-            const char* value = nullptr;
-            return std::string(entry.FindString(field, &value) == B_OK ? value : "");
-        };
-        app.name = text("name");
-        app.path = text("path");
-        app.signature = text("signature");
-        const char* arg = nullptr;
-        for (int32 a = 0; entry.FindString("arg", a, &arg) == B_OK; ++a) app.args.push_back(arg);
-        if (entry.FindBool("wine", &app.wine) != B_OK) app.wine = false;
-        app.winePrefix = text("wine_prefix");
-        app.wineImage = text("wine_image");
-        app.wineCwd = text("wine_cwd");
-        app.wineIcon = text("wine_icon");
-        if (!app.name.empty() && !app.path.empty()) AddDockedApp(app);
-    }
-}
 
 
 struct DesktopIconItem {
@@ -2912,11 +2842,6 @@ static GLuint SharpTrayIconTexture(const entry_ref& appRef) {
 // that gives no picture keeps its still icon. The clock and ProcessController are left out (the dock has its own), and so
 // are the eyes (the dock draws its own). HDESKTOP_STILL_TRAY in the environment turns all of this off.
 
-struct LiveTrayPicture {
-    int32 width;
-    int32 height;
-    std::vector<uint32> pixels;
-};
 
 static BLocker gLiveTrayLock("hdesktop live tray");
 static std::map<std::string, LiveTrayPicture> gLiveTrayPictures;   // under gLiveTrayLock
@@ -2965,63 +2890,6 @@ static bool FindTrayHelper(entry_ref& ref) {
         }
     }
     return false;
-}
-
-// Takes the tray's background color out of a picture: an item that paints it would be a light box on the dock. The pixels
-// of that color become see-through, and the ones next to them (the soft edges of text) lose their share of it.
-static void RemoveTrayBackground(LiveTrayPicture& picture, const int32* backs, int32 backCount) {
-    if (picture.pixels.empty() || (picture.pixels[0] >> 24) != 0xff) return;   // nothing painted behind it
-    const uint32 corner = picture.pixels[0] & 0x00ffffff;
-    const int back[3] = { (int)((corner >> 16) & 0xff), (int)((corner >> 8) & 0xff), (int)(corner & 0xff) };
-    bool isBackground = false;
-    for (int32 i = 0; i < backCount; ++i) {
-        const int32 c = backs[i];
-        if (abs(((c >> 16) & 0xff) - back[0]) <= 4 && abs(((c >> 8) & 0xff) - back[1]) <= 4 && abs((c & 0xff) - back[2]) <= 4)
-            isBackground = true;
-    }
-    if (!isBackground) return;
-
-    const int32 width = picture.width, height = picture.height;
-    std::vector<uint8_t> mask(picture.pixels.size(), 0);
-    for (size_t i = 0; i < picture.pixels.size(); ++i) {
-        const uint32 p = picture.pixels[i];
-        if (abs((int)((p >> 16) & 0xff) - back[0]) <= 3 && abs((int)((p >> 8) & 0xff) - back[1]) <= 3
-            && abs((int)(p & 0xff) - back[2]) <= 3)
-            mask[i] = 1;
-    }
-    std::vector<uint32> result(picture.pixels);
-    for (int32 y = 0; y < height; ++y) {
-        for (int32 x = 0; x < width; ++x) {
-            const size_t index = (size_t)y * width + x;
-            if (mask[index]) { result[index] = 0; continue; }
-            bool atEdge = false;
-            for (int dy = -2; dy <= 2 && !atEdge; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    const int32 nx = x + dx, ny = y + dy;
-                    if (nx >= 0 && ny >= 0 && nx < width && ny < height && mask[(size_t)ny * width + nx]) { atEdge = true; break; }
-                }
-            }
-            if (!atEdge) continue;
-            // "color to alpha": the least opaque color that gives this pixel when laid over the background
-            const uint32 p = picture.pixels[index];
-            const int value[3] = { (int)((p >> 16) & 0xff), (int)((p >> 8) & 0xff), (int)(p & 0xff) };
-            float alpha = 0.0f;
-            for (int c = 0; c < 3; ++c) {
-                float a = 0.0f;
-                if (value[c] > back[c]) a = (value[c] - back[c]) / (float)(255 - back[c]);
-                else if (value[c] < back[c]) a = (back[c] - value[c]) / (float)back[c];
-                alpha = std::max(alpha, a);
-            }
-            if (alpha <= 0.02f) { result[index] = 0; continue; }
-            uint32 out = (uint32)((p >> 24) * alpha + 0.5f) << 24;
-            for (int c = 0; c < 3; ++c) {
-                const int straight = std::max(0, std::min(255, (int)(back[c] + (value[c] - back[c]) / alpha + 0.5f)));
-                out |= (uint32)straight << (16 - 8 * c);
-            }
-            result[index] = out;
-        }
-    }
-    picture.pixels.swap(result);
 }
 
 static void PublishLiveTrayPictures(std::map<std::string, LiveTrayPicture>& pictures) {
@@ -19047,30 +18915,7 @@ void SaveConfiguration() {
             settingsMsg.AddBool("system_tray", showSystemTray);
             settingsMsg.AddBool("auto_raise", dockAlwaysOnTop);
             settingsMsg.AddBool("maximize_to_dock", gKeepMaximizedClear);
-            settingsMsg.AddInt32("theme", gTheme);
-            if (!gUserDecorator.empty()) settingsMsg.AddString("user_decorator", gUserDecorator.c_str());
-            settingsMsg.AddBool("hide_deskbar_default", gHideDeskbar[kThemeDefault]);
-            settingsMsg.AddBool("hide_deskbar_qnx", gHideDeskbar[kThemeQnx]);
-            settingsMsg.AddBool("hide_deskbar_qnx_dark", gHideDeskbar[kThemeQnxDark]);
-            settingsMsg.AddBool("hide_deskbar_xp", gHideDeskbar[kThemeXp]);
-            settingsMsg.AddBool("hide_deskbar_xp_dark", gHideDeskbar[kThemeXpDark]);
-            settingsMsg.AddBool("hide_deskbar_11", gHideDeskbar[kThemeEleven]);
-            settingsMsg.AddBool("hide_deskbar_11_dark", gHideDeskbar[kThemeElevenDark]);
-            for (int t = 0; t < kThemeCount; ++t) settingsMsg.AddInt32("theme_widgets", gThemeWidgets[t]);
-            {
-                BAutolock lock(gDockedLock);
-                if (!gQnxMediaApp.empty()) settingsMsg.AddString("qnx_media_app", gQnxMediaApp.c_str());
-            }
-            if (gQnxDeskbar.location >= 0) {
-                settingsMsg.AddInt32("qnx_deskbar_location", gQnxDeskbar.location);
-                settingsMsg.AddBool("qnx_deskbar_expanded", gQnxDeskbar.expanded);
-                settingsMsg.AddBool("qnx_deskbar_autohide", gQnxDeskbar.autoHide);
-            }
-            {
-                BAutolock lock(gDockedLock);
-                settingsMsg.AddBool("qnx_groups_saved", true);
-                for (const auto& group : gQnxClosedGroups) settingsMsg.AddString("qnx_closed", group.c_str());
-            }
+            ShellSaveThemes(settingsMsg);   // (shell/shell_settings.h: the theme, what each has, the favourites, the docked programs)
             settingsMsg.AddBool("text_overlays", fShowTitleOverlaysHaiku);
             settingsMsg.AddBool("text_overlays_sdl", fShowTitleOverlaysSDL);
             settingsMsg.AddBool("window_thumbnails", fShowWindowThumbnails);
@@ -19138,13 +18983,6 @@ void SaveConfiguration() {
             settingsMsg.AddBool("effect_close_tornado", fEffectCloseTornadoEnabled);
             settingsMsg.AddBool("effect_close_bubbles", fEffectCloseBubblesEnabled);
 
-            // Save favorite paths
-            for (const auto& fav : gFavoritePaths) {
-                settingsMsg.AddString("favorite_path", fav.c_str());
-            }
-
-            SaveDockedApps(settingsMsg);
-            SaveAppIcons(settingsMsg);
 
             ssize_t size = settingsMsg.FlattenedSize();
             char* buffer = new(std::nothrow) char[size];
@@ -19174,39 +19012,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("system_tray", &valBool) == B_OK) showSystemTray = valBool;
                 if (settingsMsg.FindBool("auto_raise", &valBool) == B_OK) dockAlwaysOnTop = valBool;
                 if (settingsMsg.FindBool("maximize_to_dock", &valBool) == B_OK) gKeepMaximizedClear = valBool;
-                if (settingsMsg.FindInt32("theme", &valInt32) == B_OK)
-                    gTheme = IsShellTheme(valInt32) ? valInt32 : kThemeDefault;
-                {
-                    const char* decorator = nullptr;
-                    if (settingsMsg.FindString("user_decorator", &decorator) == B_OK) gUserDecorator = decorator;
-                }
-                if (settingsMsg.FindBool("hide_deskbar_default", &valBool) == B_OK) gHideDeskbar[kThemeDefault] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_qnx", &valBool) == B_OK) gHideDeskbar[kThemeQnx] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_qnx_dark", &valBool) == B_OK) gHideDeskbar[kThemeQnxDark] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_xp", &valBool) == B_OK) gHideDeskbar[kThemeXp] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_xp_dark", &valBool) == B_OK) gHideDeskbar[kThemeXpDark] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_11", &valBool) == B_OK) gHideDeskbar[kThemeEleven] = valBool;
-                if (settingsMsg.FindBool("hide_deskbar_11_dark", &valBool) == B_OK) gHideDeskbar[kThemeElevenDark] = valBool;
-                for (int t = 0; t < kThemeCount; ++t)
-                    gThemeWidgets[t] = settingsMsg.FindInt32("theme_widgets", t, &valInt32) == B_OK ? valInt32 : 0;
-                if (settingsMsg.FindInt32("qnx_deskbar_location", &valInt32) == B_OK) {
-                    gQnxDeskbar.location = valInt32;
-                    gQnxDeskbar.expanded = settingsMsg.GetBool("qnx_deskbar_expanded", false);
-                    gQnxDeskbar.autoHide = settingsMsg.GetBool("qnx_deskbar_autohide", false);
-                }
-                {
-                    const char* mediaApp = nullptr;
-                    if (settingsMsg.FindString("qnx_media_app", &mediaApp) == B_OK) {
-                        BAutolock lock(gDockedLock);
-                        gQnxMediaApp = mediaApp;
-                    }
-                }
-                if (settingsMsg.GetBool("qnx_groups_saved", false)) {
-                    BAutolock lock(gDockedLock);
-                    gQnxClosedGroups.clear();
-                    const char* group = nullptr;
-                    for (int32 g = 0; settingsMsg.FindString("qnx_closed", g, &group) == B_OK; ++g) gQnxClosedGroups.insert(group);
-                }
+                ShellLoadThemes(settingsMsg);
                 if (settingsMsg.FindBool("text_overlays", &valBool) == B_OK) fShowTitleOverlaysHaiku = valBool;
                 fShowTitleOverlaysSDL = false; // SDL (label) mode retired; ignore any saved value
                 if (settingsMsg.FindBool("window_thumbnails", &valBool) == B_OK) fShowWindowThumbnails = valBool;
@@ -19302,17 +19108,6 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("effect_close_tornado", &valBool) == B_OK) fEffectCloseTornadoEnabled = valBool;
                 if (settingsMsg.FindBool("effect_close_bubbles", &valBool) == B_OK) fEffectCloseBubblesEnabled = valBool;
 
-                LoadDockedApps(settingsMsg);
-                LoadAppIcons(settingsMsg);
-
-                // Load favorite paths
-                const char* favPath;
-                int32 i = 0;
-                gFavoritePaths.clear();
-                while (settingsMsg.FindString("favorite_path", i, &favPath) == B_OK) {
-                    gFavoritePaths.insert(PreferredProgram(favPath));
-                    i++;
-                }
             }
         }
     }

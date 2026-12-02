@@ -863,7 +863,7 @@ protected:
         BBitmap* behind = nullptr;
         if (!seeThrough) BScreen(B_MAIN_SCREEN_ID).GetBitmap(&behind, false, &frame);
         // (a window like any other, so that it can be typed into)
-        BWindow* window = new BWindow(frame, "hDesktop start menu", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
+        BWindow* window = new BWindow(frame, SHELL_NAME " start menu", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
             B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_MINIMIZABLE | B_WILL_ACCEPT_FIRST_CLICK
                 | (seeThrough ? hdTransparentPopupFlag() : 0u));
         window->AddChild(new ElevenStartView(frame.OffsetToCopy(B_ORIGIN), BMessenger(this), behind, seeThrough));

@@ -6,6 +6,15 @@
 #include <Rect.h>
 #include <SupportDefs.h>
 
+// What the program that has the themes is called, and where its program file is (the names of the windows, the menus' own entry
+// for its settings): the program defines them before it includes these headers.
+#ifndef SHELL_NAME
+#define SHELL_NAME "hDesktop"
+#endif
+#ifndef SHELL_APP_PATH
+#define SHELL_APP_PATH "/boot/system/apps/hdesktop"
+#endif
+
 #include <algorithm>
 #include <set>
 #include <string>
@@ -14,6 +23,7 @@
 enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
     kThemeCount = 7 };
 int32 gTheme = kThemeDefault;
+std::set<std::string> gFavoritePaths;   // the Start menus' favourites (program paths)
 static std::string gUserDecorator;     // the window decorator in use before a theme brought its own (see SwitchWindowDecorator)
 static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme == kThemeQnxDark; }
 static inline bool IsXpTheme(int32 theme) { return theme == kThemeXp || theme == kThemeXpDark; }

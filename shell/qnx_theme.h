@@ -10,6 +10,9 @@
 // Hidden, the Deskbar still leaves a window one pixel in size in its corner, a white dot: while it is to be hidden that goes
 // off the screen. (It comes back to the corner by itself if the Deskbar shows itself, and is put off the screen again.)
 static void QnxKeepDeskbarOutOfSight() {
+#ifdef SHELL_HOST_HIDES_DESKBAR
+    return;      // (the host hides its own Deskbar window: nothing moves it back)
+#endif
     BMessenger bar("application/x-vnd.Be-TSKB");
     // (its window's own frame: BDeskbar::Frame() tells where its bar is, not how small the window has become)
     BMessage ask(B_GET_PROPERTY), answer;
@@ -1396,7 +1399,7 @@ public:
     void DetachedFromWindow() override { CloseAfter(0); }
 
     static BWindow* NewWindow(BRect frame) {
-        return new BWindow(frame, "hDesktop menu", B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
+        return new BWindow(frame, SHELL_NAME " menu", B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
             B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES);
     }
 
@@ -1904,7 +1907,7 @@ protected:
         left = std::max(display.left + 2, std::min(left, display.right - wide - 2));
         fTitleFrame.Set(left, bar.top - high - 4, left + wide - 1, bar.top - 5);
         BWindow* window = MenuRoot::NewWindow(fTitleFrame);
-        window->SetTitle("hDesktop titles");
+        window->SetTitle(SHELL_NAME " titles");
         window->AddChild(new TitleListView(fTitleFrame.OffsetToCopy(B_ORIGIN), rows, icon));
         gTitleList = BMessenger(window);
         window->Show();
@@ -2014,7 +2017,7 @@ protected:
         about.icon = fIcons.OfFile(about.program);
         entries.push_back(about);
         MenuEntry settings;
-        settings.label = "hDesktop settings" B_UTF8_ELLIPSIS;
+        settings.label = SHELL_NAME " settings" B_UTF8_ELLIPSIS;
         settings.command = 'qxcf';
         settings.icon = LaunchIcon();
         entries.push_back(settings);
@@ -2067,6 +2070,9 @@ static void QnxSetDeskbarAutoHide(BDeskbar& deskbar, bool hide) {
 // "Hide the Deskbar": it goes to the top left corner and hides; how it was is kept (in the settings too, for a start after
 // hDesktop went away without putting it back) and given back when the choice is off, and when hDesktop quits.
 static bool QnxMoveDeskbarAway() {
+#ifdef SHELL_HOST_HIDES_DESKBAR
+    return ShellHostHideDeskbar(true);
+#endif
     BDeskbar deskbar;
     if (!deskbar.IsRunning()) return false;
     if (gQnxDeskbar.location < 0) {
@@ -2082,6 +2088,13 @@ static bool QnxMoveDeskbarAway() {
 }
 
 static void QnxPutDeskbarBack() {
+#ifdef SHELL_HOST_HIDES_DESKBAR
+    if (gQnxDeskbar.location < 0) {
+        ShellHostHideDeskbar(false);
+        return;
+    }
+    // (a Deskbar that an older run moved to the corner is put back the old way, below)
+#endif
     if (gQnxDeskbar.location < 0) return;
     BDeskbar deskbar;
     if (!deskbar.IsRunning()) return;
@@ -2119,12 +2132,12 @@ static void QnxThemeStart() {
     const BRect bar(screen.left, screen.bottom - qnx::kBarHeight + 1, screen.right, screen.bottom);
     if (IsQnxTheme(gTheme)) {
         const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);
-        qnx::gShelf = new qnx::EdgeWindow(shelf, "hDesktop shelf");
+        qnx::gShelf = new qnx::EdgeWindow(shelf, SHELL_NAME " shelf");
         qnx::gShelf->AddChild(new qnx::ShelfView(shelf.OffsetToCopy(B_ORIGIN)));
         qnx::gShelf->AddCommonFilter(new BMessageFilter('tgDb', qnx::ThemeWorkspacesRemoveFilter));
         qnx::gShelf->Show();
     }
-    qnx::gTaskbar = new qnx::EdgeWindow(bar, "hDesktop taskbar");
+    qnx::gTaskbar = new qnx::EdgeWindow(bar, SHELL_NAME " taskbar");
     if (xp) qnx::gTaskbar->AddChild(qnx::NewXpTaskbar(bar.OffsetToCopy(B_ORIGIN)));
     else if (eleven) qnx::gTaskbar->AddChild(qnx::NewElevenTaskbar(bar.OffsetToCopy(B_ORIGIN)));
     else qnx::gTaskbar->AddChild(new qnx::TaskbarView(bar.OffsetToCopy(B_ORIGIN)));

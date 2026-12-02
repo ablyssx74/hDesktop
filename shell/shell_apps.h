@@ -351,4 +351,76 @@ static void ForEachProgram(Add add) {
 	    }
 }
 
+// Kept in the settings message of the program that has them (hDesktop's, SnakeTracker's).
+static void SaveAppIcons(BMessage& settings) {
+    BAutolock lock(gDockedLock);
+    for (const auto& icon : gAppIcons) {
+        BMessage entry;
+        entry.AddString("app", icon.first.c_str());
+        entry.AddData("picture", B_RAW_TYPE, icon.second.data.data(), icon.second.data.size(), false);
+        settings.AddMessage("app_icon", &entry);
+    }
+}
+
+static void LoadAppIcons(const BMessage& settings) {
+    {
+        BAutolock lock(gDockedLock);
+        gAppIcons.clear();
+    }
+    BMessage entry;
+    for (int32 i = 0; settings.FindMessage("app_icon", i, &entry) == B_OK; ++i) {
+        const char* app = nullptr;
+        const void* data = nullptr;
+        ssize_t size = 0;
+        if (entry.FindString("app", &app) != B_OK || entry.FindData("picture", B_RAW_TYPE, &data, &size) != B_OK || size <= 0)
+            continue;
+        const uint8* bytes = static_cast<const uint8*>(data);
+        SetAppIcon(app, std::vector<uint8>(bytes, bytes + size));
+    }
+}
+
+static void SaveDockedApps(BMessage& settings) {
+    BAutolock lock(gDockedLock);
+    for (size_t i = 0; i < gDockedApps.size(); ++i) {
+        const DockedApp& app = gDockedApps[i];
+        BMessage entry;
+        entry.AddString("name", app.name.c_str());
+        entry.AddString("path", app.path.c_str());
+        entry.AddString("signature", app.signature.c_str());
+        for (size_t a = 0; a < app.args.size(); ++a) entry.AddString("arg", app.args[a].c_str());
+        entry.AddBool("wine", app.wine);
+        entry.AddString("wine_prefix", app.winePrefix.c_str());
+        entry.AddString("wine_image", app.wineImage.c_str());
+        entry.AddString("wine_cwd", app.wineCwd.c_str());
+        entry.AddString("wine_icon", app.wineIcon.c_str());
+        settings.AddMessage("docked_app", &entry);
+    }
+}
+
+static void LoadDockedApps(const BMessage& settings) {
+    {
+        BAutolock lock(gDockedLock);
+        gDockedApps.clear();
+    }
+    BMessage entry;
+    for (int32 i = 0; settings.FindMessage("docked_app", i, &entry) == B_OK; ++i) {
+        DockedApp app;
+        auto text = [&entry](const char* field) {
+            const char* value = nullptr;
+            return std::string(entry.FindString(field, &value) == B_OK ? value : "");
+        };
+        app.name = text("name");
+        app.path = text("path");
+        app.signature = text("signature");
+        const char* arg = nullptr;
+        for (int32 a = 0; entry.FindString("arg", a, &arg) == B_OK; ++a) app.args.push_back(arg);
+        if (entry.FindBool("wine", &app.wine) != B_OK) app.wine = false;
+        app.winePrefix = text("wine_prefix");
+        app.wineImage = text("wine_image");
+        app.wineCwd = text("wine_cwd");
+        app.wineIcon = text("wine_icon");
+        if (!app.name.empty() && !app.path.empty()) AddDockedApp(app);
+    }
+}
+
 #endif

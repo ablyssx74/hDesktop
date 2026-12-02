@@ -9,11 +9,20 @@
 #include <Messenger.h>
 #include <Screen.h>
 
+#include <algorithm>
 #include <map>
+#include <stdlib.h>
 #include <string>
 #include <vector>
 
 #include "tray_helper.h"
+
+// A tray item's picture: B_RGBA32 rows (the pixels as 0xAARRGGBB), width x height.
+struct LiveTrayPicture {
+    int32 width;
+    int32 height;
+    std::vector<uint32> pixels;
+};
 
 static const char* const kDeskbarClockViewName = "_deskbar_tv_";
 static const int32 kDeskbarClockItemId = -2;
@@ -308,6 +317,63 @@ static void BringClockCalendar(float x, float y, bigtime_t wait) {
             return;
         }
     }
+}
+
+// Takes the tray's background color out of a picture: an item that paints it would be a light box on the dock. The pixels
+// of that color become see-through, and the ones next to them (the soft edges of text) lose their share of it.
+static void RemoveTrayBackground(LiveTrayPicture& picture, const int32* backs, int32 backCount) {
+    if (picture.pixels.empty() || (picture.pixels[0] >> 24) != 0xff) return;   // nothing painted behind it
+    const uint32 corner = picture.pixels[0] & 0x00ffffff;
+    const int back[3] = { (int)((corner >> 16) & 0xff), (int)((corner >> 8) & 0xff), (int)(corner & 0xff) };
+    bool isBackground = false;
+    for (int32 i = 0; i < backCount; ++i) {
+        const int32 c = backs[i];
+        if (abs(((c >> 16) & 0xff) - back[0]) <= 4 && abs(((c >> 8) & 0xff) - back[1]) <= 4 && abs((c & 0xff) - back[2]) <= 4)
+            isBackground = true;
+    }
+    if (!isBackground) return;
+
+    const int32 width = picture.width, height = picture.height;
+    std::vector<uint8_t> mask(picture.pixels.size(), 0);
+    for (size_t i = 0; i < picture.pixels.size(); ++i) {
+        const uint32 p = picture.pixels[i];
+        if (abs((int)((p >> 16) & 0xff) - back[0]) <= 3 && abs((int)((p >> 8) & 0xff) - back[1]) <= 3
+            && abs((int)(p & 0xff) - back[2]) <= 3)
+            mask[i] = 1;
+    }
+    std::vector<uint32> result(picture.pixels);
+    for (int32 y = 0; y < height; ++y) {
+        for (int32 x = 0; x < width; ++x) {
+            const size_t index = (size_t)y * width + x;
+            if (mask[index]) { result[index] = 0; continue; }
+            bool atEdge = false;
+            for (int dy = -2; dy <= 2 && !atEdge; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int32 nx = x + dx, ny = y + dy;
+                    if (nx >= 0 && ny >= 0 && nx < width && ny < height && mask[(size_t)ny * width + nx]) { atEdge = true; break; }
+                }
+            }
+            if (!atEdge) continue;
+            // "color to alpha": the least opaque color that gives this pixel when laid over the background
+            const uint32 p = picture.pixels[index];
+            const int value[3] = { (int)((p >> 16) & 0xff), (int)((p >> 8) & 0xff), (int)(p & 0xff) };
+            float alpha = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                float a = 0.0f;
+                if (value[c] > back[c]) a = (value[c] - back[c]) / (float)(255 - back[c]);
+                else if (value[c] < back[c]) a = (back[c] - value[c]) / (float)back[c];
+                alpha = std::max(alpha, a);
+            }
+            if (alpha <= 0.02f) { result[index] = 0; continue; }
+            uint32 out = (uint32)((p >> 24) * alpha + 0.5f) << 24;
+            for (int c = 0; c < 3; ++c) {
+                const int straight = std::max(0, std::min(255, (int)(back[c] + (value[c] - back[c]) / alpha + 0.5f)));
+                out |= (uint32)straight << (16 - 8 * c);
+            }
+            result[index] = out;
+        }
+    }
+    picture.pixels.swap(result);
 }
 
 #endif

@@ -584,7 +584,7 @@ private:
             right(folders[i].c_str(), "/boot/home/" + folders[i], "", false);
         right("Control Panel", "/boot/system/data/deskbar/menu/Preferences", "", true);
         right("Printers", "/boot/system/preferences/Printers", "", false);
-        right("hDesktop Settings", "", "/boot/system/apps/hdesktop", false, 'qxcf');
+        right(SHELL_NAME " Settings", "", SHELL_APP_PATH, false, 'qxcf');
         right("Help and Support", "/boot/system/documentation/userguide/en/contents.html", "", true);
         right("Search", "/boot/system/apps/TextSearch", "", false);
         right("Run" B_UTF8_ELLIPSIS, "/boot/system/apps/Terminal", "", false);
@@ -733,7 +733,7 @@ protected:
         const float top = std::max(screen.top, bar.top - height);
         const BRect frame(bar.left, top, bar.left + kXpMenuWidth - 1, bar.top - 1);
         BWindow* window = MenuRoot::NewWindow(frame);
-        window->SetTitle("hDesktop start menu");
+        window->SetTitle(SHELL_NAME " start menu");
         window->AddChild(new XpStartView(frame.OffsetToCopy(B_ORIGIN), BMessenger(this)));
         gXpStart = BMessenger(window);
         window->Show();
