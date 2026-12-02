@@ -17616,8 +17616,8 @@ static int32 BackgroundUpdateChecker(void* data) {
 
     parseVersion(remoteVersionStr.String(), remMajor, remMinor, remRevision);
 
-    int32 currentFlattened = (curMajor * 10000) + (curMinor * 100) + curRevision;
-    int32 remoteFlattened  = (remMajor * 10000) + (remMinor * 100) + remRevision;
+    int32 currentFlattened = (curMajor * 1000000) + (curMinor * 1000) + curRevision;
+    int32 remoteFlattened  = (remMajor * 1000000) + (remMinor * 1000) + remRevision;
 
     DebugLog("[hdesktop update] parsed local %d.%d.%d (%d) vs remote %d.%d.%d (%d)\n",
         (int)curMajor, (int)curMinor, (int)curRevision, (int)currentFlattened,

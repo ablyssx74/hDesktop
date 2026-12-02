@@ -11734,7 +11734,7 @@ static int FlattenVersion(const char* s) {
         while (*d && !isdigit(static_cast<unsigned char>(*d))) ++d;
         sscanf(d, "%d.%d.%d", &a, &b, &c);
     }
-    return a * 10000 + b * 100 + c;
+    return a * 1000000 + b * 1000 + c;
 }
 
 // Desktop notification (BNotification's equivalent). `done` is told whether a
