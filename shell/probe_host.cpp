@@ -1,0 +1,94 @@
+// Compiled alone (g++ -fsyntax-only), this lists what a host still has to give the theme headers: see shell_host.h.
+#include <Alert.h>
+#include <strings.h>
+#include <unistd.h>
+#include <Region.h>
+#include <functional>
+#include <algorithm>
+#include <AppKit.h>
+#include <AppMisc.h>
+#include <AppServerLink.h>
+#include <atomic> // gDirectCaptureVerified and friends -- see their own comment
+#include <Autolock.h>
+#include <Bitmap.h>
+#include <Button.h>
+#include <CheckBox.h>
+#include <ControlLook.h>
+#include <cmath>
+#include <csetjmp> // sigsetjmp/siglongjmp -- SetupDirectCaptureIfNeeded()'s SIGSEGV/SIGBUS safety net
+#include <cstdint> // uintptr_t -- FastFramebufferCopy()'s own alignment check
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <image.h>
+#include <FilePanel.h>
+#include <set>
+#include <cstdlib>
+#include <cstdarg>
+#include <cstring>
+#include <ctime>
+#include <curl/curl.h>
+#include <DirectWindow.h> // BDirectWindow -- see SetupDirectCaptureIfNeeded()
+#include <Deskbar.h>
+#include <Directory.h>
+#include <SymLink.h>
+#include <Entry.h>
+#include <File.h>
+#include <AppFileInfo.h>
+#include <FindDirectory.h>
+#include <KernelExport.h>
+#include <Font.h>
+#include <fs_attr.h>
+#include <GL/gl.h>
+#include <GL/glu.h>
+#include <DecoratorPrivate.h>
+#include <memory>
+#include <pwd.h>
+#include <GradientLinear.h>
+#include <IconUtils.h>
+#include <InterfaceDefs.h>
+#include <InterfaceKit.h>
+#include <iostream>
+#include <Locker.h>
+#include <map>
+#include <MediaNode.h>
+#include <MediaRoster.h>
+#include <MessageRunner.h>
+#include <MenuItem.h>
+#include <Message.h>
+#include <MessageFilter.h>
+#include <Mime.h> // create_app_meta_mime() -- the tray helper
+#include <Messenger.h>
+#include <MenuField.h>
+#include <Node.h>
+#include <NodeInfo.h>
+#include <NodeMonitor.h>
+#include <Notification.h>
+#include <OS.h>
+#include <ParameterWeb.h>
+#include <Path.h>
+#include <Picture.h> // BPicture -- TitleListPreviewView's own round-rect clip
+#include <PopUpMenu.h>
+#include <Rect.h>
+#include <Roster.h>
+#include <Screen.h>
+#include <ScrollView.h>
+#include <signal.h> // sigaction/raise -- SetupDirectCaptureIfNeeded()'s SIGSEGV/SIGBUS safety net
+#include <SDL2/SDL.h>
+#include <SDL2/SDL_opengl.h>
+#include <SDL2/SDL_syswm.h>
+#include <dlfcn.h>
+#include <set>
+#include <Shape.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+#include "shell/shell_types.h"
+#include "shell/shell_apps.h"
+#include "shell/shell_windows.h"
+#include "shell/shell_icons.h"
+#include "shell/shell_media.h"
+#include "shell/shell_widgets.h"
+#include "shell/qnx_theme.h"
+#include "shell/xp_theme.h"
+#include "shell/eleven_theme.h"

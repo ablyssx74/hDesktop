@@ -167,61 +167,7 @@ static void DebugLog(const char* fmt, ...) {
 bool autoHideEnabled = false;
 bool showSystemTray = true;
 bool dockAlwaysOnTop = false;      // (a first start on a composited desktop turns it on, see main())
-// Config > Themes: the dock (the default), or the desktop of QNX Neutrino in its place (qnx_theme.h)
-enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
-    kThemeCount = 7 };
-int32 gTheme = kThemeDefault;
-static std::string gUserDecorator;     // the window decorator in use before a theme brought its own (see SwitchWindowDecorator)
-static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme == kThemeQnxDark; }
-static inline bool IsXpTheme(int32 theme) { return theme == kThemeXp || theme == kThemeXpDark; }
-// a theme with a desktop of its own, in place of the dock
-static inline bool IsElevenTheme(int32 theme) { return theme == kThemeEleven || theme == kThemeElevenDark; }
-static inline bool IsShellTheme(int32 theme) { return IsQnxTheme(theme) || IsXpTheme(theme) || IsElevenTheme(theme); }
-const float kQnxShelfWidth = 150.0f, kQnxBarHeight = 28.0f, kXpBarHeight = 30.0f,
-    kElevenBarHeight = 48.0f;
-struct QnxDeskbarState { int32 location = -1; bool expanded = false, autoHide = false; };
-static QnxDeskbarState gQnxDeskbar;     // how the Deskbar was before it was hidden (location -1: it is where it was)
-bool gHideDeskbar[kThemeCount] = { false, true, true, true, true, true, true };
-// the widgets on the XP style and 11 style taskbars, chosen for each theme (Config > Themes)
-enum { kWidgetCpu = 1, kWidgetEyes = 2, kWidgetWorkspaces = 4, kWidgetAppCpu = 8, kWidgetTitles = 16, kWidgetCount = 5 };
-// The CPU indicator and the workspace switcher are the system's own, as in the dock's tray (ProcessController and
-// Workspaces), unless the theme's drop-down says "hDesktop style" (these bits, kept with the widgets').
-enum { kWidgetCpuOwn = 32, kWidgetWorkspacesOwn = 64 };
-// The XP style and 11 style themes' two wallpaper choices, also kept with them: the taskbar's background is the wallpaper
-// behind it, and the selector (the lit rows and the program in front) takes the wallpaper's colour. Both are on unless
-// switched off, so these bits mean "off".
-enum { kThemeBarPlain = 512, kThemeSelectorPlain = 1024 };
-// Where a widget's checkbox goes in the Themes tab for a theme (its left and the label's line); false: not for that theme.
-static bool ThemeWidgetPlace(int32 theme, int widget, float& x, float& line) {
-    static const int qnx[] = { 1, 3, 4 }, taskbar[] = { 0, 1, 2, 3, 4 };
-    const bool isQnx = theme == 1 || theme == 2;       // (kThemeQnx and its dark one)
-    if (theme <= 0) return false;
-    const int count = isQnx ? 3 : 5;
-    for (int place = 0; place < count; ++place) {
-        if ((isQnx ? qnx : taskbar)[place] != widget) continue;
-        if (isQnx) {                                                 // (their CD Player row comes first)
-            x = place % 2 == 0 ? 145.0f : 342.0f;
-            line = 95.0f + (place / 2) * 24.0f;
-        } else if (widget == 0 || widget == 2) {                     // a row each, with a drop-down beside them
-            x = 145.0f;
-            line = widget == 0 ? 63.0f : 95.0f;
-        } else {
-            x = widget == 3 ? 342.0f : 145.0f;
-            line = widget == 4 ? 151.0f : 127.0f;
-        }
-        return true;
-    }
-    return false;
-}
-int32 gThemeWidgets[kThemeCount] = {};  // "Hide the Deskbar", chosen for each theme
-// someone new to hDesktop starts with its own CPU graph in every theme
-static const bool gThemeWidgetDefaults = (std::fill(gThemeWidgets, gThemeWidgets + kThemeCount, kWidgetCpuOwn), true);
-static std::set<std::string> gQnxClosedGroups = { "Demos" };   // the shelf's closed groups (guarded by gDockedLock)
-static std::string gQnxMediaApp;   // the signature of the CD Player's program as chosen, or empty (guarded by gDockedLock)
-// Whether the theme in use is an XP style or 11 style one with this wallpaper choice on (not switched `off`).
-static inline bool TaskbarThemeHas(int32 off) {
-    return (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) && (gThemeWidgets[gTheme] & off) == 0;
-}
+#include "shell/shell_types.h"
 bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
 // Title overlays: Haiku mode (the popup window list -- see
 // TitleListPreviewWindow's own comment for what it replaced and why) is the
@@ -779,102 +725,7 @@ static bool IsSameDockEntry(const TaskbarItem& a, const TaskbarItem& b) {
     return a.isGroup && b.isGroup && a.signature == b.signature;
 }
 
-// =========================================================================
-// APPS DOCKED TO HDESKTOP
-// =========================================================================
-// An app the user docked keeps its icon in the dock while it is not running, dimmed, and a click on it starts it again, the
-// way it was started when it was docked.
-static std::string LowerCase(std::string text) {
-    for (size_t i = 0; i < text.size(); ++i) text[i] = static_cast<char>(tolower(static_cast<unsigned char>(text[i])));
-    return text;
-}
-
-// Summit with the GPU: the summit_gpu package's "Summit GPU" starts the same browser with what its GPU drawing needs, and
-// the running program is just Summit to the system, so a docked Summit would start without it. While that package is
-// installed, "Summit GPU" stands in for Summit wherever hDesktop lists or starts programs.
-static const char* const kSummitPath = "/boot/system/apps/Summit";
-static const char* const kSummitGpuPath = "/boot/system/apps/Summit GPU";
-static const char* const kSummitGpuName = "Summit GPU";
-static const char* const kSummitSignature = "application/x-vnd.Kunanyi-Summit";
-
-static bool IsReplacedProgram(const std::string& path) {
-    BEntry entry(path.c_str(), true);        // (a link, as in the Deskbar menu, stands for its program)
-    BPath at;
-    return entry.InitCheck() == B_OK && entry.GetPath(&at) == B_OK && strcmp(at.Path(), kSummitPath) == 0
-        && BEntry(kSummitGpuPath).Exists();
-}
-
-static std::string PreferredProgram(const std::string& path) {
-    return IsReplacedProgram(path) ? std::string(kSummitGpuPath) : path;
-}
-
-struct DockedApp {
-    std::string name;                  // in the menu, and the icon's title
-    std::string path;                  // a native program's file; for a Windows program, the Wine that ran it
-    std::string signature;             // native programs only
-    std::vector<std::string> args;     // the arguments after the program
-    bool wine = false;
-    std::string winePrefix;            // WINEPREFIX (empty: the default one)
-    std::string wineImage;             // the program, as Windows names it
-    std::string wineCwd;               // its folder, as Windows names it
-    std::string wineIcon;              // our copy of its icon
-    team_id placeholderId = -1;        // (not saved) the id of its entry while it is not running
-
-    std::string Key() const {
-        if (wine) return "wine:" + winePrefix + "|" + LowerCase(wineImage);
-        return signature.empty() ? "path:" + path : "sig:" + signature;
-    }
-};
-
-static std::vector<DockedApp> gDockedApps;
-static int32 gDockedChanges = 0;   // goes up when an app is docked or removed (the QNX side bar reads them again)
-
-// A docked app's name as it is shown.
-static std::string DockedLabel(const DockedApp& app) {
-    return !app.wine && IsReplacedProgram(app.path) ? std::string(kSummitGpuName) : app.name;
-}
-static BLocker gDockedLock("hDesktop docked apps");
-
-static void AddDockedApp(DockedApp app) {
-    static int32 sSerial = 0;
-    BAutolock lock(gDockedLock);
-    for (size_t i = 0; i < gDockedApps.size(); ++i)
-        if (gDockedApps[i].Key() == app.Key()) return;
-    app.placeholderId = static_cast<team_id>(-(100 + sSerial++));
-    gDockedApps.push_back(app);
-}
-
-// The icons the user gave apps (a dock icon's "Edit Icon"): the picture itself, kept in the settings file under the app's
-// name there (DockedApp::Key(), as for a docked app). The stamp tells the dock that an icon it holds is out of date.
-struct CustomAppIcon {
-    std::vector<uint8> data;    // an HVIF icon, or an image file the translators know
-    uint32 stamp = 0;           // (not saved)
-};
-static std::map<std::string, CustomAppIcon> gAppIcons;     // guarded by gDockedLock
-
-static void SetAppIcon(const std::string& key, const std::vector<uint8>& data) {
-    static uint32 sStamp = 0;
-    BAutolock lock(gDockedLock);
-    if (data.empty()) {
-        gAppIcons.erase(key);
-        return;
-    }
-    CustomAppIcon& icon = gAppIcons[key];
-    icon.data = data;
-    icon.stamp = ++sStamp;
-}
-
-static uint32 AppIconStamp(const std::string& key) {
-    BAutolock lock(gDockedLock);
-    const auto found = gAppIcons.find(key);
-    return found == gAppIcons.end() ? 0 : found->second.stamp;
-}
-
-static std::vector<uint8> AppIconData(const std::string& key) {
-    BAutolock lock(gDockedLock);
-    const auto found = gAppIcons.find(key);
-    return found == gAppIcons.end() ? std::vector<uint8>() : found->second.data;
-}
+#include "shell/shell_apps.h"
 
 static void SaveAppIcons(BMessage& settings) {
     BAutolock lock(gDockedLock);
@@ -947,170 +798,6 @@ static void LoadDockedApps(const BMessage& settings) {
     }
 }
 
-// The path of a program that stays the same when its package is updated: a team can be known by the place inside the mounted
-// package (/packages/<name>-<version>/.self/..., as when a program in a folder of its own, LMMS for one, is started through
-// a link in bin), which names the version.
-static std::string StableAppPath(const std::string& path) {
-    const size_t self = path.find("/.self/");
-    if (self == std::string::npos) return path;
-    const std::string rest = path.substr(self + 7);
-    const char* const bases[2] = { "/boot/system/", "/boot/home/config/" };
-    const int first = path.compare(0, 11, "/boot/home/") == 0 ? 1 : 0;
-    for (int i = 0; i < 2; ++i) {
-        const std::string candidate = bases[(first + i) % 2] + rest;
-        if (BEntry(candidate.c_str()).Exists()) return candidate;
-    }
-    return path;
-}
-
-// What a Windows program's team runs: Wine (winewayland) writes it as ~/config/cache/wine-icons/<team>.launch, since the
-// command line the system keeps for a team is cut off long before it says which program that is.
-static bool ReadWineLaunch(team_id team, DockedApp& app) {
-    BPath path;
-    if (find_directory(B_USER_CACHE_DIRECTORY, &path) != B_OK) return false;
-    char name[64];
-    snprintf(name, sizeof(name), "wine-icons/%d.launch", static_cast<int>(team));
-    if (path.Append(name) != B_OK) return false;
-    struct stat written;
-    team_info info;
-    if (stat(path.Path(), &written) != 0 || get_team_info(team, &info) != B_OK) return false;
-    // (one left by an earlier team that had this number does not count)
-    const time_t booted = real_time_clock() - static_cast<time_t>(system_time() / 1000000);
-    if (written.st_mtime + 2 < booted + static_cast<time_t>(info.start_time / 1000000)) return false;
-    std::ifstream in(path.Path());
-    std::string line, image, prefix, cwd, command;
-    while (std::getline(in, line)) {
-        const size_t tab = line.find('\t');
-        if (tab == std::string::npos) continue;
-        const std::string key = line.substr(0, tab), value = line.substr(tab + 1);
-        if (key == "image") image = value;
-        else if (key == "prefix") prefix = value;
-        else if (key == "cwd") cwd = value;
-        else if (key == "command") command = value;
-    }
-    if (image.empty()) return false;
-
-    // the arguments: the command line without its first word, split by Windows' rules
-    std::vector<std::string> words;
-    std::string word;
-    bool quoted = false, started = false;
-    for (size_t i = 0; i < command.size(); ++i) {
-        const char c = command[i];
-        if (c == '\\') {
-            size_t slashes = 1;
-            while (i + slashes < command.size() && command[i + slashes] == '\\') slashes++;
-            if (i + slashes < command.size() && command[i + slashes] == '"') {
-                word.append(slashes / 2, '\\');
-                if (slashes % 2 != 0) { word += '"'; i += slashes; }
-                else i += slashes - 1;
-            } else {
-                word.append(slashes, '\\');
-                i += slashes - 1;
-            }
-            started = true;
-        } else if (c == '"') {
-            quoted = !quoted;
-            started = true;
-        } else if ((c == ' ' || c == '\t') && !quoted) {
-            if (started) words.push_back(word);
-            word.clear();
-            started = false;
-        } else {
-            word += c;
-            started = true;
-        }
-    }
-    if (started) words.push_back(word);
-    if (!words.empty()) words.erase(words.begin());
-
-    // Steam's windows belong to its web helper: it is Steam that is started
-    const std::string lower = LowerCase(image);
-    const size_t helper = lower.rfind("\\steamwebhelper.exe");
-    const size_t cef = lower.find("\\bin\\cef\\");
-    if (helper != std::string::npos && cef != std::string::npos) {
-        cwd = image.substr(0, cef);
-        image = cwd + "\\steam.exe";
-        words.clear();
-    }
-
-    app.wine = true;
-    app.wineImage = image;
-    app.winePrefix = prefix;
-    app.wineCwd = cwd;
-    app.args = words;
-    const size_t slash = image.find_last_of("\\/");
-    app.name = slash == std::string::npos ? image : image.substr(slash + 1);
-    if (app.name.size() > 4 && LowerCase(app.name.substr(app.name.size() - 4)) == ".exe")
-        app.name.resize(app.name.size() - 4);
-    if (!app.name.empty() && app.name == LowerCase(app.name))
-        app.name[0] = static_cast<char>(toupper(static_cast<unsigned char>(app.name[0])));
-    return true;
-}
-
-// Starts a docked app the way it was docked.
-static void LaunchDockedApp(const DockedApp& app) {
-    status_t result = B_ENTRY_NOT_FOUND;
-    if (app.wine) {
-        // the Wine that ran it, if it is still there
-        const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string("/boot/system/bin/wine");
-        std::vector<std::string> words;
-        words.push_back(loader);
-        words.push_back("start");
-        if (!app.wineCwd.empty()) {
-            words.push_back("/d");
-            words.push_back(app.wineCwd);
-        }
-        words.push_back(app.wineImage);
-        words.insert(words.end(), app.args.begin(), app.args.end());
-        std::vector<std::string> variables;
-        for (char** variable = environ; *variable != nullptr; ++variable)
-            if (strncmp(*variable, "WINEPREFIX=", 11) != 0) variables.push_back(*variable);
-        if (!app.winePrefix.empty()) variables.push_back("WINEPREFIX=" + app.winePrefix);
-        std::vector<const char*> argv, envp;
-        for (size_t i = 0; i < words.size(); ++i) argv.push_back(words[i].c_str());
-        argv.push_back(nullptr);
-        for (size_t i = 0; i < variables.size(); ++i) envp.push_back(variables[i].c_str());
-        envp.push_back(nullptr);
-        const thread_id thread = load_image(static_cast<int32>(words.size()), argv.data(), envp.data());
-        result = thread >= 0 ? resume_thread(thread) : static_cast<status_t>(thread);
-    } else {
-        std::vector<const char*> argv;
-        for (size_t i = 0; i < app.args.size(); ++i) argv.push_back(app.args[i].c_str());
-        const std::string path = PreferredProgram(app.path);
-        // (a running Summit is only brought forward: its stand-in would start another)
-        if (path != app.path && argv.empty()) {
-            const team_id running = be_roster->TeamFor(kSummitSignature);
-            if (running >= 0 && be_roster->ActivateApp(running) == B_OK) return;
-        }
-        entry_ref ref;
-        BEntry entry(path.c_str(), true);
-        if (entry.Exists() && entry.GetRef(&ref) == B_OK) {
-            result = argv.empty() ? be_roster->Launch(&ref)
-                : be_roster->Launch(&ref, static_cast<int>(argv.size()), argv.data());
-        } else if (!app.signature.empty()) {
-            // (moved since it was docked: the system may know where it is now)
-            result = argv.empty() ? be_roster->Launch(app.signature.c_str())
-                : be_roster->Launch(app.signature.c_str(), static_cast<int>(argv.size()), argv.data());
-        }
-        if (result == B_ALREADY_RUNNING) result = B_OK;
-    }
-    if (result != B_OK) {
-        BString text;
-        text.SetToFormat("\"%s\" could not be started: %s", app.name.c_str(), strerror(result));
-        BAlert* alert = new BAlert("hDesktop", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
-        alert->Go(nullptr);
-    }
-}
-
-// What a dock icon's right-click menu asks the main loop to do (the list and the textures are its own).
-struct DockRequest {
-    bool add = false;
-    DockedApp app;       // add
-    std::string key;     // remove
-    std::string separator;   // a separator to put in or take away (see gSeparatorsOff)
-    std::string iconKey;     // an app's icon to change (see gAppIcons) ...
-    std::vector<uint8> icon; // ... to this picture; empty: back to its own
-};
 
 struct DesktopIconItem {
     std::string name;
@@ -1166,75 +853,8 @@ struct DesktopIconItem {
 const int32 kOcclusionGridSize = 8; // 8x8 = 64 cells, plenty for a threshold decision
 const float kOcclusionThreshold = 0.5f; // >50% covered counts as occluded
 
-// Wine runs each of its processes (the desktop's explorer, services, a program) as a team of the one signature below, named "wine",
-// that the roster lists like an application. Only one with a window of its own is an application to the user.
-static const char* const kWineSignature = "application/x-vnd.Wayland-App";
-// (a program whose team first became an app through Wine's own Haiku library, as VLC does, has that library's signature)
-static const char* const kWineShimSignature = "application/x-vnd.wine-haikushim";
-static bool IsWineSignature(const std::string& signature) {
-    return signature == kWineSignature || signature == kWineShimSignature;
-}
+#include "shell/shell_windows.h"
 
-static bool TeamHasUserWindow(team_id team) {
-    int32 workspaces = count_workspaces();
-    for (int32 ws = 0; ws < workspaces; ++ws) {
-        int32* tokens = nullptr;
-        int32 count = 0;
-        if (BPrivate::get_window_order(ws, &tokens, &count) != B_OK || tokens == nullptr) continue;
-        bool found = false;
-        for (int32 i = 0; i < count && !found; ++i) {
-            client_window_info* info = get_window_info(tokens[i]);
-            if (info == nullptr) continue;
-            found = info->team == team && info->feel == B_NORMAL_WINDOW_FEEL
-                && (info->show_hide_level == 0 || info->is_mini);
-            free(info);
-        }
-        free(tokens);
-        if (found) return true;
-    }
-    return false;
-}
-
-// The team that owns the frontmost real window on the current workspace --
-// what the user actually sees on top -- skipping hDesktop's own windows, the
-// Desktop and other non-normal feels (menus, floating palettes), minimized and
-// hidden windows. For Tracker only its folder windows count (layer 3+, the
-// same rule the taskbar's dimming uses). -1 if there is none.
-//
-// Taskbar clicks decide "minimize or bring to front" from this rather than
-// from the roster's active app: which app is active at click time depends on
-// the focus mode and on the path the pointer took to reach the dock (with
-// focus-follows-mouse, every window it crossed became active in turn), while
-// the stacking order doesn't.
-team_id FrontmostUserWindowTeam() {
-    team_id ownTeam = (be_app != nullptr) ? be_app->Team() : -1;
-    team_id trackerTeam = -1;
-    app_info trackerInfo;
-    if (be_roster->GetAppInfo("application/x-vnd.Be-TRAK", &trackerInfo) == B_OK) {
-        trackerTeam = trackerInfo.team;
-    }
-
-    int32 currentWorkspace = current_workspace();
-    int32 count = 0;
-    int32* tokens = nullptr;
-    if (BPrivate::get_window_order(currentWorkspace, &tokens, &count) != B_OK || tokens == nullptr) {
-        return -1;
-    }
-    team_id front = -1;
-    for (int32 i = 0; i < count && front < 0; ++i) { // frontmost first
-        client_window_info* info = get_window_info(tokens[i]);
-        if (info == nullptr) continue;
-        bool candidate = info->team != ownTeam
-            && info->feel == B_NORMAL_WINDOW_FEEL
-            && !info->is_mini
-            && (info->workspaces & (1 << currentWorkspace)) != 0
-            && (info->team == trackerTeam ? info->layer >= 3 : info->layer > 0);
-        if (candidate) front = info->team;
-        free(info);
-    }
-    free(tokens);
-    return front;
-}
 
 // Whether, at a point of the screen, the frontmost real window belongs to another program than this one (a full-screen game
 // in Wine, any window placed over the dock): then the dock is not what the user sees there, and the popups that open over
@@ -4554,156 +4174,7 @@ static bool TrashHasItems() {
     return false;
 }
 
-// SVG pictures are drawn by librsvg, which is loaded when one is there to draw: the package is not required.
-struct SvgLibrary {
-    bool tried = false, ok = false;
-    void* (*newFromData)(const unsigned char*, size_t, void**) = nullptr;
-    int (*renderDocument)(void*, void*, const double*, void**) = nullptr;
-    void (*unref)(void*) = nullptr;
-    void* (*surfaceCreate)(int, int, int) = nullptr;
-    void* (*create)(void*) = nullptr;
-    void (*destroy)(void*) = nullptr;
-    void (*surfaceDestroy)(void*) = nullptr;
-    void (*surfaceFlush)(void*) = nullptr;
-    unsigned char* (*surfaceData)(void*) = nullptr;
-    int (*surfaceStride)(void*) = nullptr;
-};
-
-static const SvgLibrary* LoadSvgLibrary() {
-    static SvgLibrary library;
-    static BLocker lock("hDesktop svg");
-    BAutolock locked(lock);
-    if (!library.tried) {
-        void* rsvg = dlopen("librsvg-2.so.2", RTLD_NOW | RTLD_GLOBAL);
-        void* cairo = dlopen("libcairo.so.2", RTLD_NOW | RTLD_GLOBAL);
-        void* gobject = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_GLOBAL);
-        // (not installed yet: looked for again the next time, so that installing it is enough)
-        if (rsvg == nullptr || cairo == nullptr || gobject == nullptr) return nullptr;
-        library.tried = true;
-        auto find = [](void* image, const char* name) { return dlsym(image, name); };
-        library.newFromData = reinterpret_cast<void* (*)(const unsigned char*, size_t, void**)>(find(rsvg, "rsvg_handle_new_from_data"));
-        library.renderDocument = reinterpret_cast<int (*)(void*, void*, const double*, void**)>(find(rsvg, "rsvg_handle_render_document"));
-        library.unref = reinterpret_cast<void (*)(void*)>(find(gobject, "g_object_unref"));
-        library.surfaceCreate = reinterpret_cast<void* (*)(int, int, int)>(find(cairo, "cairo_image_surface_create"));
-        library.create = reinterpret_cast<void* (*)(void*)>(find(cairo, "cairo_create"));
-        library.destroy = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_destroy"));
-        library.surfaceDestroy = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_surface_destroy"));
-        library.surfaceFlush = reinterpret_cast<void (*)(void*)>(find(cairo, "cairo_surface_flush"));
-        library.surfaceData = reinterpret_cast<unsigned char* (*)(void*)>(find(cairo, "cairo_image_surface_get_data"));
-        library.surfaceStride = reinterpret_cast<int (*)(void*)>(find(cairo, "cairo_image_surface_get_stride"));
-        library.ok = library.newFromData && library.renderDocument && library.unref && library.surfaceCreate && library.create
-            && library.destroy && library.surfaceDestroy && library.surfaceFlush && library.surfaceData && library.surfaceStride;
-    }
-    return library.ok ? &library : nullptr;
-}
-
-static bool LooksLikeSvg(const std::vector<uint8>& data) {
-    if (data.empty() || data[0] == 0) return false;
-    const std::string start(reinterpret_cast<const char*>(data.data()), std::min<size_t>(data.size(), 4096));
-    const size_t first = start.find_first_not_of(" \t\r\n\xef\xbb\xbf");
-    return first != std::string::npos && start[first] == '<' && start.find("<svg") != std::string::npos;
-}
-
-// An SVG picture drawn into the bitmap (B_RGBA32, square), keeping its shape.
-static bool DrawSvg(const std::vector<uint8>& data, BBitmap* bitmap, int size) {
-    const SvgLibrary* svg = LoadSvgLibrary();
-    if (svg == nullptr) return false;
-    void* handle = svg->newFromData(data.data(), data.size(), nullptr);
-    if (handle == nullptr) return false;
-    void* surface = svg->surfaceCreate(0 /* ARGB32 */, size, size);
-    void* cairo = surface != nullptr ? svg->create(surface) : nullptr;
-    bool drawn = false;
-    if (cairo != nullptr) {
-        const double viewport[4] = { 0, 0, static_cast<double>(size), static_cast<double>(size) };
-        drawn = svg->renderDocument(handle, cairo, viewport, nullptr) != 0;
-        svg->destroy(cairo);
-    }
-    if (drawn) {
-        svg->surfaceFlush(surface);
-        const unsigned char* from = svg->surfaceData(surface);
-        const int stride = svg->surfaceStride(surface);
-        drawn = from != nullptr && stride >= size * 4;
-        for (int y = 0; drawn && y < size; ++y) {
-            const uint8* in = from + y * stride;
-            uint8* out = static_cast<uint8*>(bitmap->Bits()) + y * bitmap->BytesPerRow();
-            for (int x = 0; x < size; ++x, in += 4, out += 4) {
-                // (cairo's colours are multiplied by their opacity, a BBitmap's are not)
-                const unsigned alpha = in[3];
-                for (int c = 0; c < 3; ++c)
-                    out[c] = alpha == 0 ? 0 : static_cast<uint8>(std::min(255u, (in[c] * 255u + alpha / 2) / alpha));
-                out[3] = static_cast<uint8>(alpha);
-            }
-        }
-    }
-    if (surface != nullptr) svg->surfaceDestroy(surface);
-    svg->unref(handle);
-    return drawn;
-}
-
-// A picture from the bytes of a file: an HVIF icon (as Icon-O-Matic exports one), an SVG picture, or an image the
-// translators know (PNG and others), at size x size.
-static BBitmap* BitmapFromIconData(const std::vector<uint8>& data, int size) {
-    if (data.size() < 4) return nullptr;
-    BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
-    if (bitmap->InitCheck() != B_OK) {
-        delete bitmap;
-        return nullptr;
-    }
-    if (memcmp(data.data(), "ncif", 4) == 0) {
-        if (BIconUtils::GetVectorIcon(data.data(), data.size(), bitmap) == B_OK) return bitmap;
-        delete bitmap;
-        return nullptr;
-    }
-    if (LooksLikeSvg(data)) {
-        if (DrawSvg(data, bitmap, size)) return bitmap;
-        delete bitmap;
-        return nullptr;
-    }
-    BMemoryIO stream(data.data(), data.size());
-    BBitmap* image = BTranslationUtils::GetBitmap(&stream);
-    // (a picture with a palette or in shades of grey, as some PNG files are, is turned into full colours)
-    if (image != nullptr && image->ColorSpace() != B_RGBA32 && image->ColorSpace() != B_RGB32) {
-        BBitmap* full = new BBitmap(image->Bounds(), B_RGBA32);
-        if (full->InitCheck() != B_OK || full->ImportBits(image) != B_OK) {
-            delete full;
-            full = nullptr;
-        }
-        delete image;
-        image = full;
-    }
-    if (image == nullptr) {
-        delete image;
-        delete bitmap;
-        return nullptr;
-    }
-    // fitted into the square, each pixel the average of the part of the picture it covers
-    const int width = image->Bounds().IntegerWidth() + 1, height = image->Bounds().IntegerHeight() + 1;
-    const float step = std::max(width, height) / static_cast<float>(size);
-    const float left = (size - width / step) / 2.0f, top = (size - height / step) / 2.0f;
-    const bool opaque = image->ColorSpace() == B_RGB32;
-    for (int y = 0; y < size; ++y) {
-        uint8* out = static_cast<uint8*>(bitmap->Bits()) + y * bitmap->BytesPerRow();
-        for (int x = 0; x < size; ++x, out += 4) {
-            float sum[4] = { 0, 0, 0, 0 };
-            const int samples = std::max(1, std::min(8, static_cast<int>(ceilf(step))));
-            for (int j = 0; j < samples; ++j) {
-                for (int i = 0; i < samples; ++i) {
-                    const float sx = (x + (i + 0.5f) / samples - left) * step, sy = (y + (j + 0.5f) / samples - top) * step;
-                    if (sx < 0 || sy < 0 || sx >= width || sy >= height) continue;
-                    const uint8* in = static_cast<const uint8*>(image->Bits()) + static_cast<int>(sy) * image->BytesPerRow()
-                        + static_cast<int>(sx) * 4;
-                    const float alpha = opaque ? 255.0f : in[3];
-                    for (int c = 0; c < 3; ++c) sum[c] += in[c] * alpha;
-                    sum[3] += alpha;
-                }
-            }
-            for (int c = 0; c < 3; ++c) out[c] = sum[3] > 0 ? static_cast<uint8>(sum[c] / sum[3]) : 0;
-            out[3] = static_cast<uint8>(sum[3] / (samples * samples));
-        }
-    }
-    delete image;
-    return bitmap;
-}
+#include "shell/shell_icons.h"
 
 static BBitmap* BitmapFromIconFile(const char* path, int size) {
     BFile file(path, B_READ_ONLY);
@@ -5198,7 +4669,7 @@ static BBitmap* AppearanceIconBitmap() {
 
 // The controls of one tab of the settings window sit on a pane that paints the backing colour and the tab's labels (the controls
 // are children of it, so the window's own drawing would be under them).
-#include "qnx_decor.h"
+#include "shell/qnx_decor.h"
 #include "update_helper.h"
 #include "settings_backup.h"
 
@@ -5287,21 +4758,7 @@ static void ShowQnxDecorWindow() {
     }
 }
 
-// The QNX theme's CD Player: which program it controls.
-static const char* const kSuperMusicSignature = "application/x-vnd.HaikuSuperMusicThingy";
-static const char* const kMediaPlayerSignature = "application/x-vnd.Haiku-MediaPlayer";
-
-// The chosen one while it is installed, else SuperMusicThingy, else MediaPlayer.
-static std::string QnxMediaApp() {
-    std::string chosen;
-    {
-        BAutolock lock(gDockedLock);
-        chosen = gQnxMediaApp;
-    }
-    entry_ref ref;
-    if (!chosen.empty() && be_roster->FindApp(chosen.c_str(), &ref) == B_OK) return chosen;
-    return be_roster->FindApp(kSuperMusicSignature, &ref) == B_OK ? kSuperMusicSignature : kMediaPlayerSignature;
-}
+#include "shell/shell_media.h"
 
 // The menu of them, as FileTypes offers a type's preferred application: the programs that say they open music, by name,
 // and "Select…" for any other.
@@ -12912,21 +12369,32 @@ struct DockOffscreen {
 };
 static DockOffscreen gDockOffscreen;
 
-// The settings window, from the QNX theme's Launch menu (the dock opens it from its leaf menu).
+// The settings window, from the QNX theme's Launch menu and the dock's leaf menu: one only. A second
+// request brings the open one forward.
+static BMessenger gSettingsWindowMessenger;
 static void OpenSettingsWindow() {
+    BLooper* looper = nullptr;
+    BWindow* open = dynamic_cast<BWindow*>(gSettingsWindowMessenger.Target(&looper));
+    if (open != nullptr && open->LockWithTimeout(500000) == B_OK) {
+        if (open->IsHidden()) open->Show();
+        open->Activate();
+        open->Unlock();
+        return;
+    }
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
     const float width = 560.0f, height = ConfigWindowHeight();
     const float left = screen.left + (screen.Width() - width) / 2.0f, top = screen.top + (screen.Height() - height) / 2.0f;
     BWindow* window = new BWindow(BRect(left, top, left + width, top + height), "hDesktop settings", B_TITLED_WINDOW,
         B_NOT_ZOOMABLE | B_NOT_RESIZABLE);
     window->AddChild(new ConfigView(window->Bounds()));
+    gSettingsWindowMessenger = BMessenger(window);
     window->Show();
 }
 
-#include "shell_widgets.h"
-#include "qnx_theme.h"
-#include "xp_theme.h"
-#include "eleven_theme.h"
+#include "shell/shell_widgets.h"
+#include "shell/qnx_theme.h"
+#include "shell/xp_theme.h"
+#include "shell/eleven_theme.h"
 static bool ThemeTaskbarThere() { return qnx::gTaskbar != nullptr; }
 
 class HaikuGlDesktopEngine {
@@ -14888,21 +14356,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 								//@here
 		                        if (chosenAction != nullptr && chosenAction->Message() != nullptr) {
 									if (chosenAction->Message()->what == 'lCFG') {
-									    float winWidth = 560.0f;
-									    float winHeight = ConfigWindowHeight();
-
-									    BScreen screen(B_MAIN_SCREEN_ID);
-									    BRect screenFrame = screen.Frame();
-
-									    float centerX = screenFrame.left + (screenFrame.Width() - winWidth) / 2.0f;
-									    float centerY = screenFrame.top + (screenFrame.Height() - winHeight) / 2.0f;
-									    BRect centeredBounds(centerX, centerY, centerX + winWidth, centerY + winHeight);
-
-									    BWindow* settingsWindow = new BWindow(centeredBounds, "hDesktop settings",
-									        B_TITLED_WINDOW, B_NOT_ZOOMABLE | B_NOT_RESIZABLE);
-
-									    settingsWindow->AddChild(new ConfigView(settingsWindow->Bounds()));
-									    settingsWindow->Show();
+									    OpenSettingsWindow();
 									}
 		                        }
 

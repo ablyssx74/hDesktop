@@ -1,0 +1,280 @@
+// The programs on the shelf and in the Start menu, and the icons the user gave them: what the theme taskbars list. Shared by
+// hDesktop (its dock) and SnakeTracker (its Deskbar), each saving them in its own settings.
+#ifndef SHELL_APPS_H
+#define SHELL_APPS_H
+
+#include <Autolock.h>
+#include <Entry.h>
+#include <Locker.h>
+#include <OS.h>
+#include <Path.h>
+#include <SupportDefs.h>
+
+#include <ctype.h>
+#include <map>
+#include <string>
+#include <vector>
+
+// =========================================================================
+// APPS DOCKED TO HDESKTOP
+// =========================================================================
+// An app the user docked keeps its icon in the dock while it is not running, dimmed, and a click on it starts it again, the
+// way it was started when it was docked.
+static std::string LowerCase(std::string text) {
+    for (size_t i = 0; i < text.size(); ++i) text[i] = static_cast<char>(tolower(static_cast<unsigned char>(text[i])));
+    return text;
+}
+
+// Summit with the GPU: the summit_gpu package's "Summit GPU" starts the same browser with what its GPU drawing needs, and
+// the running program is just Summit to the system, so a docked Summit would start without it. While that package is
+// installed, "Summit GPU" stands in for Summit wherever hDesktop lists or starts programs.
+static const char* const kSummitPath = "/boot/system/apps/Summit";
+static const char* const kSummitGpuPath = "/boot/system/apps/Summit GPU";
+static const char* const kSummitGpuName = "Summit GPU";
+static const char* const kSummitSignature = "application/x-vnd.Kunanyi-Summit";
+
+static bool IsReplacedProgram(const std::string& path) {
+    BEntry entry(path.c_str(), true);        // (a link, as in the Deskbar menu, stands for its program)
+    BPath at;
+    return entry.InitCheck() == B_OK && entry.GetPath(&at) == B_OK && strcmp(at.Path(), kSummitPath) == 0
+        && BEntry(kSummitGpuPath).Exists();
+}
+
+static std::string PreferredProgram(const std::string& path) {
+    return IsReplacedProgram(path) ? std::string(kSummitGpuPath) : path;
+}
+
+struct DockedApp {
+    std::string name;                  // in the menu, and the icon's title
+    std::string path;                  // a native program's file; for a Windows program, the Wine that ran it
+    std::string signature;             // native programs only
+    std::vector<std::string> args;     // the arguments after the program
+    bool wine = false;
+    std::string winePrefix;            // WINEPREFIX (empty: the default one)
+    std::string wineImage;             // the program, as Windows names it
+    std::string wineCwd;               // its folder, as Windows names it
+    std::string wineIcon;              // our copy of its icon
+    team_id placeholderId = -1;        // (not saved) the id of its entry while it is not running
+
+    std::string Key() const {
+        if (wine) return "wine:" + winePrefix + "|" + LowerCase(wineImage);
+        return signature.empty() ? "path:" + path : "sig:" + signature;
+    }
+};
+
+static std::vector<DockedApp> gDockedApps;
+static int32 gDockedChanges = 0;   // goes up when an app is docked or removed (the QNX side bar reads them again)
+
+// A docked app's name as it is shown.
+static std::string DockedLabel(const DockedApp& app) {
+    return !app.wine && IsReplacedProgram(app.path) ? std::string(kSummitGpuName) : app.name;
+}
+static BLocker gDockedLock("hDesktop docked apps");
+
+static void AddDockedApp(DockedApp app) {
+    static int32 sSerial = 0;
+    BAutolock lock(gDockedLock);
+    for (size_t i = 0; i < gDockedApps.size(); ++i)
+        if (gDockedApps[i].Key() == app.Key()) return;
+    app.placeholderId = static_cast<team_id>(-(100 + sSerial++));
+    gDockedApps.push_back(app);
+}
+
+// The icons the user gave apps (a dock icon's "Edit Icon"): the picture itself, kept in the settings file under the app's
+// name there (DockedApp::Key(), as for a docked app). The stamp tells the dock that an icon it holds is out of date.
+struct CustomAppIcon {
+    std::vector<uint8> data;    // an HVIF icon, or an image file the translators know
+    uint32 stamp = 0;           // (not saved)
+};
+static std::map<std::string, CustomAppIcon> gAppIcons;     // guarded by gDockedLock
+
+static void SetAppIcon(const std::string& key, const std::vector<uint8>& data) {
+    static uint32 sStamp = 0;
+    BAutolock lock(gDockedLock);
+    if (data.empty()) {
+        gAppIcons.erase(key);
+        return;
+    }
+    CustomAppIcon& icon = gAppIcons[key];
+    icon.data = data;
+    icon.stamp = ++sStamp;
+}
+
+static uint32 AppIconStamp(const std::string& key) {
+    BAutolock lock(gDockedLock);
+    const auto found = gAppIcons.find(key);
+    return found == gAppIcons.end() ? 0 : found->second.stamp;
+}
+
+static std::vector<uint8> AppIconData(const std::string& key) {
+    BAutolock lock(gDockedLock);
+    const auto found = gAppIcons.find(key);
+    return found == gAppIcons.end() ? std::vector<uint8>() : found->second.data;
+}
+
+// The path of a program that stays the same when its package is updated: a team can be known by the place inside the mounted
+// package (/packages/<name>-<version>/.self/..., as when a program in a folder of its own, LMMS for one, is started through
+// a link in bin), which names the version.
+static std::string StableAppPath(const std::string& path) {
+    const size_t self = path.find("/.self/");
+    if (self == std::string::npos) return path;
+    const std::string rest = path.substr(self + 7);
+    const char* const bases[2] = { "/boot/system/", "/boot/home/config/" };
+    const int first = path.compare(0, 11, "/boot/home/") == 0 ? 1 : 0;
+    for (int i = 0; i < 2; ++i) {
+        const std::string candidate = bases[(first + i) % 2] + rest;
+        if (BEntry(candidate.c_str()).Exists()) return candidate;
+    }
+    return path;
+}
+
+// What a Windows program's team runs: Wine (winewayland) writes it as ~/config/cache/wine-icons/<team>.launch, since the
+// command line the system keeps for a team is cut off long before it says which program that is.
+static bool ReadWineLaunch(team_id team, DockedApp& app) {
+    BPath path;
+    if (find_directory(B_USER_CACHE_DIRECTORY, &path) != B_OK) return false;
+    char name[64];
+    snprintf(name, sizeof(name), "wine-icons/%d.launch", static_cast<int>(team));
+    if (path.Append(name) != B_OK) return false;
+    struct stat written;
+    team_info info;
+    if (stat(path.Path(), &written) != 0 || get_team_info(team, &info) != B_OK) return false;
+    // (one left by an earlier team that had this number does not count)
+    const time_t booted = real_time_clock() - static_cast<time_t>(system_time() / 1000000);
+    if (written.st_mtime + 2 < booted + static_cast<time_t>(info.start_time / 1000000)) return false;
+    std::ifstream in(path.Path());
+    std::string line, image, prefix, cwd, command;
+    while (std::getline(in, line)) {
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string key = line.substr(0, tab), value = line.substr(tab + 1);
+        if (key == "image") image = value;
+        else if (key == "prefix") prefix = value;
+        else if (key == "cwd") cwd = value;
+        else if (key == "command") command = value;
+    }
+    if (image.empty()) return false;
+
+    // the arguments: the command line without its first word, split by Windows' rules
+    std::vector<std::string> words;
+    std::string word;
+    bool quoted = false, started = false;
+    for (size_t i = 0; i < command.size(); ++i) {
+        const char c = command[i];
+        if (c == '\\') {
+            size_t slashes = 1;
+            while (i + slashes < command.size() && command[i + slashes] == '\\') slashes++;
+            if (i + slashes < command.size() && command[i + slashes] == '"') {
+                word.append(slashes / 2, '\\');
+                if (slashes % 2 != 0) { word += '"'; i += slashes; }
+                else i += slashes - 1;
+            } else {
+                word.append(slashes, '\\');
+                i += slashes - 1;
+            }
+            started = true;
+        } else if (c == '"') {
+            quoted = !quoted;
+            started = true;
+        } else if ((c == ' ' || c == '\t') && !quoted) {
+            if (started) words.push_back(word);
+            word.clear();
+            started = false;
+        } else {
+            word += c;
+            started = true;
+        }
+    }
+    if (started) words.push_back(word);
+    if (!words.empty()) words.erase(words.begin());
+
+    // Steam's windows belong to its web helper: it is Steam that is started
+    const std::string lower = LowerCase(image);
+    const size_t helper = lower.rfind("\\steamwebhelper.exe");
+    const size_t cef = lower.find("\\bin\\cef\\");
+    if (helper != std::string::npos && cef != std::string::npos) {
+        cwd = image.substr(0, cef);
+        image = cwd + "\\steam.exe";
+        words.clear();
+    }
+
+    app.wine = true;
+    app.wineImage = image;
+    app.winePrefix = prefix;
+    app.wineCwd = cwd;
+    app.args = words;
+    const size_t slash = image.find_last_of("\\/");
+    app.name = slash == std::string::npos ? image : image.substr(slash + 1);
+    if (app.name.size() > 4 && LowerCase(app.name.substr(app.name.size() - 4)) == ".exe")
+        app.name.resize(app.name.size() - 4);
+    if (!app.name.empty() && app.name == LowerCase(app.name))
+        app.name[0] = static_cast<char>(toupper(static_cast<unsigned char>(app.name[0])));
+    return true;
+}
+
+// Starts a docked app the way it was docked.
+static void LaunchDockedApp(const DockedApp& app) {
+    status_t result = B_ENTRY_NOT_FOUND;
+    if (app.wine) {
+        // the Wine that ran it, if it is still there
+        const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string("/boot/system/bin/wine");
+        std::vector<std::string> words;
+        words.push_back(loader);
+        words.push_back("start");
+        if (!app.wineCwd.empty()) {
+            words.push_back("/d");
+            words.push_back(app.wineCwd);
+        }
+        words.push_back(app.wineImage);
+        words.insert(words.end(), app.args.begin(), app.args.end());
+        std::vector<std::string> variables;
+        for (char** variable = environ; *variable != nullptr; ++variable)
+            if (strncmp(*variable, "WINEPREFIX=", 11) != 0) variables.push_back(*variable);
+        if (!app.winePrefix.empty()) variables.push_back("WINEPREFIX=" + app.winePrefix);
+        std::vector<const char*> argv, envp;
+        for (size_t i = 0; i < words.size(); ++i) argv.push_back(words[i].c_str());
+        argv.push_back(nullptr);
+        for (size_t i = 0; i < variables.size(); ++i) envp.push_back(variables[i].c_str());
+        envp.push_back(nullptr);
+        const thread_id thread = load_image(static_cast<int32>(words.size()), argv.data(), envp.data());
+        result = thread >= 0 ? resume_thread(thread) : static_cast<status_t>(thread);
+    } else {
+        std::vector<const char*> argv;
+        for (size_t i = 0; i < app.args.size(); ++i) argv.push_back(app.args[i].c_str());
+        const std::string path = PreferredProgram(app.path);
+        // (a running Summit is only brought forward: its stand-in would start another)
+        if (path != app.path && argv.empty()) {
+            const team_id running = be_roster->TeamFor(kSummitSignature);
+            if (running >= 0 && be_roster->ActivateApp(running) == B_OK) return;
+        }
+        entry_ref ref;
+        BEntry entry(path.c_str(), true);
+        if (entry.Exists() && entry.GetRef(&ref) == B_OK) {
+            result = argv.empty() ? be_roster->Launch(&ref)
+                : be_roster->Launch(&ref, static_cast<int>(argv.size()), argv.data());
+        } else if (!app.signature.empty()) {
+            // (moved since it was docked: the system may know where it is now)
+            result = argv.empty() ? be_roster->Launch(app.signature.c_str())
+                : be_roster->Launch(app.signature.c_str(), static_cast<int>(argv.size()), argv.data());
+        }
+        if (result == B_ALREADY_RUNNING) result = B_OK;
+    }
+    if (result != B_OK) {
+        BString text;
+        text.SetToFormat("\"%s\" could not be started: %s", app.name.c_str(), strerror(result));
+        BAlert* alert = new BAlert("hDesktop", text.String(), "OK", nullptr, nullptr, B_WIDTH_AS_USUAL, B_WARNING_ALERT);
+        alert->Go(nullptr);
+    }
+}
+
+// What a dock icon's right-click menu asks the main loop to do (the list and the textures are its own).
+struct DockRequest {
+    bool add = false;
+    DockedApp app;       // add
+    std::string key;     // remove
+    std::string separator;   // a separator to put in or take away (see gSeparatorsOff)
+    std::string iconKey;     // an app's icon to change (see gAppIcons) ...
+    std::vector<uint8> icon; // ... to this picture; empty: back to its own
+};
+
+#endif

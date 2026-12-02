@@ -76,7 +76,7 @@ $(HELPER_TARGET): tray_helper.cpp tray_helper.h tray_helper.rdef
 	xres -o $(HELPER_TARGET) tray_helper.rsrc
 	mimeset -f $(HELPER_TARGET)
 
-$(DECOR_TARGET): decor_helper.cpp qnx_decor.h decor_helper.rdef
+$(DECOR_TARGET): decor_helper.cpp shell/qnx_decor.h decor_helper.rdef
 	$(CXX) -O2 -Wall $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(DECOR_TARGET) decor_helper.cpp -lbe -lshared -lcurl
 	rc -o decor_helper.rsrc decor_helper.rdef
 	xres -o $(DECOR_TARGET) decor_helper.rsrc
@@ -92,7 +92,7 @@ $(RESTORE_TARGET): icon_restore.cpp icon_theme.h
 	$(CXX) -O2 -Wall -Wno-multichar $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(RESTORE_TARGET) icon_restore.cpp -lbe -ltranslation -lshared
 	mimeset -f $(RESTORE_TARGET)
 
-hdesktop.o: tray_helper.h qnx_theme.h shell_widgets.h xp_theme.h eleven_theme.h qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
+hdesktop.o: tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/qnx_decor.h wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)
