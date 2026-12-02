@@ -25,7 +25,7 @@
 #include <unistd.h>
 #include <vector>
 
-#include "shell/qnx_decor.h"
+#include "qnx_decor.h"
 
 // (a test build may point these elsewhere)
 #ifndef QNX_DECOR_RELEASES

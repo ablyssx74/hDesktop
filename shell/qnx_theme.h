@@ -2043,13 +2043,17 @@ protected:
     bool fMenuOpen = false;
 };
 
+static bool gEdgeWindowsMayQuit = false;
+
 class EdgeWindow : public BWindow {
 public:
     EdgeWindow(BRect frame, const char* title)
         : BWindow(frame, title, B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
             B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_AVOID_FOCUS
             | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES) {}
-    bool QuitRequested() override { return false; }
+    // (never closed by a click or a quit of its program: its owner ends it, or, when the program itself is ending and could
+    // not wait for the window, sets gEdgeWindowsMayQuit and sends it B_QUIT_REQUESTED)
+    bool QuitRequested() override { return gEdgeWindowsMayQuit; }
 };
 
 static EdgeWindow* gShelf = nullptr;
@@ -2107,8 +2111,9 @@ static void QnxPutDeskbarBack() {
 }
 
 // Called all the time by the main loop: does what the shown theme's choice asks for.
+static bool gQnxDeskbarHidden = false;      // (the host sets it false when it shows the Deskbar itself)
 static void UpdateDeskbarHiding() {
-    static bool hidden = false;
+    bool& hidden = gQnxDeskbarHidden;
     static bigtime_t last = 0;
     const bool wanted = gHideDeskbar[gTheme];
     const bool change = wanted ? !hidden : hidden || gQnxDeskbar.location >= 0;

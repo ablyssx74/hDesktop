@@ -3,6 +3,7 @@
 #ifndef SHELL_TYPES_H
 #define SHELL_TYPES_H
 
+#include <InterfaceDefs.h>
 #include <Rect.h>
 #include <SupportDefs.h>
 
@@ -23,6 +24,9 @@
 enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
     kThemeCount = 7 };
 int32 gTheme = kThemeDefault;
+// the wallpaper's colour for the selectors (shell_wallpaper.h finds it); the Deskbar of SnakeTracker follows it too
+rgb_color gWallpaperAccent = {70, 110, 200, 255};
+volatile bool gHaveWallpaperAccent = false;
 std::set<std::string> gFavoritePaths;   // the Start menus' favourites (program paths)
 static std::string gUserDecorator;     // the window decorator in use before a theme brought its own (see SwitchWindowDecorator)
 static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme == kThemeQnxDark; }

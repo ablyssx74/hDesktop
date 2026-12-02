@@ -11,8 +11,11 @@
 #include <string>
 #include <vector>
 
+// (SnakeTracker's own build of the helper has its own name and signature)
+#ifndef HDESKTOP_DECOR_HELPER_NAME
 #define HDESKTOP_DECOR_HELPER_NAME "hDesktopDecorHelper"
 #define HDESKTOP_DECOR_HELPER_SIGNATURE "application/x-vnd.hdesktop-decorhelper"
+#endif
 
 // The path of an installed decorator of that name, looked for where app_server looks, and beside the one at `near`.
 static std::string FindDecorator(const char* name, const char* near = nullptr) {

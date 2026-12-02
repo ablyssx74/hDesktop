@@ -34,7 +34,7 @@ static const int32 kDeskbarClockItemId = -2;
 // it loaded for its items are in its team's images (the add-on images that are not system add-ons), and the item views
 // are in its window's view tree, where they can be sent a mouse click that makes the item open its own menu.
 
-static std::vector<std::pair<int32, std::string> > AllDeskbarItems() {
+static std::vector<std::pair<int32, std::string> > QueryDeskbarItems() {
     std::vector<std::pair<int32, std::string> > items;
     BDeskbar deskbar;
     for (int32 id = 0; id < 150; ++id) {
@@ -43,6 +43,16 @@ static std::vector<std::pair<int32, std::string> > AllDeskbarItems() {
             items.push_back(std::make_pair(id, std::string(name)));
     }
     return items;   // in id order
+}
+
+// A host whose windows ask for the items while the Deskbar is its own program must not make them wait for it (a program that is
+// quitting no longer answers): it gives a list that another thread keeps, with this.
+static bool (*gDeskbarItemsFromHost)(std::vector<std::pair<int32, std::string> >&) = nullptr;
+
+static std::vector<std::pair<int32, std::string> > AllDeskbarItems() {
+    std::vector<std::pair<int32, std::string> > items;
+    if (gDeskbarItemsFromHost != nullptr && gDeskbarItemsFromHost(items)) return items;
+    return QueryDeskbarItems();
 }
 
 // item id -> the app file whose code runs that item. An image whose file name is the item's name is taken for it; the
