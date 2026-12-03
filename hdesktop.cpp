@@ -5979,6 +5979,8 @@ public:
     // The Snake look (Snake Tracker's pill look, when its preference is on): a lavender panel in the Selector Color's light
     // tint, with raised pills for the buttons, the title, the section tabs and the hovered app.
     bool fSnake;
+    BScrollBar* fOwnBar = nullptr;     // the scroll bar that WallScrollBar gives, when the view is not in a BScrollView
+    BScrollBar* VBar() { return fOwnBar != nullptr ? fOwnBar : ScrollBar(B_VERTICAL); }
     std::map<uint64_t, BBitmap*> fPillCache;
     std::vector<BRect> fHitRects;    // the buttons and cells as the last drawing placed them (see MouseMoved())
     int32 fHoverIdx = -1;            // the one of them that drawing showed lit
@@ -6081,7 +6083,7 @@ public:
     // The scroll bar's range follows the grid: BScrollView gives a plain view's bar a fixed range of 0 to 1000, which let the
     // drawer scroll on past the last row (or stop short of it, with enough apps), so it is set to what is not in view.
     void UpdateScrollRange(float virtualHeight) {
-        BScrollBar* bar = ScrollBar(B_VERTICAL);
+        BScrollBar* bar = VBar();
         if (bar == nullptr || Parent() == nullptr) return;
         const float visible = Parent()->Bounds().Height() + 1.0f;
         const float total = virtualHeight + 1.0f;
@@ -6092,6 +6094,7 @@ public:
         bar->SetRange(0.0f, range);
         bar->SetProportion(std::min(1.0f, visible / std::max(1.0f, total)));
         bar->SetSteps(30.0f, std::max(30.0f, visible - 30.0f));
+        bar->Invalidate();
     }
 
     void DrawSnake(BRect updateRect) {
@@ -6606,9 +6609,9 @@ public:
 		                float scrollAmount = deltaY * scrollSpeedMultiplier;
 
 		                // Option A: If your view is hosted directly in a standard BScrollView
-		                if (ScrollBar(B_VERTICAL)) {
-		                    float currentVal = ScrollBar(B_VERTICAL)->Value();
-		                    ScrollBar(B_VERTICAL)->SetValue(currentVal + scrollAmount);
+		                if (VBar()) {
+		                    float currentVal = VBar()->Value();
+		                    VBar()->SetValue(currentVal + scrollAmount);
 		                }
 		                // Option B: If your view handles its own internal drawing offset bounds
 		                else {
@@ -6885,6 +6888,78 @@ private:
 };
 
 
+// The drawer's scroll bar over the wallpaper (no compositor): the system's scroll bar paints a dark trough of its own, which shows
+// as a black box in the panel. This one draws the wallpaper under it, as the panel has it, and only the thumb, a rounded pill.
+class WallScrollBar : public BScrollBar {
+public:
+    WallScrollBar(BRect frame, BView* target)
+        : BScrollBar(frame, "DashboardScrollBar", target, 0.0f, 0.0f, B_VERTICAL), fGrab(-1.0f) {
+        SetViewColor(B_TRANSPARENT_COLOR);
+    }
+
+    virtual void Draw(BRect updateRect) {
+        if (gDrawerWallBitmap == nullptr || Window() == nullptr) { BScrollBar::Draw(updateRect); return; }
+        SetDrawingMode(B_OP_COPY);
+        const BPoint at = ConvertToScreen(BPoint(0, 0)) - Window()->Frame().LeftTop();
+        const BRect source = Bounds().OffsetByCopy(at) & gDrawerWallBitmap->Bounds();
+        if (source.IsValid()) DrawBitmap(gDrawerWallBitmap, source, source.OffsetByCopy(-at));
+        const BRect thumb = ThumbRect();
+        if (!thumb.IsValid()) return;
+        rgb_color color = DrawerHot();
+        SetDrawingMode(B_OP_ALPHA);
+        SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+        color.alpha = 210;
+        SetHighColor(color);
+        FillRoundRect(thumb, 5.0f, 5.0f);
+        SetHighColor(255, 255, 255, 120);
+        StrokeRoundRect(thumb, 5.0f, 5.0f);
+    }
+
+    virtual void ValueChanged(float value) {
+        BScrollBar::ValueChanged(value);
+        Invalidate();
+    }
+
+    virtual void MouseDown(BPoint where) {
+        const BRect thumb = ThumbRect();
+        if (!thumb.IsValid()) return;
+        if (thumb.Contains(where)) {
+            fGrab = where.y - thumb.top;
+            SetMouseEventMask(B_POINTER_EVENTS, B_NO_POINTER_HISTORY);
+        } else {
+            float small, large;
+            GetSteps(&small, &large);
+            SetValue(Value() + (where.y < thumb.top ? -large : large));
+        }
+    }
+
+    virtual void MouseMoved(BPoint where, uint32, const BMessage*) {
+        if (fGrab < 0.0f) return;
+        const BRect thumb = ThumbRect();
+        float low, high;
+        GetRange(&low, &high);
+        const float track = Bounds().Height() + 1.0f - 4.0f - thumb.Height();
+        if (track <= 0.0f || high <= low) return;
+        SetValue(low + (where.y - fGrab - 2.0f) / track * (high - low));
+    }
+
+    virtual void MouseUp(BPoint) { fGrab = -1.0f; }
+
+private:
+    BRect ThumbRect() const {
+        float low, high;
+        GetRange(&low, &high);
+        if (high <= low) return BRect();
+        const float track = Bounds().Height() + 1.0f - 4.0f;
+        const float length = std::max(28.0f, std::min(1.0f, Proportion()) * track);
+        const float top = 2.0f + (Value() - low) / (high - low) * (track - length);
+        return BRect(Bounds().left + 3.0f, top, Bounds().right - 3.0f, top + length);
+    }
+
+    float fGrab;      // where in the thumb it was taken (while dragging), else -1
+};
+
+
 class HaikuAppDrawerWindow : public BWindow {
 private:
     BMessageRunner* fHoverTicker;
@@ -6924,14 +6999,29 @@ public:
             const float inset = 12.0f;
             BRect inner = Bounds().InsetByCopy(inset, inset);
             inner.right -= B_V_SCROLL_BAR_WIDTH;
-            DrawerView* drawerView = new DrawerView(inner);
-            BScrollView* scrollView = new BScrollView("DashboardScroll", drawerView,
-                B_FOLLOW_ALL, 0, false, true, B_NO_BORDER);
-            if (DrawerIsTranslucent()) {
-                scrollView->SetViewColor(B_TRANSPARENT_COLOR);
-                scrollView->SetFlags(scrollView->Flags() | B_TRANSPARENT_BACKGROUND);
+            if (gDrawerWallBitmap != nullptr) {
+                // over the wallpaper: the view and its own scroll bar, which draws no dark trough. The view makes itself as tall
+                // as its contents, so it lies in a plain view of the visible size, which clips it (as the scroll view did).
+                BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_ALL, 0);
+                clip->SetViewColor(B_TRANSPARENT_COLOR);
+                panel->AddChild(clip);
+                DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
+                clip->AddChild(drawerView);
+                WallScrollBar* bar = new WallScrollBar(BRect(inner.right + 1.0f, inner.top, inner.right + B_V_SCROLL_BAR_WIDTH,
+                    inner.bottom), drawerView);
+                panel->AddChild(bar);
+                bar->SetTarget(drawerView);
+                drawerView->fOwnBar = bar;
+            } else {
+                DrawerView* drawerView = new DrawerView(inner);
+                BScrollView* scrollView = new BScrollView("DashboardScroll", drawerView,
+                    B_FOLLOW_ALL, 0, false, true, B_NO_BORDER);
+                if (DrawerIsTranslucent()) {
+                    scrollView->SetViewColor(B_TRANSPARENT_COLOR);
+                    scrollView->SetFlags(scrollView->Flags() | B_TRANSPARENT_BACKGROUND);
+                }
+                panel->AddChild(scrollView);
             }
-            panel->AddChild(scrollView);
         } else {
             BRect bounds = Bounds();
             bounds.right -= B_V_SCROLL_BAR_WIDTH;
