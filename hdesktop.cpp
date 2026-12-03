@@ -3930,16 +3930,15 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fDrawerSystemColorsCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fDrawerSystemColorsCheckbox->SetValue(gDrawerUseSystemColors ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fDrawerSystemColorsCheckbox);
-        {   // the drawer panel's transparency, on the drawer colour's row (RenkuOS: elsewhere a window cannot be see-through)
+        {   // the drawer panel's transparency, on the drawer colour's row (on a composited desktop the panel is see-through; without one the Desktop's wallpaper shows through it)
             BString label;
             label.SetToFormat("Transparency: %d%%", static_cast<int>(gDrawerTransparency));
             fDrawerTransparencySlider = new CompactSlider(BRect(395.0f, 250.0f, frame.Width() - 35.0f, 294.0f),
                 "drawer_alpha_slider", label.String(), new BMessage(MSG_DRAWER_TRANSPARENCY_CHANGED), 0, 80);
             fDrawerTransparencySlider->SetHighColor(rgb_color{220, 225, 235, 255});
             fDrawerTransparencySlider->SetValue(gDrawerTransparency);
-            fDrawerTransparencySlider->SetToolTip("How see-through the drawer's panel is (the icons and the text stay as they are).");
+            fDrawerTransparencySlider->SetToolTip("How much of the wallpaper shows through the drawer's panel (the icons and the text stay as they are).");
             AddChild(fDrawerTransparencySlider);
-            if (!gCompositor) fDrawerTransparencySlider->Hide();
         }
 
         fSelectorColorButton = new BButton(BRect(76.0f, 300.0f, 232.0f, 324.0f), "selector_color_btn",
@@ -5900,6 +5899,73 @@ public:
 // NATIVE BVIEW CARD GRID HOLDER (FULL WIDTH PROFILE)
 // =========================================================================
 
+// The drawer's see-through panel without a compositor (old Haiku): the Desktop's wallpaper, in its place on the screen behind the
+// drawer, shows through the panel's fill, as in Cricket's "Capture desktop wallpaper". Made by DrawerFrameView (which owns it,
+// window sized); DrawerView draws its background from it too, so that the two meet without a seam.
+static BBitmap* gDrawerWallBitmap = nullptr;
+
+// The part of the Desktop as it is now that lies under `region` (screen coordinates): the colour of the workspace, the picture over
+// it as Tracker's Backgrounds placed it. The caller does not delete it (the last one is kept: the drawer opens often).
+static const BBitmap* DesktopWallpaperRegion(BRect region) {
+    static BBitmap* sCache = nullptr;
+    static std::string sKey;
+    const HaikuWallpaperInfo info = GetActiveHaikuWallpaperInfo();
+    BScreen screen(B_MAIN_SCREEN_ID);
+    const rgb_color ground = screen.DesktopColor(current_workspace());
+    time_t changed = 0;
+    if (info.path.Length() > 0) BEntry(info.path.String()).GetModificationTime(&changed);
+    const BRect frame = screen.Frame();
+    char text[200];
+    snprintf(text, sizeof(text), "|%ld|%d|%g,%g|%d|%02x%02x%02x|%dx%d|%g,%g,%g,%g", static_cast<long>(changed),
+        static_cast<int>(info.mode), info.offset.x, info.offset.y, static_cast<int>(current_workspace()), ground.red, ground.green,
+        ground.blue, static_cast<int>(frame.Width()), static_cast<int>(frame.Height()), region.left, region.top, region.right,
+        region.bottom);
+    const std::string key = std::string(info.path.String()) + text;
+    if (sCache != nullptr && key == sKey) return sCache;
+    const int32 w = static_cast<int32>(region.Width()) + 1, h = static_cast<int32>(region.Height()) + 1;
+    if (w < 2 || h < 2) return nullptr;
+    BBitmap* picture = info.path.Length() > 0 ? BTranslationUtils::GetBitmap(info.path.String()) : nullptr;
+    BBitmap* out = new BBitmap(BRect(0, 0, w - 1, h - 1), B_RGB32, true);
+    if (out->InitCheck() != B_OK || !out->Lock()) { delete out; delete picture; return nullptr; }
+    BView* view = new BView(out->Bounds(), "desktop", B_FOLLOW_NONE, 0);
+    out->AddChild(view);
+    view->SetOrigin(-region.left, -region.top);          // (drawn in the screen's coordinates, as the Desktop has it)
+    const BRect all(0, 0, frame.Width(), frame.Height());
+    view->SetHighColor(ground);
+    view->FillRect(all);
+    if (picture != nullptr && picture->IsValid()) {
+        const float sw = frame.Width() + 1.0f, sh = frame.Height() + 1.0f;
+        const float iw = picture->Bounds().Width() + 1.0f, ih = picture->Bounds().Height() + 1.0f;
+        view->SetDrawingMode(B_OP_ALPHA);
+        view->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
+        if (info.mode == kWallpaperCentered) {
+            view->DrawBitmap(picture, BPoint(floorf((sw - iw) / 2.0f), floorf((sh - ih) / 2.0f)));
+        } else if (info.mode == kWallpaperAtOffset) {
+            view->DrawBitmap(picture, info.offset);
+        } else if (info.mode == kWallpaperTiled) {
+            float x0 = fmodf(floorf((sw - iw) / 2.0f), iw), y0 = fmodf(floorf((sh - ih) / 2.0f), ih);
+            if (x0 > 0) x0 -= iw;
+            if (y0 > 0) y0 -= ih;
+            for (float y = y0; y < sh; y += ih)
+                for (float x = x0; x < sw; x += iw)
+                    view->DrawBitmap(picture, BPoint(x, y));
+        } else {
+            const float scale = std::max(sw / iw, sh / ih);
+            const float dw = iw * scale, dh = ih * scale;
+            const float x = (sw - dw) / 2.0f, y = (sh - dh) / 2.0f;
+            view->DrawBitmap(picture, picture->Bounds(), BRect(x, y, x + dw - 1.0f, y + dh - 1.0f), B_FILTER_BITMAP_BILINEAR);
+        }
+        view->SetDrawingMode(B_OP_COPY);
+    }
+    view->Sync();
+    out->Unlock();
+    delete picture;
+    delete sCache;
+    sCache = out;
+    sKey = key;
+    return out;
+}
+
 class DrawerView : public BView {
 public:
     struct DrawerItem {
@@ -6039,7 +6105,13 @@ public:
         uint32 transitButtons;
         GetMouse(&cursorPoint, &transitButtons, false);
 
-        if (!DrawerIsTranslucent()) {       // (a see-through panel keeps what the frame view drew behind this view)
+        if (gDrawerWallBitmap != nullptr && Window() != nullptr) {
+            // the panel over the wallpaper, as the frame view draws it: the part of it under this view
+            SetDrawingMode(B_OP_COPY);
+            const BPoint at = ConvertToScreen(BPoint(0, 0)) - Window()->Frame().LeftTop();
+            const BRect source = Bounds().OffsetByCopy(at) & gDrawerWallBitmap->Bounds();
+            if (source.IsValid()) DrawBitmap(gDrawerWallBitmap, source, source.OffsetByCopy(-at));
+        } else if (!DrawerIsTranslucent()) {       // (a see-through panel keeps what the frame view drew behind this view)
             SetDrawingMode(B_OP_COPY);
             SetHighColor(fill);
             FillRect(Bounds());
@@ -6149,6 +6221,8 @@ public:
     // cell the pointer is over now has to light, and the one that was lit, unlight.
     virtual void ScrollTo(BPoint where) {
         BView::ScrollTo(where);
+        // (over the wallpaper the carried picture is wrong: the wallpaper stays where it is, so everything is drawn again)
+        if (gDrawerWallBitmap != nullptr) Invalidate();
         if (!fSnake || fHitRects.empty()) return;
         BPoint at; uint32 buttons = 0;
         GetMouse(&at, &buttons, false);
@@ -6700,7 +6774,7 @@ public:
     static const int kCorner = 22;      // the corners' radius
 
     DrawerFrameView(BRect frame, BRect screenFrame)
-        : BView(frame, "DrawerFrame", B_FOLLOW_ALL, B_WILL_DRAW), fPanel(nullptr) {
+        : BView(frame, "DrawerFrame", B_FOLLOW_ALL, B_WILL_DRAW), fPanel(nullptr), fWall(nullptr) {
         SetViewColor(DrawerFill());
         for (int i = 0; i < 4; ++i) fCorner[i] = nullptr;
         if (DrawerIsTranslucent()) {
@@ -6724,6 +6798,27 @@ public:
                 }
             }
             return;
+        }
+        if (!gCompositor && gDrawerTransparency > 0) {
+            // no compositor: the Desktop's wallpaper behind the panel, shown through the fill by the transparency set
+            const BBitmap* wall = DesktopWallpaperRegion(screenFrame);
+            if (wall != nullptr) {
+                fWall = new BBitmap(wall->Bounds(), B_RGB32);
+                const rgb_color fillColor = DrawerFill();
+                const float keep = gDrawerTransparency / 100.0f;      // how much of the wallpaper shows
+                const int w = static_cast<int>(wall->Bounds().Width()) + 1, h = static_cast<int>(wall->Bounds().Height()) + 1;
+                for (int py = 0; py < h; ++py) {
+                    const uint8* from = static_cast<const uint8*>(wall->Bits()) + py * wall->BytesPerRow();
+                    uint8* to = static_cast<uint8*>(fWall->Bits()) + py * fWall->BytesPerRow();
+                    for (int px = 0; px < w; ++px) {
+                        to[px * 4 + 0] = static_cast<uint8>(fillColor.blue + (from[px * 4 + 0] - fillColor.blue) * keep + 0.5f);
+                        to[px * 4 + 1] = static_cast<uint8>(fillColor.green + (from[px * 4 + 1] - fillColor.green) * keep + 0.5f);
+                        to[px * 4 + 2] = static_cast<uint8>(fillColor.red + (from[px * 4 + 2] - fillColor.red) * keep + 0.5f);
+                        to[px * 4 + 3] = 255;
+                    }
+                }
+                gDrawerWallBitmap = fWall;
+            }
         }
         for (int i = 0; i < 4; ++i) {
             const bool right = (i & 1) != 0, bottom = (i & 2) != 0;
@@ -6752,8 +6847,10 @@ public:
     }
 
     ~DrawerFrameView() {
+        if (gDrawerWallBitmap == fWall) gDrawerWallBitmap = nullptr;
         for (int i = 0; i < 4; ++i) delete fCorner[i];
         delete fPanel;
+        delete fWall;
     }
 
 
@@ -6765,8 +6862,13 @@ public:
             return;
         }
         SetDrawingMode(B_OP_COPY);
-        SetHighColor(DrawerFill());
-        FillRect(Bounds());
+        if (fWall != nullptr) {
+            const BRect r = updateRect & fWall->Bounds();
+            if (r.IsValid()) DrawBitmap(fWall, r, r);
+        } else {
+            SetHighColor(DrawerFill());
+            FillRect(Bounds());
+        }
         SetDrawingMode(B_OP_ALPHA);
         SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
         for (int i = 0; i < 4; ++i) {
@@ -6779,6 +6881,7 @@ public:
 private:
     BBitmap* fCorner[4];
     BBitmap* fPanel;      // the see-through panel's picture (composited desktop), or nullptr
+    BBitmap* fWall;       // without a compositor: the fill over the Desktop's wallpaper, or nullptr
 };
 
 
