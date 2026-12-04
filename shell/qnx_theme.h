@@ -2116,6 +2116,7 @@ static EdgeWindow* gTaskbar = nullptr;
 static BView* NewXpTaskbar(BRect frame);      // (xp_theme.h)
 static void CloseXpStartMenu();
 static BView* NewElevenTaskbar(BRect frame);  // (eleven_theme.h)
+static BView* NewOceanTaskbar(BRect frame);   // (ocean_theme.h)
 static void CloseElevenStartMenu();
 
 } // namespace qnx
@@ -2186,7 +2187,16 @@ static void QnxThemeStart() {
     if (qnx::gTaskbar != nullptr) return;
     const bool xp = IsXpTheme(gTheme), eleven = IsElevenTheme(gTheme);
     qnx::SetPalette(gTheme == kThemeQnxDark || gTheme == kThemeXpDark || gTheme == kThemeElevenDark, xp, eleven);
-    qnx::kBarHeight = xp ? kXpBarHeight : eleven ? kElevenBarHeight : kQnxBarHeight;
+    const bool ocean = IsOceanTheme(gTheme);
+    if (ocean) {      // its menus: the colours of shallow water
+        qnx::kPanel = { 224, 242, 248, 255 };
+        qnx::kPanelLight = { 255, 255, 255, 255 };
+        qnx::kPanelDark = { 150, 192, 206, 255 };
+        qnx::kEdge = { 14, 78, 104, 255 };
+        qnx::kText = { 4, 42, 64, 255 };
+        qnx::kSelect = { 148, 212, 236, 255 };
+    }
+    qnx::kBarHeight = xp ? kXpBarHeight : eleven ? kElevenBarHeight : ocean ? kOceanBarHeight : kQnxBarHeight;
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
     const BRect bar(screen.left, screen.bottom - qnx::kBarHeight + 1, screen.right, screen.bottom);
     if (IsQnxTheme(gTheme)) {
@@ -2199,6 +2209,7 @@ static void QnxThemeStart() {
     qnx::gTaskbar = new qnx::EdgeWindow(bar, SHELL_NAME " taskbar");
     if (xp) qnx::gTaskbar->AddChild(qnx::NewXpTaskbar(bar.OffsetToCopy(B_ORIGIN)));
     else if (eleven) qnx::gTaskbar->AddChild(qnx::NewElevenTaskbar(bar.OffsetToCopy(B_ORIGIN)));
+    else if (ocean) qnx::gTaskbar->AddChild(qnx::NewOceanTaskbar(bar.OffsetToCopy(B_ORIGIN)));
     else qnx::gTaskbar->AddChild(new qnx::TaskbarView(bar.OffsetToCopy(B_ORIGIN)));
     qnx::gTaskbar->AddCommonFilter(new BMessageFilter('tgDb', qnx::ThemeWorkspacesRemoveFilter));
     qnx::gTaskbar->Show();

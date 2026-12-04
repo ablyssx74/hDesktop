@@ -22,7 +22,7 @@
 
 // Config > Themes: the dock (the default), or the desktop of QNX Neutrino in its place (qnx_theme.h)
 enum { kThemeDefault = 0, kThemeQnx = 1, kThemeQnxDark = 2, kThemeXp = 3, kThemeXpDark = 4, kThemeEleven = 5, kThemeElevenDark = 6,
-    kThemeCount = 7 };
+    kThemeOcean = 7, kThemeCount = 8 };
 int32 gTheme = kThemeDefault;
 // the wallpaper's colour for the selectors (shell_wallpaper.h finds it); the Deskbar of SnakeTracker follows it too
 rgb_color gWallpaperAccent = {70, 110, 200, 255};
@@ -33,12 +33,15 @@ static inline bool IsQnxTheme(int32 theme) { return theme == kThemeQnx || theme 
 static inline bool IsXpTheme(int32 theme) { return theme == kThemeXp || theme == kThemeXpDark; }
 // a theme with a desktop of its own, in place of the dock
 static inline bool IsElevenTheme(int32 theme) { return theme == kThemeEleven || theme == kThemeElevenDark; }
-static inline bool IsShellTheme(int32 theme) { return IsQnxTheme(theme) || IsXpTheme(theme) || IsElevenTheme(theme); }
+static inline bool IsOceanTheme(int32 theme) { return theme == kThemeOcean; }      // ("Animated Desktop": ocean_theme.h)
+static inline bool IsShellTheme(int32 theme) {
+    return IsQnxTheme(theme) || IsXpTheme(theme) || IsElevenTheme(theme) || IsOceanTheme(theme);
+}
 const float kQnxShelfWidth = 150.0f, kQnxBarHeight = 28.0f, kXpBarHeight = 30.0f,
-    kElevenBarHeight = 48.0f;
+    kElevenBarHeight = 48.0f, kOceanBarHeight = 104.0f;
 struct QnxDeskbarState { int32 location = -1; bool expanded = false, autoHide = false; };
 static QnxDeskbarState gQnxDeskbar;     // how the Deskbar was before it was hidden (location -1: it is where it was)
-bool gHideDeskbar[kThemeCount] = { false, true, true, true, true, true, true };
+bool gHideDeskbar[kThemeCount] = { false, true, true, true, true, true, true, true };
 // the widgets on the XP style and 11 style taskbars, chosen for each theme (Config > Themes)
 enum { kWidgetCpu = 1, kWidgetEyes = 2, kWidgetWorkspaces = 4, kWidgetAppCpu = 8, kWidgetTitles = 16, kWidgetCount = 5 };
 // The CPU indicator and the workspace switcher are the system's own, as in the dock's tray (ProcessController and
@@ -52,7 +55,7 @@ enum { kThemeBarPlain = 512, kThemeSelectorPlain = 1024 };
 static bool ThemeWidgetPlace(int32 theme, int widget, float& x, float& line) {
     static const int qnx[] = { 1, 3, 4 }, taskbar[] = { 0, 1, 2, 3, 4 };
     const bool isQnx = theme == 1 || theme == 2;       // (kThemeQnx and its dark one)
-    if (theme <= 0) return false;
+    if (theme <= 0 || theme == 7) return false;      // (7: the ocean pier has none yet)
     const int count = isQnx ? 3 : 5;
     for (int place = 0; place < count; ++place) {
         if ((isQnx ? qnx : taskbar)[place] != widget) continue;

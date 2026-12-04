@@ -92,7 +92,7 @@ $(RESTORE_TARGET): icon_restore.cpp icon_theme.h
 	$(CXX) -O2 -Wall -Wno-multichar $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(RESTORE_TARGET) icon_restore.cpp -lbe -ltranslation -lshared
 	mimeset -f $(RESTORE_TARGET)
 
-hdesktop.o: shell/tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/qnx_decor.h shell/wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
+hdesktop.o: shell/tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/ocean_theme.h shell/qnx_decor.h shell/wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
 
 # Link the graphical desktop client binary
 $(GUI_TARGET): $(GUI_OBJS) $(GUI_RSRCS)

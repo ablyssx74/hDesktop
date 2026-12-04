@@ -20,13 +20,14 @@ static const char* ThemeDecoratorName(int32 theme) {
 }
 
 static bool ThemeDecoratorsInstalled(int32 theme) {
+    if (IsOceanTheme(theme)) return true;      // (it has no window frames of its own: the ones in use stay)
     return DecoratorPairInstalled(IsXpTheme(theme) ? "Xfwm-xp" : IsElevenTheme(theme) ? "Xfwm-11" : "Xfwm-qnx");
 }
 
 // A theme's decorator comes light and dark: while one of the themes' decorators is the system's, it follows the theme
 // chosen here. Any other decorator is left alone.
 static void MatchWindowDecorator(int32 theme) {
-    if (!IsShellTheme(theme)) return;
+    if (!IsShellTheme(theme) || IsOceanTheme(theme)) return;
     BString current;             // (the add-on's path)
     if (!BPrivate::get_decorator(current)) return;
     const char* wanted = ThemeDecoratorName(theme);
@@ -48,7 +49,7 @@ static void SwitchWindowDecorator(int32 theme) {
     if (slash >= 0) name.Remove(0, slash + 1);
     const bool aThemes = IsThemeDecorator(name.String());
     if (!aThemes) gUserDecorator = current.String();
-    if (IsShellTheme(theme)) {
+    if (IsShellTheme(theme) && !IsOceanTheme(theme)) {
         const std::string wanted = FindDecorator(ThemeDecoratorName(theme), aThemes ? current.String() : nullptr);
         if (!wanted.empty() && wanted != current.String()) BPrivate::set_decorator(BString(wanted.c_str()));
     } else if (aThemes && !gUserDecorator.empty()
