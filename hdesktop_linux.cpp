@@ -4796,6 +4796,7 @@ struct Toplevel {
 class ToplevelManager {
 public:
     std::function<void()> onChanged;
+    std::function<void(const Toplevel*)> onRemoving;   // told at once, before the window is freed
 
     bool Available() const { return fBackend != kNone; }
     const char* BackendName() const {
@@ -4902,6 +4903,7 @@ private:
             if (it->get() == t) {
                 if (t->wlr) zwlr_foreign_toplevel_handle_v1_destroy(t->wlr);
                 if (t->plasma) org_kde_plasma_window_destroy(t->plasma);
+                if (onRemoving) onRemoving(t);
                 fWindows.erase(it);
                 break;
             }
@@ -6708,7 +6710,9 @@ private:
             }
             if (tip) g_variant_unref(tip);
         }
-        if (it->title.empty()) it->title = it->id;
+        // (an old kind of tray icon, a Windows program's under Wine for one, comes with no name and its window's number
+        // for an id: better no tooltip than the number)
+        if (it->title.empty() && it->id.find_first_not_of("0123456789") != std::string::npos) it->title = it->id;
         it->loaded = true;
         it->revision++;
         Changed();
@@ -7633,6 +7637,11 @@ public:
         ApplyGeometrySettings();
         wl_surface_commit(surface);
 
+        // (the dock's list is only brought up to date a little later, and may be drawn before that: a window that closes is
+        // taken out of it at once)
+        gToplevels.onRemoving = [this](const Toplevel* gone) {
+            for (auto& app : fApps) app.windows.erase(std::remove(app.windows.begin(), app.windows.end(), gone), app.windows.end());
+        };
         gToplevels.onChanged = [this]() { SyncApps(); RequestRender(); if (gWsPopup) gWsPopup->Refresh(); };
         gWorkspaces.onChanged = [this]() { SyncApps(); RequestRender(); if (gWsPopup) gWsPopup->Refresh(); Wallpaper::WorkspaceChanged(); };
         // The Tracker icon and the app list are built by SyncApps(), which normally runs
