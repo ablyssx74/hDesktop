@@ -210,6 +210,7 @@ struct Settings {
     int    openEffect = kEffectSpin;
     int    closeEffect = kEffectMelt;
     std::vector<std::string> docked;     // desktop file ids of the apps docked to hDesktop, in the order they were docked
+    std::map<std::string, std::string> customIcons;   // "Choose Icon...": app (desktop file id, or app_id) -> picture
     // the separators between the dock's parts: the two the dock starts with ("launchers", "trash") that were taken out,
     // and those put in elsewhere ("after:<part>")
     std::set<std::string> separatorsOff, separatorsOn;
@@ -778,6 +779,9 @@ static void SaveConfiguration() {
     saveList("docked", gSettings.docked);
     saveList("separators_off", {gSettings.separatorsOff.begin(), gSettings.separatorsOff.end()});
     saveList("separators_on", {gSettings.separatorsOn.begin(), gSettings.separatorsOn.end()});
+    std::vector<std::string> icons;
+    for (const auto& icon : gSettings.customIcons) icons.push_back(icon.first + "|" + icon.second);
+    saveList("custom_icons", icons);
 
     std::vector<const char*> favs;
     for (const auto& f : gSettings.favorites) favs.push_back(f.c_str());
@@ -940,6 +944,11 @@ static void LoadConfiguration() {
         return values;
     };
     gSettings.docked = loadList("docked");
+    gSettings.customIcons.clear();
+    for (const std::string& pair : loadList("custom_icons")) {
+        const size_t bar = pair.find('|');
+        if (bar != std::string::npos && bar > 0) gSettings.customIcons[pair.substr(0, bar)] = pair.substr(bar + 1);
+    }
     {
         const auto off = loadList("separators_off"), on = loadList("separators_on");
         gSettings.separatorsOff = {off.begin(), off.end()};
@@ -1998,6 +2007,263 @@ private:
 };
 
 static AppDatabase* gApps = nullptr;
+
+// ---- Launchers for programs without one ------------------------------------
+// A program run by hand (a Windows program under Wine, an unpacked download) has no .desktop file, and the dock can only
+// keep what has one. So docking it writes a launcher from the running process: its command line, its folder and, for a
+// Windows program, the Wine prefix and the program's own icon.
+static const char* const kOwnLauncherPrefix = "hdesktop-docked-";
+
+struct RunningProgram {
+    pid_t pid = 0;
+    std::vector<std::string> arguments;
+    std::string executable;    // /proc/<pid>/exe
+    std::string folder;        // working directory
+    std::string winePrefix, appImage;
+    bool wine = false;
+};
+
+static std::string ProcLink(pid_t pid, const char* what) {
+    char path[64], target[4096];
+    snprintf(path, sizeof(path), "/proc/%d/%s", static_cast<int>(pid), what);
+    const ssize_t length = readlink(path, target, sizeof(target) - 1);
+    if (length <= 0) return std::string();
+    std::string result(target, length);
+    const size_t gone = result.rfind(" (deleted)");     // (the program was updated while it ran)
+    if (gone != std::string::npos && gone + 10 == result.size()) result.resize(gone);
+    return result;
+}
+
+static std::vector<std::string> ProcList(pid_t pid, const char* what) {
+    std::vector<std::string> parts;
+    gchar* data = nullptr;
+    gsize length = 0;
+    const std::string path = "/proc/" + std::to_string(pid) + "/" + what;
+    if (!g_file_get_contents(path.c_str(), &data, &length, nullptr)) return parts;
+    for (gsize at = 0; at < length; ) {
+        const gsize size = strnlen(data + at, length - at);
+        parts.emplace_back(data + at, size);
+        at += size + 1;
+    }
+    g_free(data);
+    while (!parts.empty() && parts.back().empty()) parts.pop_back();   // (some programs pad their command line)
+    return parts;
+}
+
+static bool IsWindowsPath(const std::string& s) {
+    return s.size() > 3 && g_ascii_isalpha(s[0]) && s[1] == ':' && (s[2] == '\\' || s[2] == '/');
+}
+
+static bool ReadRunningProgram(pid_t pid, RunningProgram& program) {
+    program = RunningProgram();
+    program.pid = pid;
+    program.arguments = ProcList(pid, "cmdline");
+    program.executable = ProcLink(pid, "exe");
+    program.folder = ProcLink(pid, "cwd");
+    if (pid <= 0 || program.arguments.empty() || program.executable.empty()) return false;
+    for (const std::string& entry : ProcList(pid, "environ")) {
+        if (entry.compare(0, 11, "WINEPREFIX=") == 0) program.winePrefix = entry.substr(11);
+        else if (entry.compare(0, 9, "APPIMAGE=") == 0) program.appImage = entry.substr(9);
+    }
+    program.wine = IsWindowsPath(program.arguments[0]);
+    return true;
+}
+
+// The process of a window: the compositor tells (KWin), or it is looked for by the name the window goes by.
+static bool ProgramOfWindow(uint32_t pid, const std::string& appId, RunningProgram& program) {
+    if (appId.empty()) return false;
+    if (pid != 0) return pid != static_cast<uint32_t>(getpid()) && ReadRunningProgram(pid, program);
+    const std::string wanted = ToLower(appId);
+    DIR* proc = opendir("/proc");
+    if (proc == nullptr) return false;
+    bool found = false;
+    while (dirent* e = readdir(proc)) {
+        const pid_t candidate = atoi(e->d_name);
+        if (candidate <= 0 || candidate == getpid()) continue;
+        const std::vector<std::string> arguments = ProcList(candidate, "cmdline");
+        if (arguments.empty()) continue;
+        const size_t slash = arguments[0].find_last_of("/\\");
+        if (ToLower(arguments[0].substr(slash == std::string::npos ? 0 : slash + 1)) != wanted) continue;
+        found = ReadRunningProgram(candidate, program);
+        if (found) break;
+    }
+    closedir(proc);
+    return found;
+}
+
+// What to call it: the program's file name, without ".exe" or ".AppImage".
+static std::string ProgramName(const RunningProgram& program) {
+    std::string name = program.wine ? program.arguments[0]
+        : (!program.appImage.empty() ? program.appImage : program.executable);
+    const size_t slash = name.find_last_of("/\\");
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    if (dot != std::string::npos && dot > 0) {
+        const std::string ending = ToLower(name.substr(dot));
+        if (ending == ".exe" || ending == ".appimage") name.resize(dot);
+    }
+    return name;
+}
+
+// An argument of a desktop entry's Exec line (the key file's own escaping comes on top, by g_key_file_set_string()).
+static std::string ExecArgument(const std::string& argument) {
+    std::string quoted = "\"";
+    for (char c : argument) {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') quoted += '\\';
+        if (c == '%') quoted += '%';
+        quoted += c;
+    }
+    return quoted + "\"";
+}
+
+// The Unix path of a Windows path, as far as it can be told: Z: is the root, other drives are links in the prefix.
+static std::string UnixPathOf(const RunningProgram& program, const std::string& windows) {
+    const std::string prefix = program.winePrefix.empty() ? HomeDir() + "/.wine" : program.winePrefix;
+    std::string rest = windows.substr(2);
+    std::replace(rest.begin(), rest.end(), '\\', '/');
+    return prefix + "/dosdevices/" + static_cast<char>(g_ascii_tolower(windows[0])) + ":" + rest;
+}
+
+// The largest icon in a Windows program's resources, written as a PNG.
+static bool SaveWindowsIcon(const std::string& exe, const std::string& png) {
+    GMappedFile* file = g_mapped_file_new(exe.c_str(), FALSE, nullptr);
+    if (file == nullptr) return false;
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(g_mapped_file_get_contents(file));
+    const uint64_t size = g_mapped_file_get_length(file);
+    auto fits = [size](uint64_t at, uint64_t count) { return at <= size && count <= size - at; };
+    auto word = [&](uint64_t at) -> uint32_t { return fits(at, 2) ? data[at] | (data[at + 1] << 8) : 0; };
+    auto dword = [&](uint64_t at) -> uint32_t { return word(at) | (word(at + 2) << 16); };
+    std::vector<uint8_t> picture;
+    do {
+        if (word(0) != 0x5a4d) break;
+        const uint64_t pe = dword(0x3c);
+        if (dword(pe) != 0x4550) break;
+        const uint32_t sections = word(pe + 6), optionalSize = word(pe + 20);
+        const uint64_t optional = pe + 24;
+        const uint32_t resourceRva = dword(optional + (word(optional) == 0x20b ? 112 : 96) + 2 * 8);
+        auto offsetOf = [&](uint32_t rva) -> uint64_t {
+            for (uint32_t i = 0; i < sections; ++i) {
+                const uint64_t s = optional + optionalSize + i * 40;
+                const uint32_t address = dword(s + 12), raw = dword(s + 16);
+                if (rva >= address && rva - address < raw) return static_cast<uint64_t>(dword(s + 20)) + (rva - address);
+            }
+            return 0;
+        };
+        const uint64_t root = resourceRva ? offsetOf(resourceRva) : 0;
+        if (root == 0) break;
+        // the entry of a resource directory with this id, or the first one when id < 0
+        auto entry = [&](uint64_t directory, int id) -> uint32_t {
+            const uint32_t count = word(directory + 12) + word(directory + 14);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint64_t e = directory + 16 + i * 8;
+                if (!fits(e, 8)) break;
+                if (id < 0 || dword(e) == static_cast<uint32_t>(id)) return dword(e + 4);
+            }
+            return 0;
+        };
+        // type -> name -> language -> the bytes
+        auto resource = [&](int type, int name, uint64_t& at, uint32_t& length) -> bool {
+            uint32_t next = entry(root, type);
+            if (!(next & 0x80000000u)) return false;
+            next = entry(root + (next & 0x7fffffffu), name);
+            if (!(next & 0x80000000u)) return false;
+            next = entry(root + (next & 0x7fffffffu), -1);
+            if (next == 0 || (next & 0x80000000u)) return false;
+            at = offsetOf(dword(root + next));
+            length = dword(root + next + 4);
+            return at != 0 && length != 0 && fits(at, length);
+        };
+        uint64_t group = 0;
+        uint32_t groupLength = 0;
+        if (!resource(14, -1, group, groupLength)) break;          // RT_GROUP_ICON, the first: the program's icon
+        uint32_t best = 0, bestScore = 0;
+        uint64_t bestAt = 0;
+        for (uint32_t i = 0; i < word(group + 4) && 6 + (i + 1) * 14 <= groupLength; ++i) {
+            const uint64_t e = group + 6 + i * 14;
+            const uint32_t width = data[e] ? data[e] : 256, score = width * 64 + word(e + 6);
+            if (score > bestScore) { bestScore = score; best = word(e + 12); bestAt = e; }
+        }
+        uint64_t image = 0;
+        uint32_t imageLength = 0;
+        if (bestScore == 0 || !resource(3, static_cast<int>(best), image, imageLength)) break;     // RT_ICON
+        if (imageLength > 8 && memcmp(data + image, "\x89PNG", 4) == 0) {
+            picture.assign(data + image, data + image + imageLength);
+        } else {                                                    // a bitmap: give it the header of an .ico file
+            const uint8_t header[6] = {0, 0, 1, 0, 1, 0};
+            picture.assign(header, header + 6);
+            picture.insert(picture.end(), data + bestAt, data + bestAt + 8);
+            for (int i = 0; i < 4; ++i) picture.push_back((imageLength >> (8 * i)) & 0xff);
+            const uint8_t offset[4] = {22, 0, 0, 0};
+            picture.insert(picture.end(), offset, offset + 4);
+            picture.insert(picture.end(), data + image, data + image + imageLength);
+        }
+    } while (false);
+    g_mapped_file_unref(file);
+    if (picture.empty()) return false;
+    GdkPixbufLoader* loader = gdk_pixbuf_loader_new();
+    bool good = gdk_pixbuf_loader_write(loader, picture.data(), picture.size(), nullptr);
+    good = gdk_pixbuf_loader_close(loader, nullptr) && good;
+    GdkPixbuf* pixbuf = good ? gdk_pixbuf_loader_get_pixbuf(loader) : nullptr;
+    good = pixbuf != nullptr && gdk_pixbuf_save(pixbuf, png.c_str(), "png", nullptr, nullptr);
+    g_object_unref(loader);
+    return good;
+}
+
+// Writes the launcher; returns its desktop file id, or nothing when it could not be written.
+static std::string WriteLauncher(const RunningProgram& program, const std::string& appId, const std::string& themedIcon) {
+    std::string slug;
+    for (unsigned char c : ToLower(appId)) slug += g_ascii_isalnum(c) ? static_cast<char>(c) : '-';
+    if (slug.empty()) return std::string();
+
+    std::vector<std::string> command;
+    const std::string name = ProgramName(program);
+    std::string icon;
+    if (program.wine) {
+        std::string loader = "wine";
+        if (program.executable.compare(0, 5, "/usr/") != 0) {       // a Wine of one's own: the one beside what runs it
+            const std::string beside = program.executable.substr(0, program.executable.rfind('/') + 1) + "wine";
+            if (g_file_test(beside.c_str(), G_FILE_TEST_IS_EXECUTABLE)) loader = beside;
+        }
+        if (!program.winePrefix.empty()) command = {"env", "WINEPREFIX=" + program.winePrefix};
+        command.push_back(loader);
+        command.insert(command.end(), program.arguments.begin(), program.arguments.end());
+    } else {
+        const bool image = !program.appImage.empty();
+        command.push_back(image ? program.appImage : program.executable);
+        // (a program that rewrote its command line into one string is started without it)
+        const bool rewritten = program.arguments.size() == 1 && program.arguments[0].find(' ') != std::string::npos;
+        if (!image && !rewritten) command.insert(command.end(), program.arguments.begin() + 1, program.arguments.end());
+    }
+
+    if (program.wine) {
+        const std::string folder = std::string(g_get_user_data_dir()) + "/hdesktop/launcher-icons";
+        const std::string png = folder + "/" + slug + ".png";
+        g_mkdir_with_parents(folder.c_str(), 0755);
+        if (SaveWindowsIcon(UnixPathOf(program, program.arguments[0]), png)) icon = png;
+    }
+    if (icon.empty()) icon = !themedIcon.empty() ? themedIcon : (program.wine ? std::string("wine") : ToLower(name));
+
+    std::string exec;
+    for (const std::string& argument : command) exec += (exec.empty() ? "" : " ") + ExecArgument(argument);
+
+    GKeyFile* file = g_key_file_new();
+    g_key_file_set_string(file, "Desktop Entry", "Type", "Application");
+    g_key_file_set_string(file, "Desktop Entry", "Name", name.c_str());
+    g_key_file_set_string(file, "Desktop Entry", "Comment", "Added when it was docked to hDesktop");
+    g_key_file_set_string(file, "Desktop Entry", "Exec", exec.c_str());
+    if (!program.folder.empty()) g_key_file_set_string(file, "Desktop Entry", "Path", program.folder.c_str());
+    g_key_file_set_string(file, "Desktop Entry", "Icon", icon.c_str());
+    g_key_file_set_string(file, "Desktop Entry", "StartupWMClass", appId.c_str());
+    const std::string applications = std::string(g_get_user_data_dir()) + "/applications";
+    g_mkdir_with_parents(applications.c_str(), 0755);
+    const std::string id = kOwnLauncherPrefix + slug + ".desktop";
+    GError* error = nullptr;
+    const bool saved = g_key_file_save_to_file(file, (applications + "/" + id).c_str(), &error);
+    if (!saved) WarnLog("could not write a launcher: %s\n", error ? error->message : "?");
+    g_clear_error(&error);
+    g_key_file_free(file);
+    return saved ? id : std::string();
+}
 
 // =========================================================================
 // WAYLAND CORE
@@ -7507,7 +7773,10 @@ public:
     // ---- Launch / close effects (fEffectAppTeam / fClosingAppTeam) ---------
     // The .desktop database was reloaded: every AppEntry pointer is stale.
     void AppsReloaded() {
-        for (auto& app : fApps) app.entry = app.closing ? nullptr : gApps->Resolve(app.appId);
+        for (auto& app : fApps) {
+            app.entry = app.closing ? nullptr : gApps->Resolve(app.appId);
+            if (!app.closing) DeleteTexture(app.icon);     // (its launcher, and with it its icon, may be new)
+        }
         SyncApps();
         RequestRender();
     }
@@ -7797,7 +8066,23 @@ private:
     MenuItem DockMenuItem(const DockApp& app) {
         MenuItem item;
         const std::string id = !app.dockId.empty() ? app.dockId : (app.entry ? app.entry->id : std::string());
-        if (id.empty()) {
+        RunningProgram program;
+        if (id.empty() && !app.windows.empty()
+                && ProgramOfWindow(app.windows.front()->pid, app.appId, program)) {
+            // no launcher yet: docking it makes one
+            const std::string appId = app.appId, themed = app.windows.front()->themedIcon;
+            const std::string shown = ProgramName(program);
+            item.label = "Dock " + shown + " to hDesktop";
+            item.iconName = "list-add";
+            item.action = [this, program, appId, themed]() {
+                ChangeDock([program, appId, themed]() {
+                    const std::string made = WriteLauncher(program, appId, themed);
+                    if (made.empty()) return;
+                    if (!IsDocked(made)) gSettings.docked.push_back(made);
+                    // (GIO sees the new file by itself, and the dock and the drawer take it in from there)
+                });
+            };
+        } else if (id.empty()) {
             item.label = "This app cannot be docked";
             item.enabled = false;
         } else if (IsDocked(id)) {
@@ -7815,6 +8100,80 @@ private:
             item.action = [this, id]() { ChangeDock([id]() { if (!IsDocked(id)) gSettings.docked.push_back(id); }); };
         }
         return item;
+    }
+
+    // ---- Chosen icons -----------------------------------------------------
+    // What a chosen icon is remembered under. A program without a launcher goes by its app_id until docking gives it one.
+    static std::string IconOwner(const DockApp& app) {
+        if (app.tracker) return kTrackerKey;
+        return app.entry ? app.entry->id : app.appId;
+    }
+
+    static std::string ChosenIcon(const DockApp& app) {
+        for (const std::string& name : {IconOwner(app), app.tracker ? std::string() : app.appId}) {
+            auto it = gSettings.customIcons.find(name);
+            if (it != gSettings.customIcons.end()) return it->second;
+        }
+        return std::string();
+    }
+
+    // "Choose Icon...": the desktop's own file chooser, for a picture.
+    static void ChooseIconFile(std::function<void(std::string)> done) {
+        std::thread([done]() {
+            const char* start = g_get_user_special_dir(G_USER_DIRECTORY_PICTURES);
+            const std::string where = start != nullptr ? start : g_get_home_dir();
+            const char* kdialog[] = {"kdialog", "--title", "Choose Icon", "--getopenfilename", where.c_str(),
+                "Pictures (*.png *.svg *.svgz *.xpm *.ico *.jpg *.jpeg *.webp)", nullptr};
+            const char* zenity[] = {"zenity", "--title=Choose Icon", "--file-selection",
+                "--file-filter=Pictures | *.png *.svg *.svgz *.xpm *.ico *.jpg *.jpeg *.webp", nullptr};
+            std::string path;
+            for (const char** command : {kdialog, zenity}) {
+                gchar* out = nullptr;
+                gint status = 0;
+                const bool ran = g_spawn_sync(nullptr, const_cast<char**>(command), nullptr,
+                    static_cast<GSpawnFlags>(G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL), nullptr, nullptr, &out, nullptr,
+                    &status, nullptr);
+                if (ran && out != nullptr && status == 0) {
+                    path = out;
+                    while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+                }
+                g_free(out);
+                if (ran) break;                       // (cancelled: no second chooser)
+            }
+            RunLater([done, path]() { if (!path.empty()) done(path); });
+        }).detach();
+    }
+
+    void ReloadAppIcons() {
+        for (auto& app : fApps) if (!app.closing) DeleteTexture(app.icon);
+    }
+
+    void AddIconItems(std::vector<MenuItem>& items, const DockApp& app) {
+        const std::string owner = IconOwner(app), appId = app.tracker ? std::string() : app.appId;
+        if (owner.empty()) return;
+        MenuItem choose;
+        choose.label = "Choose Icon...";
+        choose.iconName = "preferences-desktop-icons";
+        choose.action = [this, owner]() {
+            ChooseIconFile([this, owner](std::string path) {
+                if (cairo_surface_t* s = gIconTheme->Load(path, 64)) cairo_surface_destroy(s);
+                else { WarnLog("not a picture hDesktop can show: %s\n", path.c_str()); return; }
+                ChangeDock([this, owner, path]() { gSettings.customIcons[owner] = path; ReloadAppIcons(); });
+            });
+        };
+        items.push_back(choose);
+        if (ChosenIcon(app).empty()) return;
+        MenuItem restore;
+        restore.label = "Restore Original Icon";
+        restore.iconName = "edit-undo";
+        restore.action = [this, owner, appId]() {
+            ChangeDock([this, owner, appId]() {
+                gSettings.customIcons.erase(owner);
+                if (!appId.empty()) gSettings.customIcons.erase(appId);
+                ReloadAppIcons();
+            });
+        };
+        items.push_back(restore);
     }
 
     // ---- Separators -------------------------------------------------------
@@ -7914,6 +8273,15 @@ private:
         int key = IconPixels(gSettings.baseIconSize);
         if (app.icon.id != 0 && app.iconKey == key) return;
         DeleteTexture(app.icon);
+        const std::string chosen = ChosenIcon(app);
+        if (!chosen.empty()) {
+            if (cairo_surface_t* s = gIconTheme->Load(chosen, key)) {     // (a picture that is gone: the usual icon)
+                app.icon = UploadTexture(s, gSettings.baseIconSize, gSettings.baseIconSize);
+                cairo_surface_destroy(s);
+                app.iconKey = key;
+                return;
+            }
+        }
         if (app.tracker) {
             // Haiku's own Tracker icon, whatever the desktop's theme; a theme chosen in the settings may bring one
             cairo_surface_t* s = gThemeTrackerPicture.empty() ? nullptr : IconTheme::LoadFile(gThemeTrackerPicture, key);
@@ -7926,6 +8294,9 @@ private:
             }
         }
         std::vector<std::string> names;
+        // (a launcher made when docking has the program's own icon, better than what KWin names for such windows)
+        const bool own = app.entry && app.entry->id.compare(0, strlen(kOwnLauncherPrefix), kOwnLauncherPrefix) == 0;
+        if (own) names.push_back(app.entry->iconName);
         for (Toplevel* t : app.windows) if (!t->themedIcon.empty()) { names.push_back(t->themedIcon); break; }
         if (app.entry) names.push_back(app.entry->iconName);
         names.push_back(app.appId);
@@ -9753,6 +10124,7 @@ private:
             open.action = [this, id]() { for (const auto& a : fApps) if (a.waiting && a.dockId == id) { StartDockedApp(a); break; } };
             items.push_back(open);
             items.push_back(MenuItem::Separator());
+            AddIconItems(items, app);
             items.push_back(DockMenuItem(app));
             return items;
         }
@@ -9783,7 +10155,11 @@ private:
             };
             items.push_back(folder("/", "drive-harddisk", "/"));
             items.push_back(folder("Home", "user-home", HomeDir()));
-            if (app.windows.empty()) return items;
+            if (app.windows.empty()) {
+                items.push_back(MenuItem::Separator());
+                AddIconItems(items, app);
+                return items;
+            }
             items.push_back(MenuItem::Separator());
         } else if (app.entry && app.entry->isFileManager) {
             // Tracker's right-click BNavMenu over the file system.
@@ -9822,10 +10198,9 @@ private:
             for (auto& a : fApps) if (a.key == key) for (Toplevel* t : a.windows) gToplevels.Close(t);
         };
         items.push_back(quit);
-        if (!app.tracker) {
-            items.push_back(MenuItem::Separator());
-            items.push_back(DockMenuItem(app));
-        }
+        items.push_back(MenuItem::Separator());
+        AddIconItems(items, app);
+        if (!app.tracker) items.push_back(DockMenuItem(app));
         return items;
     }
 
