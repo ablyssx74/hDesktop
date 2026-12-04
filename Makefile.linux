@@ -49,7 +49,15 @@ CXXFLAGS += -std=c++20 -Wall -Wextra -Wno-unused-parameter -I$(GEN_DIR) \
 CFLAGS   ?= -O2
 LIBS      = $(shell pkg-config --libs $(PKGS)) -lpthread
 
-all: $(TARGET)
+# The update window, a program of its own in Qt (left out where Qt 6 is not installed: a new version is then only announced).
+UPDATE_WINDOW = $(GEN_DIR)/hdesktop-update
+QT_PKGS = Qt6Widgets Qt6Network
+HAVE_QT := $(shell pkg-config --exists $(QT_PKGS) && echo yes)
+
+all: $(TARGET) $(if $(HAVE_QT),$(UPDATE_WINDOW))
+
+$(UPDATE_WINDOW): linux/update_window.cpp | $(GEN_DIR)
+	$(CXX) $(CXXFLAGS) -fPIC $$(pkg-config --cflags $(QT_PKGS)) $< -o $@ $(LDFLAGS) $$(pkg-config --libs $(QT_PKGS))
 
 $(GEN_DIR):
 	mkdir -p $@
@@ -75,8 +83,9 @@ $(GEN_DIR)/hdesktop_linux.o: hdesktop_linux.cpp VERSION $(GEN_DIR)/tracker-icon.
 $(TARGET): $(GEN_DIR)/hdesktop_linux.o $(PROTO_OBJECTS)
 	$(CXX) $^ -o $@ $(LDFLAGS) $(LIBS)
 
-install: $(TARGET)
+install: all
 	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)
+	$(if $(HAVE_QT),install -Dm755 $(UPDATE_WINDOW) $(DESTDIR)$(PREFIX)/lib/hdesktop/hdesktop-update)
 	sed 's|@BINDIR@|$(PREFIX)/bin|g' linux/hdesktop.desktop.in > $(GEN_DIR)/hdesktop.desktop
 	install -Dm644 $(GEN_DIR)/hdesktop.desktop $(DESTDIR)$(PREFIX)/share/applications/hdesktop.desktop
 	install -Dm644 linux/hdesktop-autostart.desktop.in $(DESTDIR)$(PREFIX)/share/hdesktop/hdesktop-autostart.desktop

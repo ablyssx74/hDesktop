@@ -13940,6 +13940,40 @@ static void SendNotification(const std::string& title, const std::string& body,
     g_object_unref(bus);
 }
 
+// The update window (linux/update_window.cpp, a program of its own, in Qt): what changed, the download with its checksum,
+// the install. It is under build/ in a source tree, in ../lib/hdesktop once installed. False when it is not there.
+static bool StartUpdateWindow(const std::string& remote)
+{
+    int a = 0, b = 0, c = 0;
+    const char* digits = remote.c_str();
+    while (*digits != '\0' && !g_ascii_isdigit(*digits))
+        digits++;
+    if (sscanf(digits, "%d.%d.%d", &a, &b, &c) != 3)
+        return false;
+    const std::string version = std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c);
+    char* number = g_file_read_link("/proc/self/exe", nullptr);
+    if (number == nullptr)
+        return false;
+    char* here = g_path_get_dirname(number);
+    g_free(number);
+    const std::string folder = here;
+    g_free(here);
+    const char* running = APP_LOCAL_VERSION;
+    while (*running != '\0' && !g_ascii_isdigit(*running))
+        running++;
+    for (const std::string& program : {folder + "/build/linux/hdesktop-update", folder + "/../lib/hdesktop/hdesktop-update"}) {
+        if (!g_file_test(program.c_str(), G_FILE_TEST_IS_EXECUTABLE))
+            continue;
+        char* quoted = g_shell_quote(program.c_str());
+        // (in a scope of its own, so that restarting hDesktop from it does not end it)
+        RunDetached(std::string(quoted) + " --name hDesktop --repo ablyssx74/hdesktop --package hdesktop-git --tag v" + version
+            + " --version " + version + " --running " + running + " --pid " + std::to_string(getpid()));
+        g_free(quoted);
+        return true;
+    }
+    return false;
+}
+
 static void StartUpdateChecker() {
     if (!gSettings.checkForUpdates) return;
     std::thread([]() {
@@ -13965,12 +13999,13 @@ static void StartUpdateChecker() {
         std::string remote = Trim(buffer);
         DebugLog("update check: local %s, remote %s\n", APP_LOCAL_VERSION, remote.c_str());
         if (!remote.empty() && FlattenVersion(remote.c_str()) > FlattenVersion(APP_LOCAL_VERSION)) {
-            auto* text = new std::string("A newer version of hDesktop is available! (" + remote + ")");
             g_idle_add([](gpointer p) -> gboolean {
-                auto* t = static_cast<std::string*>(p);
-                std::string message = *t;
-                delete t;
-                // A desktop notification first; with no notification server
+                auto* newer = static_cast<std::string*>(p);
+                const std::string remote = *newer;
+                delete newer;
+                if (StartUpdateWindow(remote)) return G_SOURCE_REMOVE;
+                const std::string message = "A newer version of hDesktop is available! (" + remote + ")";
+                // Without that window: a desktop notification first; with no notification server
                 // answering, the dock's own alert says it instead.
                 SendNotification("Update Available", message, [message](bool shown) {
                     DebugLog("update notification %s\n", shown ? "shown" : "failed, showing an alert");
@@ -13981,7 +14016,7 @@ static void StartUpdateChecker() {
                         }, 1);
                 });
                 return G_SOURCE_REMOVE;
-            }, text);
+            }, new std::string(remote));
         } else if (!remote.empty()) {
             DebugLog("update check: up to date\n");
         }

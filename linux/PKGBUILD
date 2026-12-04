@@ -7,7 +7,7 @@ pkgdesc="hDesktop OpenGL dock for Wayland (KDE Plasma, Hyprland, Sway, niri, lab
 arch=('x86_64' 'aarch64')
 url="https://github.com/ablyssx74/hDesktop"
 license=('MIT')
-depends=('wayland' 'libglvnd' 'mesa' 'cairo' 'pango' 'librsvg' 'gdk-pixbuf2' 'glib2' 'libpulse' 'curl' 'libxkbcommon' 'pipewire')
+depends=('wayland' 'libglvnd' 'mesa' 'cairo' 'pango' 'librsvg' 'gdk-pixbuf2' 'glib2' 'libpulse' 'curl' 'libxkbcommon' 'pipewire' 'qt6-base')
 makedepends=('git')
 optdepends=('pavucontrol: mixer opened by clicking the volume bar'
             'power-profiles-daemon: "Power saving" toggle in the CPU menu')
