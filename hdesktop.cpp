@@ -5903,6 +5903,9 @@ public:
 // drawer, shows through the panel's fill, as in Cricket's "Capture desktop wallpaper". Made by DrawerFrameView (which owns it,
 // window sized); DrawerView draws its background from it too, so that the two meet without a seam.
 static BBitmap* gDrawerWallBitmap = nullptr;
+// With a compositor: the see-through panel's picture (the fill with its own alpha), for the drawer's scroll bar to draw under
+// its thumb. Made and owned by DrawerFrameView too.
+static BBitmap* gDrawerPanelBitmap = nullptr;
 
 // The part of the Desktop as it is now that lies under `region` (screen coordinates): the colour of the workspace, the picture over
 // it as Tracker's Backgrounds placed it. The caller does not delete it (the last one is kept: the drawer opens often).
@@ -6800,6 +6803,7 @@ public:
                     row[px * 4 + 3] = static_cast<uint8>(std::lround(255.0f * opacity * cover));
                 }
             }
+            gDrawerPanelBitmap = fPanel;
             return;
         }
         if (!gCompositor && gDrawerTransparency > 0) {
@@ -6851,6 +6855,7 @@ public:
 
     ~DrawerFrameView() {
         if (gDrawerWallBitmap == fWall) gDrawerWallBitmap = nullptr;
+        if (gDrawerPanelBitmap == fPanel) gDrawerPanelBitmap = nullptr;
         for (int i = 0; i < 4; ++i) delete fCorner[i];
         delete fPanel;
         delete fWall;
@@ -6888,8 +6893,9 @@ private:
 };
 
 
-// The drawer's scroll bar over the wallpaper (no compositor): the system's scroll bar paints a dark trough of its own, which shows
-// as a black box in the panel. This one draws the wallpaper under it, as the panel has it, and only the thumb, a rounded pill.
+// The drawer's scroll bar in the Snake look: the system's scroll bar paints a dark trough of its own, which shows as a black box
+// in the panel. This one draws what the panel has under it (the see-through picture, the wallpaper, or the plain fill) and only
+// the thumb, a rounded pill.
 class WallScrollBar : public BScrollBar {
 public:
     WallScrollBar(BRect frame, BView* target)
@@ -6898,11 +6904,17 @@ public:
     }
 
     virtual void Draw(BRect updateRect) {
-        if (gDrawerWallBitmap == nullptr || Window() == nullptr) { BScrollBar::Draw(updateRect); return; }
-        SetDrawingMode(B_OP_COPY);
-        const BPoint at = ConvertToScreen(BPoint(0, 0)) - Window()->Frame().LeftTop();
-        const BRect source = Bounds().OffsetByCopy(at) & gDrawerWallBitmap->Bounds();
-        if (source.IsValid()) DrawBitmap(gDrawerWallBitmap, source, source.OffsetByCopy(-at));
+        if (Window() == nullptr) return;
+        SetDrawingMode(B_OP_COPY);                   // (copies the panel's alpha too)
+        const BBitmap* under = gDrawerPanelBitmap != nullptr ? gDrawerPanelBitmap : gDrawerWallBitmap;
+        if (under != nullptr) {
+            const BPoint at = ConvertToScreen(BPoint(0, 0)) - Window()->Frame().LeftTop();
+            const BRect source = Bounds().OffsetByCopy(at) & under->Bounds();
+            if (source.IsValid()) DrawBitmap(under, source, source.OffsetByCopy(-at));
+        } else {
+            SetHighColor(DrawerFill());
+            FillRect(Bounds());
+        }
         const BRect thumb = ThumbRect();
         if (!thumb.IsValid()) return;
         rgb_color color = DrawerHot();
@@ -6999,29 +7011,19 @@ public:
             const float inset = 12.0f;
             BRect inner = Bounds().InsetByCopy(inset, inset);
             inner.right -= B_V_SCROLL_BAR_WIDTH;
-            if (gDrawerWallBitmap != nullptr) {
-                // over the wallpaper: the view and its own scroll bar, which draws no dark trough. The view makes itself as tall
-                // as its contents, so it lies in a plain view of the visible size, which clips it (as the scroll view did).
-                BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_ALL, 0);
-                clip->SetViewColor(B_TRANSPARENT_COLOR);
-                panel->AddChild(clip);
-                DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
-                clip->AddChild(drawerView);
-                WallScrollBar* bar = new WallScrollBar(BRect(inner.right + 1.0f, inner.top, inner.right + B_V_SCROLL_BAR_WIDTH,
-                    inner.bottom), drawerView);
-                panel->AddChild(bar);
-                bar->SetTarget(drawerView);
-                drawerView->fOwnBar = bar;
-            } else {
-                DrawerView* drawerView = new DrawerView(inner);
-                BScrollView* scrollView = new BScrollView("DashboardScroll", drawerView,
-                    B_FOLLOW_ALL, 0, false, true, B_NO_BORDER);
-                if (DrawerIsTranslucent()) {
-                    scrollView->SetViewColor(B_TRANSPARENT_COLOR);
-                    scrollView->SetFlags(scrollView->Flags() | B_TRANSPARENT_BACKGROUND);
-                }
-                panel->AddChild(scrollView);
-            }
+            // the view and its own scroll bar, which draws no dark trough. The view makes itself as tall as its contents, so it
+            // lies in a plain view of the visible size, which clips it (as a scroll view would).
+            BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_ALL, 0);
+            if (DrawerIsTranslucent()) clip->SetFlags(clip->Flags() | B_TRANSPARENT_BACKGROUND);
+            clip->SetViewColor(DrawerIsTranslucent() || gDrawerWallBitmap != nullptr ? B_TRANSPARENT_COLOR : DrawerFill());
+            panel->AddChild(clip);
+            DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
+            clip->AddChild(drawerView);
+            WallScrollBar* bar = new WallScrollBar(BRect(inner.right + 1.0f, inner.top, inner.right + B_V_SCROLL_BAR_WIDTH,
+                inner.bottom), drawerView);
+            panel->AddChild(bar);
+            bar->SetTarget(drawerView);
+            drawerView->fOwnBar = bar;
         } else {
             BRect bounds = Bounds();
             bounds.right -= B_V_SCROLL_BAR_WIDTH;
