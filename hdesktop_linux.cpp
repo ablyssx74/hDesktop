@@ -166,12 +166,15 @@ enum IconEffect {
     kEffectSpin,
     kEffectIllusion,
     kEffectWobble,
-    kEffectExplode,
+    kEffectExplode,        // opening it runs backwards: "Implode"
+    kEffectMelt,
+    kEffectTornado,
+    kEffectBubbles,
     kEffectCount
 };
 
 static const char* const kEffectNames[kEffectCount] = {
-    "None", "Bounce", "Spin", "Illusion", "Wobble", "Explode"
+    "None", "Bounce", "Spin", "Illusion", "Wobble", "Explode", "Melt", "Tornado", "Bubbles"
 };
 
 struct Settings {
@@ -200,12 +203,23 @@ struct Settings {
     bool   menuColorAuto = true;                  // the menus' and the drawer's panel color follows the selector color...
     int    menuColor[3] = {185, 200, 234};        // ...unless it is set here (Settings > Menu & Drawer Color)
     int    effectDurationMs = 750;
+    int    dockShelf = 1;                      // Dock Style: 0 the upright panel, 1 a flat shelf that mirrors the icons
+    bool   dockFollowWallpaper = false;        // the dock's panel is the wallpaper behind it, softly blurred
+    bool   accentFollowWallpaper = true;       // the selector colour is taken from the wallpaper
     int    previewWidth = 180;        // window preview card width (logical px); height follows 180:110
     int    openEffect = kEffectSpin;
-    int    closeEffect = kEffectNone;
+    int    closeEffect = kEffectMelt;
+    std::vector<std::string> docked;     // desktop file ids of the apps docked to hDesktop, in the order they were docked
+    // the separators between the dock's parts: the two the dock starts with ("launchers", "trash") that were taken out,
+    // and those put in elsewhere ("after:<part>")
+    std::set<std::string> separatorsOff, separatorsOn;
     std::set<std::string> favorites;  // desktop file ids, e.g. "org.kde.dolphin.desktop"
     std::string output;               // wl_output name to put the dock on; empty = compositor's choice
     std::string iconTheme;            // empty = follow the desktop's theme
+    // Config > Look > Icon Theme: one of the themes shared with the Haiku build and SnakeTracker; empty = "My icons"
+    std::string snakeTheme;
+    bool snakeThemeDesktop = true;    // the desktop's other programs get it too
+    std::string snakeThemeBefore;     // the desktop's own theme while one of those is in its place
     // Click actions for widgets whose Haiku targets (Time / Media preferences,
     // Tracker) have no single Linux equivalent. Empty = auto-detect.
     std::string clockCommand;
@@ -226,7 +240,9 @@ struct Settings {
 // The picture each workspace has when "a picture of its own on each workspace" is on: workspace id -> file (kept between runs)
 static std::map<std::string, std::string> gWallpaperByWorkspace;
 
-namespace Wallpaper { static void WorkspaceChanged(); }   // (defined with the rest of the wallpaper code, further down)
+namespace Wallpaper { static void WorkspaceChanged(); }
+static bool OnKdePlasma();
+static void RedrawConfigPanel();   // (defined with the rest of the wallpaper code, further down)
 
 static const int kWallpaperMinutes[] = {1, 5, 15, 30, 60, 360, 1440};
 static const int kWallpaperIntervals = sizeof(kWallpaperMinutes) / sizeof(kWallpaperMinutes[0]);
@@ -235,8 +251,453 @@ static const int kWallpaperFillModes[] = {2, 1, 0, 3};
 
 static Settings gSettings;
 
+namespace SnakeWallpaperColor {
+
+struct Rgb { uint8_t red, green, blue; };
+
+struct Lab {
+    float l, a, b;
+};
+
+struct Sample {        // (outside the function: gcc 2 takes no local type for a vector)
+    float r, g, b;
+    Lab lab;
+};
+
+static inline float
+Linear(float c)
+{
+    c /= 255.0f;
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+static inline Lab
+ToLab(float red, float green, float blue)
+{
+    const float r = Linear(red), g = Linear(green), b = Linear(blue);
+    const float x = (0.4124f * r + 0.3576f * g + 0.1805f * b) / 0.95047f;
+    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+    const float z = (0.0193f * r + 0.1192f * g + 0.9505f * b) / 1.08883f;
+    const float fx = x > 0.008856f ? cbrtf(x) : 7.787f * x + 16.0f / 116.0f;
+    const float fy = y > 0.008856f ? cbrtf(y) : 7.787f * y + 16.0f / 116.0f;
+    const float fz = z > 0.008856f ? cbrtf(z) : 7.787f * z + 16.0f / 116.0f;
+    Lab lab = { 116.0f * fy - 16.0f, 500.0f * (fx - fy), 200.0f * (fy - fz) };
+    return lab;
+}
+
+static inline float
+Distance(const Lab& one, const Lab& two)
+{
+    const float l = one.l - two.l, a = one.a - two.a, b = one.b - two.b;
+    return sqrtf(l * l + a * a + b * b);
+}
+
+static inline float
+Channel(float p, float q, float t)
+{
+    if (t < 0)
+        t += 1;
+    if (t > 1)
+        t -= 1;
+    if (t < 1.0f / 6)
+        return p + (q - p) * 6 * t;
+    if (t < 0.5f)
+        return q;
+    if (t < 2.0f / 3)
+        return p + (q - p) * (2.0f / 3 - t) * 6;
+    return p;
+}
+
+// The color with its hue kept, its lightness and saturation in a range that makes a selector.
+static inline Rgb
+Readable(float red, float green, float blue)
+{
+    const float r = red / 255, g = green / 255, b = blue / 255;
+    const float high = std::max(r, std::max(g, b)), low = std::min(r, std::min(g, b));
+    float lightness = (high + low) / 2, saturation = 0, hue = 0;
+    if (high > low) {
+        const float span = high - low;
+        saturation = lightness > 0.5f ? span / (2 - high - low) : span / (high + low);
+        if (high == r)
+            hue = (g - b) / span + (g < b ? 6 : 0);
+        else if (high == g)
+            hue = (b - r) / span + 2;
+        else
+            hue = (r - g) / span + 4;
+        hue /= 6;
+    }
+    lightness = std::min(0.66f, std::max(0.42f, lightness));
+    if (saturation > 0.08f)
+        saturation = std::max(0.55f, saturation);
+    const float q = lightness < 0.5f ? lightness * (1 + saturation) : lightness + saturation - lightness * saturation;
+    const float p = 2 * lightness - q;
+    Rgb color;
+    color.red = (uint8_t)(Channel(p, q, hue + 1.0f / 3) * 255 + 0.5f);
+    color.green = (uint8_t)(Channel(p, q, hue) * 255 + 0.5f);
+    color.blue = (uint8_t)(Channel(p, q, hue - 1.0f / 3) * 255 + 0.5f);
+    return color;
+}
+
+// The color a picture (B, G, R, x) suggests. False when it has none worth taking (it is nearly without color).
+static inline bool
+Suggest(const uint8_t* bits, int width, int height, int stride, Rgb* color)
+{
+    if (width < 4 || height < 4)
+        return false;
+    // a grid of samples, each the mean of a few pixels
+    const int columns = std::min(width, 160), rows = std::min(height, 90);
+    std::vector<Sample> samples;
+    samples.reserve((size_t)columns * rows);
+            for (int row = 0; row < rows; row++) {
+        for (int column = 0; column < columns; column++) {
+            const int left = column * width / columns, right = std::max(left + 1, (column + 1) * width / columns);
+            const int top = row * height / rows, bottom = std::max(top + 1, (row + 1) * height / rows);
+            const int stepX = std::max(1, (right - left) / 4), stepY = std::max(1, (bottom - top) / 4);
+            float r = 0, g = 0, b = 0;
+            int count = 0;
+            for (int y = top; y < bottom; y += stepY) {
+                for (int x = left; x < right; x += stepX) {
+                    const uint8_t* pixel = bits + y * stride + x * 4;
+                    b += pixel[0];
+                    g += pixel[1];
+                    r += pixel[2];
+                    count++;
+                }
+            }
+            Sample sample = { r / count, g / count, b / count, { 0, 0, 0 } };
+            sample.lab = ToLab(sample.r, sample.g, sample.b);
+            samples.push_back(sample);
+        }
+    }
+
+    // eight groups of alike colors, started far apart
+    const int kGroups = 8;
+    Lab centers[kGroups];
+    centers[0] = samples[0].lab;
+    for (int k = 1; k < kGroups; k++) {
+        float farthest = -1;
+        for (size_t i = 0; i < samples.size(); i += 7) {
+            float nearest = 1e9f;
+            for (int j = 0; j < k; j++)
+                nearest = std::min(nearest, Distance(samples[i].lab, centers[j]));
+            if (nearest > farthest) {
+                farthest = nearest;
+                centers[k] = samples[i].lab;
+            }
+        }
+    }
+    std::vector<int> group(samples.size(), 0);
+    int counts[kGroups];
+    float sums[kGroups][6];
+    for (int turn = 0; turn < 12; turn++) {
+        for (int k = 0; k < kGroups; k++) {
+            counts[k] = 0;
+            for (int c = 0; c < 6; c++)
+                sums[k][c] = 0;
+        }
+        for (size_t i = 0; i < samples.size(); i++) {
+            int best = 0;
+            float nearest = 1e9f;
+            for (int k = 0; k < kGroups; k++) {
+                const float distance = Distance(samples[i].lab, centers[k]);
+                if (distance < nearest) {
+                    nearest = distance;
+                    best = k;
+                }
+            }
+            counts[best]++;
+            const Sample& s = samples[i];
+            const float values[6] = { s.lab.l, s.lab.a, s.lab.b, s.r, s.g, s.b };
+            for (int c = 0; c < 6; c++)
+                sums[best][c] += values[c];
+        }
+        for (int k = 0; k < kGroups; k++) {
+            if (counts[k] == 0)
+                continue;
+            centers[k].l = sums[k][0] / counts[k];
+            centers[k].a = sums[k][1] / counts[k];
+            centers[k].b = sums[k][2] / counts[k];
+        }
+    }
+
+    Lab mean = { 0, 0, 0 };
+    for (int k = 0; k < kGroups; k++) {
+        mean.l += sums[k][0] / samples.size();
+        mean.a += sums[k][1] / samples.size();
+        mean.b += sums[k][2] / samples.size();
+    }
+    int chosen = -1;
+    float most = 0;
+    for (int k = 0; k < kGroups; k++) {
+        const float share = (float)counts[k] / samples.size();
+        if (counts[k] == 0 || share < 0.004f)
+            continue;
+        const float chroma = hypotf(centers[k].a, centers[k].b);
+        const float score = (Distance(centers[k], mean) + 10) * powf(chroma + 4, 1.6f) * powf(share, 0.25f);
+        if (score > most) {
+            most = score;
+            chosen = k;
+        }
+    }
+    if (chosen < 0 || hypotf(centers[chosen].a, centers[chosen].b) < 12.0f) {
+        // A muted picture: no color stands out, so the tint it has most of is taken (made as strong as the others by
+        // Readable()). A picture in black and white, whose faint casts stay under the limits, has none.
+        chosen = -1;
+        most = 0;
+        for (int k = 0; k < kGroups; k++) {
+            const float share = (float)counts[k] / samples.size();
+            const float chroma = hypotf(centers[k].a, centers[k].b);
+            if (share < 0.03f || chroma < 5.0f)
+                continue;
+            if (share * chroma > most) {
+                most = share * chroma;
+                chosen = k;
+            }
+        }
+        if (chosen < 0)
+            return false;
+    }
+    *color = Readable(sums[chosen][3] / counts[chosen], sums[chosen][4] / counts[chosen], sums[chosen][5] / counts[chosen]);
+    return true;
+}
+
+}    // namespace SnakeWallpaperColor
+
+// The wallpaper behind the dock, for "Dock Background Follows Current Wallpaper", and the colour it suggests for the
+// selector. The picture is the one Plasma shows (its settings are read); on other compositors there is none to ask for,
+// and the chosen colours stay.
+namespace DockWallpaper {
+
+static std::vector<uint8_t> sPixels;                 // the blurred picture of the whole screen, BGRA, small
+static int sWidth = 0, sHeight = 0;
+static int sSerial = 0;                              // changes when sPixels does; 0: none yet
+static float sMean[3] = {0, 0, 0};                   // R, G, B (0..1) of the strip at the dock's edge
+static bool sHaveAccent = false;
+static SnakeWallpaperColor::Rgb sAccent = {0, 0, 0};
+static std::string sSeen;
+
+static bool Panel() { return gSettings.dockFollowWallpaper && sSerial != 0 && !sPixels.empty(); }
+
+struct Source {
+    std::string path;
+    int fill = 2;                       // Plasma's FillMode
+    int ground[3] = {0, 0, 0};
+};
+
+// A wallpaper package is a folder: its largest picture.
+static std::string PackagePicture(const std::string& folder) {
+    const std::string images = folder + (folder.back() == '/' ? "" : "/") + "contents/images";
+    GDir* d = g_dir_open(images.c_str(), 0, nullptr);
+    if (d == nullptr) return "";
+    std::string best;
+    long most = -1;
+    while (const char* name = g_dir_read_name(d)) {
+        long w = 0, h = 0;
+        if (sscanf(name, "%ldx%ld", &w, &h) != 2) w = h = 0;
+        if (w * h > most) { most = w * h; best = images + "/" + name; }
+    }
+    g_dir_close(d);
+    return best;
+}
+
+static Source PlasmaSource() {
+    const std::string config = g_get_user_config_dir();
+    std::string activity;
+    GKeyFile* kf = g_key_file_new();
+    if (g_key_file_load_from_file(kf, (config + "/kactivitymanagerdrc").c_str(), G_KEY_FILE_NONE, nullptr)) {
+        if (char* value = g_key_file_get_string(kf, "main", "currentActivity", nullptr)) { activity = value; g_free(value); }
+    }
+    g_key_file_free(kf);
+    std::map<std::string, std::map<std::string, std::string>> groups;
+    if (FILE* f = fopen((config + "/plasma-org.kde.plasma.desktop-appletsrc").c_str(), "r")) {
+        char line[4096];
+        std::string group;
+        while (fgets(line, sizeof(line), f)) {
+            std::string text = line;
+            while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+            if (!text.empty() && text[0] == '[') { group = text; continue; }
+            const size_t equals = text.find('=');
+            if (equals != std::string::npos) groups[group][text.substr(0, equals)] = text.substr(equals + 1);
+        }
+        fclose(f);
+    }
+    Source found;
+    int bestRank = -1;
+    for (auto& entry : groups) {
+        if (entry.second.count("lastScreen") == 0 || entry.second["lastScreen"] != "0") continue;
+        auto general = groups.find(entry.first + "[Wallpaper][org.kde.image][General]");
+        if (general == groups.end() || general->second.count("Image") == 0) continue;
+        const int rank = entry.second["activityId"] == activity ? 1 : 0;
+        if (rank <= bestRank) continue;
+        bestRank = rank;
+        Source s;
+        s.path = general->second["Image"];
+        if (s.path.compare(0, 7, "file://") == 0) {
+            if (char* plain = g_filename_from_uri(s.path.c_str(), nullptr, nullptr)) { s.path = plain; g_free(plain); }
+            else s.path = s.path.substr(7);
+        }
+        if (general->second.count("FillMode")) s.fill = atoi(general->second["FillMode"].c_str());
+        if (general->second.count("Color"))
+            sscanf(general->second["Color"].c_str(), "%d,%d,%d", &s.ground[0], &s.ground[1], &s.ground[2]);
+        found = s;
+    }
+    struct stat info;
+    if (!found.path.empty() && stat(found.path.c_str(), &info) == 0 && S_ISDIR(info.st_mode))
+        found.path = PackagePicture(found.path);
+    return found;
+}
+
+static void MakeBackdrop(const std::vector<uint8_t>& picture, float imageW, float imageH, int pictureW, int pictureH,
+        int stride, int fill, const int* ground, float screenW, float screenH) {
+    const int shrink = 12;
+    const int width = std::max(2, static_cast<int>(screenW) / shrink), height = std::max(2, static_cast<int>(screenH) / shrink);
+    const bool usable = !picture.empty();
+    const float ownW = (fill == 6 || (fill >= 3 && fill <= 5)) ? static_cast<float>(std::max(1, pictureW)) : imageW;
+    const float ownH = (fill == 6 || (fill >= 3 && fill <= 5)) ? static_cast<float>(std::max(1, pictureH)) : imageH;
+    const float pictureW_ = usable ? imageW / ownW : 1.0f, pictureH_ = usable ? imageH / ownH : 1.0f;
+    imageW = ownW;
+    imageH = ownH;
+    std::vector<float> small(static_cast<size_t>(width) * height * 3), smooth;
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float sum[3] = { 0.0f, 0.0f, 0.0f };
+            for (int j = 0; j < 3; ++j) {
+                for (int i = 0; i < 3; ++i) {
+                    const float sx = (x + (i + 0.5f) / 3.0f) * screenW / width;
+                    const float sy = (y + (j + 0.5f) / 3.0f) * screenH / height;
+                    float ix = -1.0f, iy = -1.0f;
+                    if (usable) {     // (the picture placed as Plasma's FillMode says)
+                        if (fill == 6) {
+                            ix = sx - (screenW - imageW) / 2.0f;
+                            iy = sy - (screenH - imageH) / 2.0f;
+                        } else if (fill == 0) {
+                            ix = sx * imageW / screenW;          // stretched
+                            iy = sy * imageH / screenH;
+                        } else if (fill >= 3 && fill <= 5) {
+                            ix = std::fmod(sx - (screenW - imageW) / 2.0f, imageW);
+                            iy = std::fmod(sy - (screenH - imageH) / 2.0f, imageH);
+                            if (ix < 0.0f) ix += imageW;
+                            if (iy < 0.0f) iy += imageH;
+                        } else {
+                            // (scaled and cropped, or the whole picture shown)
+                            const float scale = fill == 1 ? std::min(screenW / imageW, screenH / imageH)
+                                : std::max(screenW / imageW, screenH / imageH);
+                            ix = (sx - (screenW - imageW * scale) / 2.0f) / scale;
+                            iy = (sy - (screenH - imageH * scale) / 2.0f) / scale;
+                        }
+                    }
+                    if (ix >= 0.0f && iy >= 0.0f && ix < imageW && iy < imageH) {
+                        const uint8_t* pixel = picture.data()
+                            + static_cast<size_t>(iy * pictureH_) * (stride) + static_cast<size_t>(ix * pictureW_) * 4;
+                        sum[0] += pixel[0]; sum[1] += pixel[1]; sum[2] += pixel[2];
+                    } else {
+                        sum[0] += ground[2]; sum[1] += ground[1]; sum[2] += ground[0];
+                    }
+                }
+            }
+            for (int c = 0; c < 3; ++c) small[(static_cast<size_t>(y) * width + x) * 3 + c] = sum[c] / 9.0f;
+        }
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        smooth = small;
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                for (int c = 0; c < 3; ++c) {
+                    float sum = 0.0f;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            sum += small[(static_cast<size_t>(std::max(0, std::min(height - 1, y + dy))) * width
+                                + std::max(0, std::min(width - 1, x + dx))) * 3 + c];
+                    smooth[(static_cast<size_t>(y) * width + x) * 3 + c] = sum / 9.0f;
+                }
+            }
+        }
+        small.swap(smooth);
+    }
+    // the veil, darker over a dark picture and lighter over a light one, as judged where the dock is
+    const int strip = std::max(1, height / 7);
+    const int first = (gSettings.dockLocation == kDockLocationTop) ? 0 : height - strip;
+    float mean[3] = { 0.0f, 0.0f, 0.0f };
+    for (int y = first; y < first + strip; ++y)
+        for (int x = 0; x < width; ++x)
+            for (int c = 0; c < 3; ++c) mean[c] += small[(static_cast<size_t>(y) * width + x) * 3 + c];
+    for (int c = 0; c < 3; ++c) mean[c] /= static_cast<float>(strip) * width;
+    const bool dark = 0.0722f * mean[0] + 0.7152f * mean[1] + 0.2126f * mean[2] < 135.0f;
+    const float veil = dark ? 0.0f : 255.0f, strength = dark ? 0.35f : 0.40f;
+
+    sWidth = width;
+    sHeight = height;
+    sPixels.assign(static_cast<size_t>(width) * height * 4, 255);
+    for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
+        for (int c = 0; c < 3; ++c)
+            sPixels[i * 4 + c] = static_cast<uint8_t>(small[i * 3 + c] + (veil - small[i * 3 + c]) * strength + 0.5f);
+    for (int c = 0; c < 3; ++c) sMean[c] = (mean[2 - c] + (veil - mean[2 - c]) * strength) / 255.0f;
+    ++sSerial;
+}
+
+// Called a couple of times a second: true when the picture or the colour has changed.
+static bool Follow(int screenW, int screenH) {
+    if (!gSettings.dockFollowWallpaper && !gSettings.accentFollowWallpaper) {
+        const bool had = sHaveAccent || sSerial != 0;
+        sSeen.clear();
+        sHaveAccent = false;
+        sSerial = 0;
+        sPixels.clear();
+        return had;
+    }
+    const Source source = PlasmaSource();
+    struct stat info;
+    const long long changed = !source.path.empty() && stat(source.path.c_str(), &info) == 0 ? info.st_mtime : 0;
+    char tail[160];
+    snprintf(tail, sizeof(tail), "|%lld|%d|%d,%d,%d|%d%d|%d|%dx%d", changed, source.fill, source.ground[0], source.ground[1],
+        source.ground[2], gSettings.dockFollowWallpaper, gSettings.accentFollowWallpaper, gSettings.dockLocation, screenW,
+        screenH);
+    const std::string key = source.path + tail;
+    if (key == sSeen) return false;
+    sSeen = key;
+
+    std::vector<uint8_t> picture;                     // B, G, R, x
+    int width = 0, height = 0;
+    int originalW = 0, originalH = 0;
+    if (!source.path.empty() && gdk_pixbuf_get_file_info(source.path.c_str(), &originalW, &originalH) != nullptr
+            && originalW > 0 && originalH > 0) {
+        const int shrink = std::max(1, originalW / 960);
+        GdkPixbuf* pb = gdk_pixbuf_new_from_file_at_scale(source.path.c_str(), std::max(1, originalW / shrink),
+            std::max(1, originalH / shrink), FALSE, nullptr);
+        if (pb != nullptr) {
+            width = gdk_pixbuf_get_width(pb);
+            height = gdk_pixbuf_get_height(pb);
+            const int rowstride = gdk_pixbuf_get_rowstride(pb), n = gdk_pixbuf_get_n_channels(pb);
+            const guchar* from = gdk_pixbuf_read_pixels(pb);
+            picture.assign(static_cast<size_t>(width) * height * 4, 255);
+            for (int y = 0; y < height; ++y)
+                for (int x = 0; x < width; ++x) {
+                    const guchar* s = from + static_cast<size_t>(y) * rowstride + x * n;
+                    uint8_t* d = &picture[(static_cast<size_t>(y) * width + x) * 4];
+                    d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+                }
+            g_object_unref(pb);
+        }
+    }
+    // (a picture shown at its own size keeps it, however small it was loaded)
+    if (gSettings.dockFollowWallpaper && !source.path.empty()) {       // (none known: the chosen colour stays)
+        MakeBackdrop(picture, static_cast<float>(width), static_cast<float>(height), originalW, originalH, width * 4,
+            source.fill, source.ground, static_cast<float>(screenW), static_cast<float>(screenH));
+    } else {
+        sSerial = 0;
+        sPixels.clear();
+    }
+    sHaveAccent = gSettings.accentFollowWallpaper && !picture.empty()
+        && SnakeWallpaperColor::Suggest(picture.data(), width, height, width * 4, &sAccent);
+    return true;
+}
+
+}  // namespace DockWallpaper
+
 // A dark dock color needs light strokes (dividers, running dot) on it.
 static bool DockColorIsDark() {
+    if (DockWallpaper::Panel())
+        return 0.2126f * DockWallpaper::sMean[0] + 0.7152f * DockWallpaper::sMean[1] + 0.0722f * DockWallpaper::sMean[2] < 0.5f;
     const int* c = gSettings.dockColor;
     return (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255.0 < 0.5;
 }
@@ -244,7 +705,7 @@ static float DockInk() { return DockColorIsDark() ? 0.85f : 0.15f; }
 
 // Text drawn on the dock (clock, CPU graph) goes light when the plate is dark
 // or mostly see-through (then the wallpaper shows, usually dark).
-static bool DockWantsLightText() { return gSettings.dockAlpha < 0.35f || DockColorIsDark(); }
+static bool DockWantsLightText() { return (gSettings.dockAlpha < 0.35f && !DockWallpaper::Panel()) || DockColorIsDark(); }
 
 static std::string ConfigDir() {
     return std::string(g_get_user_config_dir()) + "/hdesktop";
@@ -293,15 +754,30 @@ static void SaveConfiguration() {
     }
     g_key_file_set_integer(kf, g, "drawer_transparency", gSettings.drawerTransparency);
     g_key_file_set_integer(kf, g, "effect_duration", gSettings.effectDurationMs);
+    g_key_file_set_integer(kf, g, "dock_shelf", gSettings.dockShelf);
+    g_key_file_set_boolean(kf, g, "dock_follow_wallpaper", gSettings.dockFollowWallpaper);
+    g_key_file_set_boolean(kf, g, "accent_follow_wallpaper", gSettings.accentFollowWallpaper);
     g_key_file_set_integer(kf, g, "preview_width", gSettings.previewWidth);
     g_key_file_set_string(kf, g, "open_effect", kEffectNames[gSettings.openEffect]);
     g_key_file_set_string(kf, g, "close_effect", kEffectNames[gSettings.closeEffect]);
     g_key_file_set_string(kf, g, "output", gSettings.output.c_str());
     g_key_file_set_string(kf, g, "icon_theme", gSettings.iconTheme.c_str());
+    g_key_file_set_string(kf, g, "snake_icon_theme", gSettings.snakeTheme.c_str());
+    g_key_file_set_boolean(kf, g, "snake_icon_theme_desktop", gSettings.snakeThemeDesktop);
+    g_key_file_set_string(kf, g, "icon_theme_before", gSettings.snakeThemeBefore.c_str());
     g_key_file_set_string(kf, g, "clock_command", gSettings.clockCommand.c_str());
     g_key_file_set_string(kf, g, "mixer_command", gSettings.mixerCommand.c_str());
     g_key_file_set_string(kf, g, "terminal_command", gSettings.terminalCommand.c_str());
     g_key_file_set_boolean(kf, g, "check_for_updates", gSettings.checkForUpdates);
+
+    auto saveList = [kf](const char* key, const std::vector<std::string>& values) {
+        std::vector<const char*> list;
+        for (const auto& value : values) list.push_back(value.c_str());
+        g_key_file_set_string_list(kf, "Dock", key, list.data(), list.size());
+    };
+    saveList("docked", gSettings.docked);
+    saveList("separators_off", {gSettings.separatorsOff.begin(), gSettings.separatorsOff.end()});
+    saveList("separators_on", {gSettings.separatorsOn.begin(), gSettings.separatorsOn.end()});
 
     std::vector<const char*> favs;
     for (const auto& f : gSettings.favorites) favs.push_back(f.c_str());
@@ -335,6 +811,15 @@ static void SaveConfiguration() {
         g_clear_error(&err);
     }
     g_key_file_free(kf);
+}
+
+// How long an effect runs: the speed slider's time; Melt, which is slow, four times that (1.8 seconds at least), and
+// Tornado and Bubbles three times (1.5 seconds at least).
+static uint64_t EffectDurationMs(int kind) {
+    const uint64_t base = static_cast<uint64_t>(gSettings.effectDurationMs);
+    if (kind == kEffectMelt) return std::max<uint64_t>(1800, base * 4);
+    if (kind == kEffectTornado || kind == kEffectBubbles) return std::max<uint64_t>(1500, base * 3);
+    return base;
 }
 
 static int EffectFromName(const char* name, int fallback) {
@@ -417,6 +902,13 @@ static void LoadConfiguration() {
     getInt("drawer_transparency", gSettings.drawerTransparency);
     gSettings.drawerTransparency = std::clamp(gSettings.drawerTransparency, 0, 80);
     getInt("effect_duration", gSettings.effectDurationMs);
+    getInt("dock_shelf", gSettings.dockShelf);
+    gSettings.dockShelf = std::clamp(gSettings.dockShelf, 0, 1);
+    getBool("dock_follow_wallpaper", gSettings.dockFollowWallpaper);
+    // (a selector colour chosen before the wallpaper's could be followed stays)
+    gSettings.accentFollowWallpaper = gSettings.accentColor[0] == 70 && gSettings.accentColor[1] == 110
+        && gSettings.accentColor[2] == 200;
+    getBool("accent_follow_wallpaper", gSettings.accentFollowWallpaper);
     getInt("preview_width", gSettings.previewWidth);
     std::string effect;
     getString("open_effect", effect);
@@ -426,10 +918,30 @@ static void LoadConfiguration() {
     gSettings.closeEffect = EffectFromName(effect.c_str(), gSettings.closeEffect);
     getString("output", gSettings.output);
     getString("icon_theme", gSettings.iconTheme);
+    getString("snake_icon_theme", gSettings.snakeTheme);
+    getBool("snake_icon_theme_desktop", gSettings.snakeThemeDesktop);
+    getString("icon_theme_before", gSettings.snakeThemeBefore);
     getString("clock_command", gSettings.clockCommand);
     getString("mixer_command", gSettings.mixerCommand);
     getString("terminal_command", gSettings.terminalCommand);
     getBool("check_for_updates", gSettings.checkForUpdates);
+
+    auto loadList = [kf](const char* key) {
+        std::vector<std::string> values;
+        gsize n = 0;
+        if (char** list = g_key_file_get_string_list(kf, "Dock", key, &n, nullptr)) {
+            for (gsize i = 0; i < n; ++i)
+                if (list[i][0] != '\0') values.push_back(list[i]);
+            g_strfreev(list);
+        }
+        return values;
+    };
+    gSettings.docked = loadList("docked");
+    {
+        const auto off = loadList("separators_off"), on = loadList("separators_on");
+        gSettings.separatorsOff = {off.begin(), off.end()};
+        gSettings.separatorsOn = {on.begin(), on.end()};
+    }
 
     gsize count = 0;
     char** favs = g_key_file_get_string_list(kf, "Drawer", "favorites", &count, nullptr);
@@ -547,6 +1059,49 @@ static bool HaveProgram(const char* name) {
     return ok;
 }
 
+// ---- Programs in scopes of their own ---------------------------------------
+// A program started from the dock begins in the dock's systemd unit, and stopping that unit (to restart the dock, say)
+// closes everything in it. So each is moved into a scope of its own under app.slice, as KDE's and GNOME's launchers do.
+// Without systemd the call just fails, and there is nothing to be closed along with the dock anyway.
+static void MoveToOwnScope(pid_t pid, const std::string& name, bool wait) {
+    if (pid <= 0) return;
+    GDBusConnection* bus = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    if (bus == nullptr) return;
+    // "app-hdesktop-<program>-<pid>.scope", the program's name escaped as systemd does it
+    std::string unit = "app-hdesktop-";
+    for (unsigned char c : name.substr(0, 60)) {
+        if (g_ascii_isalnum(c) || c == '_' || c == '.' || c == ':') unit += static_cast<char>(c);
+        else {
+            char escaped[8];
+            snprintf(escaped, sizeof(escaped), "\\x%02x", c);
+            unit += escaped;
+        }
+    }
+    unit += "-" + std::to_string(pid) + ".scope";
+    GVariantBuilder properties;
+    g_variant_builder_init(&properties, G_VARIANT_TYPE("a(sv)"));
+    const guint32 id = static_cast<guint32>(pid);
+    g_variant_builder_add(&properties, "(sv)", "PIDs", g_variant_new_fixed_array(G_VARIANT_TYPE_UINT32, &id, 1, sizeof(id)));
+    g_variant_builder_add(&properties, "(sv)", "Slice", g_variant_new_string("app.slice"));
+    g_variant_builder_add(&properties, "(sv)", "Description", g_variant_new_string((name + " (started by hDesktop)").c_str()));
+    g_variant_builder_add(&properties, "(sv)", "CollectMode", g_variant_new_string("inactive-or-failed"));
+    GVariant* call = g_variant_new("(ssa(sv)a(sa(sv)))", unit.c_str(), "fail", &properties, nullptr);
+    if (wait) {
+        GError* error = nullptr;
+        GVariant* reply = g_dbus_connection_call_sync(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "StartTransientUnit", call, nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 1000,
+            nullptr, &error);
+        if (reply != nullptr) g_variant_unref(reply);
+        else DebugLog("no scope for %s: %s\n", name.c_str(), error ? error->message : "?");
+        g_clear_error(&error);
+    } else {
+        g_dbus_connection_call(bus, "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "StartTransientUnit", call, nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 5000,
+            nullptr, nullptr, nullptr);
+    }
+    g_object_unref(bus);
+}
+
 // Runs a shell command fully detached from the dock (double fork + setsid) so
 // it never becomes our zombie and survives the dock restarting -- the Linux
 // equivalent of the Haiku build's `std::system("... &")` calls.
@@ -555,12 +1110,24 @@ static bool HaveProgram(const char* name) {
 static void RunDetached(const std::string& command, const std::string& activationToken = std::string()) {
     if (command.empty()) return;
     DebugLog("run: %s\n", command.c_str());
+    // (the command waits until it has been moved out of the dock's unit, so that nothing it starts stays behind)
+    int report[2] = {-1, -1}, go[2] = {-1, -1};
+    if (pipe2(report, O_CLOEXEC) != 0 || pipe2(go, O_CLOEXEC) != 0) {
+        if (report[0] >= 0) { close(report[0]); close(report[1]); }
+        return;
+    }
     pid_t pid = fork();
-    if (pid < 0) return;
     if (pid == 0) {
         setsid();
         pid_t grandchild = fork();
-        if (grandchild != 0) _exit(0);
+        if (grandchild != 0) {
+            if (write(report[1], &grandchild, sizeof(grandchild)) != sizeof(grandchild)) _exit(1);
+            _exit(0);
+        }
+        close(report[1]);
+        close(go[1]);
+        char ready;
+        while (read(go[0], &ready, 1) < 0 && errno == EINTR) {}
         if (!activationToken.empty()) {
             setenv("XDG_ACTIVATION_TOKEN", activationToken.c_str(), 1);
             setenv("DESKTOP_STARTUP_ID", activationToken.c_str(), 1);
@@ -580,8 +1147,18 @@ static void RunDetached(const std::string& command, const std::string& activatio
         execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
+    close(report[1]);
+    if (pid > 0) {
+        pid_t started = 0;
+        if (read(report[0], &started, sizeof(started)) == sizeof(started))
+            MoveToOwnScope(started, command.substr(0, command.find(' ')), true);
+        if (write(go[1], "g", 1) != 1) DebugLog("run: the command is gone\n");
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
+    close(report[0]);
+    close(go[0]);
+    close(go[1]);
 }
 
 static std::string ShellQuote(const std::string& s) {
@@ -610,6 +1187,9 @@ struct RGBA {
 // The user's accent color (Settings > Selector Color) and the shades the bevel,
 // hover rings and readable text are worked out from it.
 static RGBA AccentColor(double alpha = 1.0) {
+    if (gSettings.accentFollowWallpaper && DockWallpaper::sHaveAccent)
+        return RGBA{DockWallpaper::sAccent.red / 255.0, DockWallpaper::sAccent.green / 255.0,
+            DockWallpaper::sAccent.blue / 255.0, alpha};
     return RGBA{gSettings.accentColor[0] / 255.0, gSettings.accentColor[1] / 255.0, gSettings.accentColor[2] / 255.0,
         alpha};
 }
@@ -786,6 +1366,65 @@ static std::vector<std::string> SplitList(const std::string& s, char sep = ',') 
     return out;
 }
 
+// The freedesktop themes hDesktop writes for the icon theme chosen in its settings (see SnakeIcons below).
+static const char* const kMadeThemePrefix = "hDesktop-";
+
+static std::string MadeThemeName(const std::string& theme) {
+    std::string name = kMadeThemePrefix;
+    for (char c : theme) name += (g_ascii_isalnum(c) || c == '.' || c == '-') ? c : '_';
+    return name;
+}
+
+static std::string MadeThemeFolder(const std::string& theme) {
+    return std::string(g_get_user_data_dir()) + "/icons/" + MadeThemeName(theme);
+}
+
+// The icon theme the desktop is set to; empty when none says.
+static std::string DesktopIconThemeName() {
+    std::string configHome = g_get_user_config_dir();
+    auto fromKde = [&]() -> std::string {
+        auto ini = ReadIni(configHome + "/kdeglobals");
+        auto g = ini.find("Icons");
+        if (g != ini.end()) {
+            auto k = g->second.find("Theme");
+            if (k != g->second.end() && !k->second.empty()) return k->second;
+        }
+        return std::string();
+    };
+    auto fromGtk = [&]() -> std::string {
+        for (const char* file : {"/gtk-4.0/settings.ini", "/gtk-3.0/settings.ini"}) {
+            auto ini = ReadIni(configHome + file);
+            auto g = ini.find("Settings");
+            if (g != ini.end()) {
+                auto k = g->second.find("gtk-icon-theme-name");
+                if (k != g->second.end() && !k->second.empty()) return k->second;
+            }
+        }
+        GSettingsSchemaSource* src = g_settings_schema_source_get_default();
+        GSettingsSchema* schema = src ? g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", TRUE) : nullptr;
+        if (schema != nullptr) {
+            std::string name;
+            if (g_settings_schema_has_key(schema, "icon-theme")) {
+                GSettings* gs = g_settings_new("org.gnome.desktop.interface");
+                char* v = g_settings_get_string(gs, "icon-theme");
+                if (v) { name = v; g_free(v); }
+                g_object_unref(gs);
+            }
+            g_settings_schema_unref(schema);
+            return name;
+        }
+        return std::string();
+    };
+
+    // (Plasma writes no name while its own theme is in use)
+    if (DesktopIs("KDE")) {
+        const std::string name = fromKde();
+        return name.empty() ? "breeze" : name;
+    }
+    const std::string name = fromGtk();
+    return name.empty() ? fromKde() : name;
+}
+
 class IconTheme {
 public:
     IconTheme() {
@@ -912,47 +1551,10 @@ private:
 
     std::string DetectThemeName() {
         if (const char* env = g_getenv("HDESKTOP_ICON_THEME")) return env;
+        if (!gSettings.snakeTheme.empty() && GetTheme(MadeThemeName(gSettings.snakeTheme)).valid)
+            return MadeThemeName(gSettings.snakeTheme);
         if (!gSettings.iconTheme.empty()) return gSettings.iconTheme;
-
-        std::string configHome = g_get_user_config_dir();
-        auto fromKde = [&]() -> std::string {
-            auto ini = ReadIni(configHome + "/kdeglobals");
-            auto g = ini.find("Icons");
-            if (g != ini.end()) {
-                auto k = g->second.find("Theme");
-                if (k != g->second.end() && !k->second.empty()) return k->second;
-            }
-            return std::string();
-        };
-        auto fromGtk = [&]() -> std::string {
-            for (const char* file : {"/gtk-4.0/settings.ini", "/gtk-3.0/settings.ini"}) {
-                auto ini = ReadIni(configHome + file);
-                auto g = ini.find("Settings");
-                if (g != ini.end()) {
-                    auto k = g->second.find("gtk-icon-theme-name");
-                    if (k != g->second.end() && !k->second.empty()) return k->second;
-                }
-            }
-            GSettingsSchemaSource* src = g_settings_schema_source_get_default();
-            GSettingsSchema* schema = src ? g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", TRUE) : nullptr;
-            if (schema != nullptr) {
-                std::string name;
-                if (g_settings_schema_has_key(schema, "icon-theme")) {
-                    GSettings* gs = g_settings_new("org.gnome.desktop.interface");
-                    char* v = g_settings_get_string(gs, "icon-theme");
-                    if (v) { name = v; g_free(v); }
-                    g_object_unref(gs);
-                }
-                g_settings_schema_unref(schema);
-                return name;
-            }
-            return std::string();
-        };
-
-        std::string name;
-        if (DesktopIs("KDE")) name = fromKde();
-        if (name.empty()) name = fromGtk();
-        if (name.empty()) name = fromKde();
+        const std::string name = DesktopIconThemeName();
         if (name.empty() || !GetTheme(name).valid) {
             for (const char* fallback : {"breeze", "Papirus", "Adwaita", "hicolor"}) {
                 if (GetTheme(fallback).valid) return fallback;
@@ -1083,7 +1685,8 @@ private:
             if (d == nullptr) continue;
             std::vector<std::string> themes;
             while (struct dirent* e = readdir(d)) {
-                if (e->d_name[0] != '.' && !seen.count(e->d_name)) themes.push_back(e->d_name);
+                if (e->d_name[0] != '.' && !seen.count(e->d_name)
+                    && strncmp(e->d_name, kMadeThemePrefix, strlen(kMadeThemePrefix)) != 0) themes.push_back(e->d_name);
             }
             closedir(d);
             for (const auto& name : themes) {
@@ -1178,6 +1781,7 @@ bool IconTheme::LoadWithPixbuf(cairo_t* cr, const std::string& path, int pxSize)
 }
 
 static IconTheme* gIconTheme = nullptr;
+static std::string gThemeTrackerPicture;   // the chosen icon theme's picture for Tracker, if it has one
 
 // =========================================================================
 // BUILT-IN TRACKER ICON
@@ -2003,6 +2607,15 @@ static void LaunchApp(AppEntry* app, const std::vector<std::string>& uris = {}) 
         }
         GList* uriList = nullptr;
         for (const auto& u : uris) uriList = g_list_append(uriList, g_strdup(u.c_str()));
+        // (told the process it started; an app started over D-Bus is not the dock's child, and needs no moving)
+        g_signal_connect(ctx, "launched",
+            G_CALLBACK(+[](GAppLaunchContext*, GAppInfo* started, GVariant* platform, gpointer) {
+                gint32 child = 0;
+                if (platform == nullptr || !g_variant_lookup(platform, "pid", "i", &child)) return;
+                std::string name = g_app_info_get_id(started) ? g_app_info_get_id(started) : "app";
+                if (g_str_has_suffix(name.c_str(), ".desktop")) name.resize(name.size() - 8);
+                MoveToOwnScope(child, name, false);
+            }), nullptr);
         GError* err = nullptr;
         if (!g_app_info_launch_uris(G_APP_INFO(info), uriList, ctx, &err)) {
             WarnLog("launch failed: %s\n", err ? err->message : "?");
@@ -2428,8 +3041,10 @@ static IconRef MakeIconRef(cairo_surface_t* s) {
 }
 
 // Icon cache keyed by name@px -- menus rebuild often (live CPU menu), icons don't change.
+static std::map<std::string, IconRef> sIconCache;
+
 static IconRef CachedIcon(const std::string& name, int px, const std::string& extraDir = std::string()) {
-    static std::map<std::string, IconRef> cache;
+    std::map<std::string, IconRef>& cache = sIconCache;
     if (name.empty() || px <= 0) return nullptr;
     std::string key = name + "@" + std::to_string(px) + "@" + extraDir;
     auto it = cache.find(key);
@@ -6250,6 +6865,8 @@ struct DockApp {
     bool foreground = false;
     bool closing = false;         // gone, kept only for the close effect
     bool tracker = false;         // the permanent Tracker icon (the default file manager)
+    std::string dockId;           // docked to hDesktop: its desktop file id
+    bool waiting = false;         // docked and not running: only its dimmed icon is there
     HRect bounds;
     HRect lastIconRectSent;
 };
@@ -6643,6 +7260,9 @@ struct DockLayout {
     float totalWidth = 0;
     float appSeparatorX = -1;   // divider between launchers and running apps
     float widgetDividerX = -1;  // divider before the trash (Haiku: "left clock divider")
+    struct Gap { std::string key; float left, right; };   // the space between two parts, and its separator's name
+    std::vector<Gap> gaps;
+    std::vector<float> userDividers;                      // the separators put in by the user
     std::vector<DockSlot> slots;
     const DockSlot* Find(SlotKind k) const {
         for (const auto& s : slots) if (s.kind == k) return &s;
@@ -6678,6 +7298,11 @@ public:
             if (!fInitialSyncDone) { SyncApps(); RequestRender(); }
         });
         gVolume.onChanged = [this]() { RequestRender(); };
+        FollowWallpaper();
+        g_timeout_add(1000, [](gpointer p) -> gboolean {
+            static_cast<DockEngine*>(p)->FollowWallpaper();
+            return G_SOURCE_CONTINUE;
+        }, this);
         gTray.onChanged = [this]() { RequestRender(); };
         gMenus.onStateChanged = [this]() { RequestRender(); };
 
@@ -6702,6 +7327,27 @@ public:
             return G_SOURCE_CONTINUE;
         }, this);
         return true;
+    }
+
+    void FollowWallpaper() {
+        Output* out = nullptr;
+        if (!enteredOutputs.empty()) out = *enteredOutputs.begin();
+        if (out == nullptr) out = FindOutput(gSettings.output);
+        if (out == nullptr && !gWl.outputs.empty()) out = gWl.outputs.front().get();
+        if (out != nullptr && out->width > 0 && out->height > 0 && fWidth > 0) {
+            // (the dock is as wide as the screen: its height follows from the screen's shape, whatever the scale)
+            const bool turned = (out->transform & 1) != 0;
+            const double pixelsW = turned ? out->height : out->width, pixelsH = turned ? out->width : out->height;
+            fScreenW = static_cast<int>(fWidth);
+            fScreenH = static_cast<int>(std::lround(fWidth * pixelsH / pixelsW));
+        }
+        if (DockWallpaper::Follow(fScreenW, fScreenH)) {
+            DebugLog("wallpaper: %s, selector colour %s#%02x%02x%02x\n", DockWallpaper::sSeen.c_str(),
+                DockWallpaper::sHaveAccent ? "" : "(none) ", DockWallpaper::sAccent.red, DockWallpaper::sAccent.green,
+                DockWallpaper::sAccent.blue);
+            RedrawConfigPanel();
+            RequestRender();
+        }
     }
 
     // Re-applies everything the settings panel can change.
@@ -6917,7 +7563,7 @@ private:
         }
         // Keep the existing order; append newcomers in first-seen order.
         for (auto& old : fApps) {
-            if (old.closing || old.tracker) continue;
+            if (old.closing || old.tracker || old.waiting) continue;
             DockApp copy = old;
             copy.windows.clear();
             next.push_back(copy);
@@ -6931,7 +7577,8 @@ private:
                 fresh.appId = t->appId;
                 next.push_back(fresh);
                 app = &next.back();
-                if (fInitialSyncDone && gSettings.openEffect != kEffectNone) TriggerEffect("app:" + key);
+                if (fInitialSyncDone && gSettings.openEffect != kEffectNone && !JustStartedFromDock(t->appId))
+                    TriggerEffect("app:" + key);
             }
             app->windows.push_back(t);
         }
@@ -6945,6 +7592,10 @@ private:
                 result.push_back(app);
                 continue;
             }
+            if (!app.dockId.empty() && IsDocked(app.dockId)) {       // (a docked app's icon stays: see PlaceDockedApps())
+                DeleteTexture(app.icon);
+                continue;
+            }
             if (gSettings.closeEffect != kEffectNone && fInitialSyncDone && fClosingKey.empty()) {
                 app.closing = true;
                 fClosingKey = app.key;
@@ -6956,7 +7607,7 @@ private:
         }
         // A closing app still animating stays until its effect ends.
         for (auto& old : fApps) {
-            if (old.closing && old.key == fClosingKey && now - fCloseStart < static_cast<uint64_t>(gSettings.effectDurationMs)) {
+            if (old.closing && old.key == fClosingKey && now - fCloseStart < EffectDurationMs(gSettings.closeEffect)) {
                 if (findIn(result, old.key) == nullptr) result.push_back(old);
             } else if (old.closing && findIn(result, old.key) == nullptr) {
                 DeleteTexture(old.icon);
@@ -6987,9 +7638,163 @@ private:
             // at all isn't dimmed (on Haiku it always has the Desktop).
             app.minimized = !anyActive && !anyVisible && !(app.tracker && app.windows.empty());
         }
+        PlaceDockedApps(result);
         fApps = std::move(result);
         fInitialSyncDone = true;
         RefreshHoverPopup();
+    }
+
+    // ---- Docked apps ------------------------------------------------------
+    static bool IsDocked(const std::string& id) {
+        return std::find(gSettings.docked.begin(), gSettings.docked.end(), id) != gSettings.docked.end();
+    }
+
+    // Docked apps come first, after Tracker, in the order they were docked; one that is not running has its dimmed icon
+    // there. (fApps still holds the list of before.)
+    void PlaceDockedApps(std::vector<DockApp>& apps) {
+        std::vector<DockApp> ordered, others;
+        for (auto& app : apps) {
+            app.dockId = (!app.closing && !app.tracker && app.entry && IsDocked(app.entry->id)) ? app.entry->id : std::string();
+            if (app.tracker) ordered.push_back(app);
+            else if (app.dockId.empty()) others.push_back(app);
+        }
+        std::set<std::string> waiting;
+        for (const std::string& id : gSettings.docked) {
+            bool running = false;
+            for (const auto& app : apps) {
+                if (app.dockId != id) continue;
+                ordered.push_back(app);
+                running = true;
+            }
+            if (running) continue;
+            AppEntry* entry = gApps->ById(id);
+            if (entry == nullptr || entry == fFileManager) continue;   // (not installed now: it stays in the settings)
+            DockApp icon;
+            for (const auto& old : fApps) if (old.waiting && old.dockId == id) icon = old;
+            icon.waiting = true;
+            icon.dockId = id;
+            icon.key = "dock:" + id;
+            icon.appId = id;
+            icon.entry = entry;
+            icon.displayName = entry->name;
+            icon.minimized = true;
+            waiting.insert(id);
+            ordered.push_back(icon);
+        }
+        for (auto& old : fApps)
+            if (old.waiting && waiting.count(old.dockId) == 0) DeleteTexture(old.icon);
+        ordered.insert(ordered.end(), others.begin(), others.end());
+        apps = std::move(ordered);
+    }
+
+    // (an app started from its docked icon has had its effect already)
+    bool JustStartedFromDock(const std::string& appId) {
+        AppEntry* entry = appId.empty() ? nullptr : gApps->Resolve(appId);
+        if (entry == nullptr) return false;
+        auto it = fDockStarted.find(entry->id);
+        return it != fDockStarted.end() && NowMs() - it->second < 8000;
+    }
+
+    void StartDockedApp(const DockApp& app) {
+        // (one click starts it once, however long it takes to show up)
+        auto it = fDockStarted.find(app.dockId);
+        if (it != fDockStarted.end() && NowMs() - it->second < 3000) return;
+        fDockStarted[app.dockId] = NowMs();
+        if (gSettings.openEffect != kEffectNone) TriggerEffect("app:" + app.key);
+        LaunchApp(gApps->ById(app.dockId));
+    }
+
+    // Makes a change to what is docked, or to the separators, once the menu that asked for it is gone.
+    void ChangeDock(std::function<void()> change) {
+        RunLater([this, change]() {
+            change();
+            SaveConfiguration();
+            SyncApps();
+            RequestRender();
+        });
+    }
+
+    MenuItem DockMenuItem(const DockApp& app) {
+        MenuItem item;
+        const std::string id = !app.dockId.empty() ? app.dockId : (app.entry ? app.entry->id : std::string());
+        if (id.empty()) {
+            item.label = "This app cannot be docked";
+            item.enabled = false;
+        } else if (IsDocked(id)) {
+            item.label = "Remove " + app.displayName + " from hDesktop";
+            item.iconName = "list-remove";
+            item.action = [this, id]() {
+                ChangeDock([id]() {
+                    auto& docked = gSettings.docked;
+                    docked.erase(std::remove(docked.begin(), docked.end(), id), docked.end());
+                });
+            };
+        } else {
+            item.label = "Dock " + app.displayName + " to hDesktop";
+            item.iconName = "list-add";
+            item.action = [this, id]() { ChangeDock([id]() { if (!IsDocked(id)) gSettings.docked.push_back(id); }); };
+        }
+        return item;
+    }
+
+    // ---- Separators -------------------------------------------------------
+    // The name of a part of the dock, for the separator after it.
+    std::string PartName(const DockSlot& s) const {
+        switch (s.kind) {
+            case kSlotLeaf: return "leaf";
+            case kSlotApp: {
+                const DockApp& app = fApps[s.appIndex];
+                return "app:" + (app.entry && !app.tracker ? app.entry->id : app.key);
+            }
+            case kSlotTrash: return "trash";
+            case kSlotTray: return "tray";
+            case kSlotClock: return "clock";
+            case kSlotVolume: return "volume";
+            case kSlotCpu: return "cpu";
+            case kSlotWorkspaces: return "workspaces";
+        }
+        return std::string();
+    }
+
+    std::string GapName(const DockSlot& before, const DockSlot& after) const {
+        if (after.kind == kSlotTrash) return "trash";
+        if (after.kind == kSlotApp && before.kind != kSlotApp) return "launchers";
+        return "after:" + PartName(before);
+    }
+
+    static bool SeparatorShown(const std::string& name) {
+        if (name == "launchers" || name == "trash") return gSettings.separatorsOff.count(name) == 0;
+        return gSettings.separatorsOn.count(name) != 0;
+    }
+
+    static constexpr float kSeparatorRoom = 16.0f;
+
+    // The extra room for a separator the user put between two parts (the dock's own two are seen to where they are).
+    float UserSeparatorRoom(const DockSlot& before, const DockSlot& after) const {
+        const std::string name = GapName(before, after);
+        return name.compare(0, 6, "after:") == 0 && SeparatorShown(name) ? kSeparatorRoom : 0.0f;
+    }
+
+    // A right click in the space between two parts: its separator.
+    bool SeparatorClick(float x, float y, uint32_t serial) {
+        if (y < fLayout.plate.top || y > fLayout.plate.bottom) return false;
+        for (const auto& gap : fLayout.gaps) {
+            if (x <= gap.left || x >= gap.right) continue;
+            if (MenuJustClosed()) return true;
+            MenuItem item;
+            item.label = SeparatorShown(gap.key) ? "Remove separator" : "Add separator here";
+            const std::string name = gap.key;
+            item.action = [this, name]() {
+                ChangeDock([name]() {
+                    auto& set = (name == "launchers" || name == "trash") ? gSettings.separatorsOff : gSettings.separatorsOn;
+                    if (set.erase(name) == 0) set.insert(name);
+                });
+            };
+            gMenus.CloseHover();
+            OpenMenu(HRect{gap.left, fLayout.plate.top, gap.right, fLayout.plate.bottom}, {item}, serial);
+            return true;
+        }
+        return false;
     }
 
     // =====================================================================
@@ -7030,8 +7835,9 @@ private:
         if (app.icon.id != 0 && app.iconKey == key) return;
         DeleteTexture(app.icon);
         if (app.tracker) {
-            // Haiku's own Tracker icon, whatever the icon theme
-            cairo_surface_t* s = RenderSvgData(kTrackerSvg, sizeof(kTrackerSvg), key);
+            // Haiku's own Tracker icon, whatever the desktop's theme; a theme chosen in the settings may bring one
+            cairo_surface_t* s = gThemeTrackerPicture.empty() ? nullptr : IconTheme::LoadFile(gThemeTrackerPicture, key);
+            if (s == nullptr) s = RenderSvgData(kTrackerSvg, sizeof(kTrackerSvg), key);
             if (s) {
                 app.icon = UploadTexture(s, gSettings.baseIconSize, gSettings.baseIconSize);
                 cairo_surface_destroy(s);
@@ -7234,7 +8040,15 @@ private:
                 return MagnifyScale(restCenters[zoomSlot++], iconCenterY);
             };
 
+            auto roomFor = [&](SlotKind kind, int appIndex) {
+                if (slots.empty()) return;
+                DockSlot next;
+                next.kind = kind;
+                next.appIndex = appIndex;
+                x += UserSeparatorRoom(slots.back(), next);
+            };
             auto addSquare = [&](SlotKind kind, int appIndex) {
+                roomFor(kind, appIndex);
                 float scale = zoomFor(x + baseSize / 2.0f);
                 DockSlot s;
                 s.kind = kind;
@@ -7246,6 +8060,7 @@ private:
                 x += s.width;
             };
             auto addWidget = [&](SlotKind kind, float baseWidth) {
+                roomFor(kind, -1);
                 float scale = zoomFor(x + baseWidth / 2.0f);
                 DockSlot s;
                 s.kind = kind;
@@ -7257,13 +8072,13 @@ private:
 
             // 1. Leaf launcher + running applications
             addSquare(kSlotLeaf, -1);
-            if (appCount > 0) x += padding + separatorGapPadding;
+            if (appCount > 0) x += padding + (SeparatorShown("launchers") ? separatorGapPadding : 0.0f);
             for (size_t i = 0; i < appCount; ++i) {
                 addSquare(kSlotApp, static_cast<int>(i));
                 if (i + 1 < appCount) x += padding;
             }
             // 2. Trash
-            x += clockSectionPadding;
+            x += SeparatorShown("trash") ? clockSectionPadding : padding;
             addSquare(kSlotTrash, -1);
             // 3. System tray
             if (baselineTrayWidth > 0) {
@@ -7319,16 +8134,27 @@ private:
         for (size_t i = 0; i < slots.size(); ++i) {
             DockSlot& s = slots[i];
             // Re-apply the same gaps pass 1 used.
+            if (i > 0) {
+                const float room = UserSeparatorRoom(slots[i - 1], s);
+                if (room > 0.0f) {
+                    const float before = (s.kind == kSlotApp) ? padding : (s.kind == kSlotTray || s.kind == kSlotClock)
+                        ? clockSectionPadding : clockSectionPadding * ratio;
+                    L.userDividers.push_back(x + (room + before) / 2.0f);
+                    x += room;
+                }
+            }
             if (s.kind == kSlotApp) {
                 if (s.appIndex == 0) {
-                    L.appSeparatorX = x + (padding + separatorGapPadding) / 2.0f;
-                    x += padding + separatorGapPadding;
+                    const bool shown = SeparatorShown("launchers");
+                    if (shown) L.appSeparatorX = x + (padding + separatorGapPadding) / 2.0f;
+                    x += padding + (shown ? separatorGapPadding : 0.0f);
                 } else {
                     x += padding;
                 }
             } else if (s.kind == kSlotTrash) {
-                L.widgetDividerX = x + clockSectionPadding / 2.0f;
-                x += clockSectionPadding;
+                const bool shown = SeparatorShown("trash");
+                if (shown) L.widgetDividerX = x + clockSectionPadding / 2.0f;
+                x += shown ? clockSectionPadding : padding;
             } else if (s.kind == kSlotTray || s.kind == kSlotClock) {
                 x += clockSectionPadding;
             } else if (s.kind == kSlotVolume || s.kind == kSlotCpu || s.kind == kSlotWorkspaces) {
@@ -7360,6 +8186,9 @@ private:
             }
             x += s.width;
         }
+        for (size_t i = 1; i < slots.size(); ++i)
+            if (slots[i].bounds.left - slots[i - 1].bounds.right >= 2.0f)
+                L.gaps.push_back({GapName(slots[i - 1], slots[i]), slots[i - 1].bounds.right, slots[i].bounds.left});
         L.slots = std::move(slots);
         return L;
     }
@@ -7376,14 +8205,22 @@ private:
         float bounce = 0, rotation = 0, scaleX = 1, scaleY = 1, progress = 0;
         bool explode = false;
         bool active = false;
+        bool closing = false;
+        int own = kEffectNone;   // Melt, Tornado, Bubbles: they draw the icon themselves
+        uint32_t seed = 0;       // lets each icon melt in its own way
     };
 
-    static Effect ComputeEffect(int kind, uint64_t start) {
+    static Effect ComputeEffect(int kind, uint64_t start, bool closing = false) {
         Effect e;
         if (start == 0 || kind == kEffectNone) return e;
         uint64_t elapsed = NowMs() - start;
-        if (elapsed >= static_cast<uint64_t>(gSettings.effectDurationMs)) return e;
-        float p = static_cast<float>(elapsed) / gSettings.effectDurationMs;
+        e.closing = closing;
+        if (elapsed >= EffectDurationMs(kind)) {
+            // A closing program's effect is over before its icon leaves the dock: do not show it whole again.
+            if (closing) e.scaleX = e.scaleY = 0.0f;
+            return e;
+        }
+        float p = static_cast<float>(elapsed) / EffectDurationMs(kind);
         e.active = true;
         e.progress = p;
         const float pi = 3.14159f;
@@ -7407,9 +8244,434 @@ private:
                 break;
             case kEffectExplode:
                 e.explode = true;
+                if (!closing) e.progress = 1.0f - p;     // opening: the pieces fly together
+                break;
+            case kEffectMelt:
+            case kEffectTornado:
+            case kEffectBubbles:
+                e.own = kind;
                 break;
         }
         return e;
+    }
+
+    bool HorizontalShelf() const { return gSettings.dockShelf == 1 && gSettings.dockLocation != kDockLocationTop; }
+    // the shelf's far and near edges: the icons stand a little behind the near one
+    float ShelfBack(const HRect& plate) const { return plate.bottom - 10.0f - gSettings.baseIconSize * 0.26f; }
+    float ShelfFront(const HRect& plate) const { return plate.bottom + 2.0f; }
+
+    // Where a point of the dock is on the screen, as a place in the wallpaper's picture.
+    void BackdropCoord(float x, float y) const {
+        const float offX = (fScreenW - fWidth) / 2.0f;
+        const float offY = gSettings.dockLocation == kDockLocationTop ? 0.0f : static_cast<float>(fScreenH - fHeight);
+        glTexCoord2f((x + offX) / std::max(1, fScreenW), (y + offY + DirectionalOffset()) / std::max(1, fScreenH));
+    }
+
+    // The picture made by DockWallpaper, as a texture.
+    void TakeBackdrop() {
+        if (!DockWallpaper::Panel() || fBackdropSerial == DockWallpaper::sSerial) return;
+        fBackdropSerial = DockWallpaper::sSerial;
+        if (fBackdropTexture == 0) glGenTextures(1, &fBackdropTexture);
+        glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, DockWallpaper::sWidth, DockWallpaper::sHeight, 0, GL_BGRA, GL_UNSIGNED_BYTE,
+            DockWallpaper::sPixels.data());
+        glBindTexture(GL_TEXTURE_2D, 0);
+    }
+
+    // The upright panel filled with the part of the wallpaper's picture that is behind it.
+    void DrawBackdropRoundedRect(const HRect& rect, float radius, float a) {
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+        glColor4f(a, a, a, a);
+        const float corners[4][3] = { { rect.right - radius, rect.top + radius, 270.0f },
+            { rect.right - radius, rect.bottom - radius, 0.0f }, { rect.left + radius, rect.bottom - radius, 90.0f },
+            { rect.left + radius, rect.top + radius, 180.0f } };
+        glBegin(GL_POLYGON);
+        for (const auto& corner : corners) {
+            for (float angle = corner[2]; angle <= corner[2] + 90.0f; angle += 10.0f) {
+                const float rad = angle * 3.14159265f / 180.0f;
+                const float x = corner[0] + radius * std::cos(rad), y = corner[1] + radius * std::sin(rad);
+                BackdropCoord(x, y);
+                glVertex2f(x, y);
+            }
+        }
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+
+    // The horizontal shelf: a paper-thin sheet seen from a little above, narrower at its far edge, with rounded corners
+    // and a fine light line round it, brightest at the near edge. It is drawn behind what the buffer already holds.
+    void DrawShelf(const HRect& plate) {
+        auto paint = [](float r, float g, float b, float a) { glColor4f(r * a, g * a, b * a, a); };
+        glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ONE);
+        // (its straight edges run through the middle of a row or column of pixels: on a boundary between two, the fine line
+        // round it came out a pixel higher in the corners than along the edge)
+        auto onPixel = [](float v) { return std::floor(v) + 0.5f; };
+        const float back = onPixel(ShelfBack(plate)), front = onPixel(ShelfFront(plate));
+        const float slant = gSettings.baseIconSize * 0.45f;
+        const float frontLeft = onPixel(plate.left - slant * 0.35f), frontRight = onPixel(plate.right + slant * 0.35f);
+        const float alpha = std::max(gSettings.dockAlpha, 0.30f);
+        const bool pictured = DockWallpaper::Panel() && fBackdropTexture != 0;
+
+        // the outline, each corner a curve that starts and ends a little way along its two edges
+        const float corners[4][2] = { { frontLeft + slant, back }, { frontRight - slant, back }, { frontRight, front },
+            { frontLeft, front } };
+        const float radius = std::min((front - back) * 0.5f, 12.0f);
+        std::vector<std::pair<float, float>> outline;
+        for (int i = 0; i < 4; ++i) {
+            const float* corner = corners[i];
+            auto towards = [&](const float* other) {
+                const float dx = other[0] - corner[0], dy = other[1] - corner[1];
+                const float part = std::min(0.5f, radius / std::max(1.0f, std::sqrt(dx * dx + dy * dy)));
+                return std::make_pair(corner[0] + dx * part, corner[1] + dy * part);
+            };
+            const auto from = towards(corners[(i + 3) % 4]), to = towards(corners[(i + 1) % 4]);
+            for (int step = 0; step <= 8; ++step) {
+                const float t = step / 8.0f, u = 1.0f - t;
+                outline.push_back({ u * u * from.first + 2.0f * u * t * corner[0] + t * t * to.first,
+                    u * u * from.second + 2.0f * u * t * corner[1] + t * t * to.second });
+            }
+        }
+        auto nearness = [back, front](float y) { return std::max(0.0f, std::min(1.0f, (y - back) / (front - back))); };
+        auto sheet = [this, &outline](const std::function<void(float, float)>& colour, bool textured) {
+            glBegin(GL_POLYGON);
+            for (const auto& point : outline) {
+                colour(point.first, point.second);
+                if (textured) BackdropCoord(point.first, point.second);
+                glVertex2f(point.first, point.second);
+            }
+            glEnd();
+        };
+        auto outlineStroke = [&]() {
+            glEnable(GL_LINE_SMOOTH);
+            glLineWidth(1.0f);
+            glBegin(GL_LINE_LOOP);
+            for (const auto& point : outline) {
+                paint(1.0f, 1.0f, 1.0f, 0.14f + 0.46f * nearness(point.second));
+                glVertex2f(point.first, point.second);
+            }
+            glEnd();
+            glDisable(GL_LINE_SMOOTH);
+        };
+        outlineStroke();
+        if (pictured) {
+            // (behind, the sheen goes first: it is the nearer of the two)
+            auto sheen = [&]() { sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, 0.02f + 0.14f * nearness(y)); }, false); };
+            sheen();
+            glEnable(GL_TEXTURE_2D);
+            glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
+            sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, alpha * (0.6f + 0.4f * nearness(y))); }, true);
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glDisable(GL_TEXTURE_2D);
+        } else {
+            sheet([&](float, float y) {
+                const float t = nearness(y), light = 0.30f * t;
+                paint((gSettings.dockColor[0] / 255.0f) + (1.0f - (gSettings.dockColor[0] / 255.0f)) * light, (gSettings.dockColor[1] / 255.0f) + (1.0f - (gSettings.dockColor[1] / 255.0f)) * light,
+                    (gSettings.dockColor[2] / 255.0f) + (1.0f - (gSettings.dockColor[2] / 255.0f)) * light, alpha * (0.55f + 0.45f * t));
+            }, false);
+        }
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+    }
+
+    // What stands on the shelf (icons, tray items, widgets) is mirrored below the foot of each, fading away. The buffer
+    // holds only what stands there when this is called: the shelf is drawn behind it afterwards.
+    void DrawMirrorImages(const HRect& plate) {
+        const float line = plate.bottom - 10.0f;
+        const float s = fHeight > 0 ? static_cast<float>(fPixelH) / fHeight : 1.0f;
+        const float slide = DirectionalOffset();
+        const float left = std::floor(std::max(0.0f, plate.left - 20.0f) * s) / s;
+        const int x = static_cast<int>(left * s + 0.5f);
+        const int topRow = static_cast<int>(std::floor((line - 46.0f + slide) * s));      // rows from the top
+        const float top = topRow / s - slide;
+        const int width = std::min(static_cast<int>((plate.right - plate.left + 40.0f) * s), fPixelW - x);
+        const int rows = std::min(static_cast<int>((line - top + 4.0f) * s), fPixelH - topRow);
+        if (width <= 4 || rows <= 4 || x < 0 || topRow < 0) return;
+        std::vector<uint8_t> read(static_cast<size_t>(width) * rows * 4), above(read.size());
+        glPixelStorei(GL_PACK_ALIGNMENT, 4);
+        glReadPixels(x, fPixelH - topRow - rows, width, rows, GL_RGBA, GL_UNSIGNED_BYTE, read.data());
+        for (int y = 0; y < rows; ++y)
+            memcpy(&above[static_cast<size_t>(y) * width * 4], &read[static_cast<size_t>(rows - 1 - y) * width * 4],
+                static_cast<size_t>(width) * 4);
+        const int mirrorHigh = static_cast<int>(22 * s), gap = std::max(3, static_cast<int>(3 * s));
+        // each item (a run of columns with something to be seen, apart from the next by a few empty ones)
+        const int outRows = rows + mirrorHigh;
+        std::vector<uint8_t> mirror(static_cast<size_t>(width) * outRows * 4, 0);
+        std::vector<int> foot(width, -1);
+        for (int column = 0; column < width; ++column)
+            for (int row = rows - 1; row >= 0; --row)
+                if (above[(static_cast<size_t>(row) * width + column) * 4 + 3] > 60) {
+                    foot[column] = row;
+                    break;
+                }
+        for (int column = 0; column < width;) {
+            if (foot[column] < 0) { ++column; continue; }
+            int end = column, empty = 0, lowest = foot[column];
+            for (int next = column + 1; next < width && empty < gap; ++next) {
+                if (foot[next] < 0) { ++empty; continue; }
+                empty = 0;
+                end = next;
+                lowest = std::max(lowest, foot[next]);
+            }
+            // (what stands higher than the icons, a widget in the middle of the dock, has its mirror image on the shelf
+            // like theirs, not in the air under it)
+            const int start = std::max(lowest, static_cast<int>((line - top) * s) - static_cast<int>(5 * s));
+            for (int k = 0; k < mirrorHigh && lowest - k >= 0 && start + 1 + k < outRows; ++k) {
+                const float strength = 0.45f * (1.0f - static_cast<float>(k) / mirrorHigh);
+                for (int at = column; at <= end; ++at) {
+                    const uint8_t* from = &above[(static_cast<size_t>(lowest - k) * width + at) * 4];
+                    uint8_t* to = &mirror[(static_cast<size_t>(start + 1 + k) * width + at) * 4];
+                    for (int c = 0; c < 4; ++c) to[c] = static_cast<uint8_t>(from[c] * strength);
+                }
+            }
+            column = end + 1;
+        }
+        // The mirror images lie on the shelf only: they fade out towards its front edge, and stop at its slanted ends (a
+        // zoomed icon, the Trash most of all, stands wider and lower there than the shelf reaches).
+        const float back = ShelfBack(plate), front = ShelfFront(plate), slant = gSettings.baseIconSize * 0.45f;
+        const float frontLeft = plate.left - slant * 0.35f, frontRight = plate.right + slant * 0.35f;
+        auto part = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
+        for (int row = 0; row < outRows; ++row) {
+            const float y = top + (row + 0.5f) / s;
+            const float down = part((front - 1.0f - y) / 7.0f);
+            const float inset = slant * part((front - y) / std::max(1.0f, front - back));
+            const float from = frontLeft + inset + 2.0f, to = frontRight - inset - 2.0f;
+            for (int at = 0; at < width; ++at) {
+                uint8_t* pixel = &mirror[(static_cast<size_t>(row) * width + at) * 4];
+                if (pixel[3] == 0) continue;
+                const float x = left + (at + 0.5f) / s;
+                const float held = down * part((x - from) / 4.0f) * part((to - x) / 4.0f);
+                if (held >= 1.0f) continue;
+                for (int c = 0; c < 4; ++c) pixel[c] = static_cast<uint8_t>(pixel[c] * held);
+            }
+        }
+        if (fMirrorTexture == 0) glGenTextures(1, &fMirrorTexture);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, fMirrorTexture);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, outRows, 0, GL_RGBA, GL_UNSIGNED_BYTE, mirror.data());
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        const float right = left + width / s, bottom = top + outRows / s;
+        glBegin(GL_QUADS);
+            glTexCoord2f(0.0f, 0.0f); glVertex2f(left, top);
+            glTexCoord2f(1.0f, 0.0f); glVertex2f(right, top);
+            glTexCoord2f(1.0f, 1.0f); glVertex2f(right, bottom);
+            glTexCoord2f(0.0f, 1.0f); glVertex2f(left, bottom);
+        glEnd();
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glDisable(GL_TEXTURE_2D);
+    }
+
+    // "Melt": the icon, its texture bound, drawn around the origin as a lump of wax over a flame. It slumps unevenly, spreads in a
+    // pool along its foot, and drips fall from it across the shelf and over the shelf's front edge; at the end the wax fades.
+    // For a program that opens it runs backwards, the pool gathering itself into the icon. 'progress' runs from 0 to 1;
+    // 'seed' makes each icon melt in its own way.
+    void DrawMeltedIcon(float size, float progress, uint32_t seed, bool closing) {
+        if (!closing) progress = 1.0f - progress;     // opening: from a pool into shape
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        auto chance = [seed](int n) {
+            const uint32_t h = (seed ^ (static_cast<uint32_t>(n) * 2654435761u)) * 2246822519u;
+            return static_cast<float>((h >> 8) & 0xffff) / 65535.0f;
+        };
+        const float melt = smooth(progress / 0.8f), ending = smooth((progress - 0.8f) / 0.2f);
+        const float floorY = size / 2.0f;
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        // (warm from the flame)
+        auto wax = [&colour, melt](float alpha) {
+            glColor4f(colour[0] * alpha, colour[1] * (1.0f - 0.06f * melt) * alpha, colour[2] * (1.0f - 0.16f * melt) * alpha,
+            colour[3] * alpha);
+        };
+        const float phase = chance(1) * 6.2832f, phase2 = chance(2) * 6.2832f;
+        const int cols = 24, rows = 18;
+        auto point = [&](int column, int row) {
+            const float u = static_cast<float>(column) / cols, v = static_cast<float>(row) / rows;
+            const float uneven = 0.5f + 0.5f * std::sin(u * 11.0f + phase) * std::cos(u * 5.0f + phase2);
+            const float lost = melt * (0.50f + 0.38f * uneven);      // of the column's height
+            const float foot = v * v * v;
+            const float x = (u - 0.5f) * size * (1.0f + 0.55f * melt * foot)
+                + std::sin(v * 9.0f + u * 7.0f + phase + progress * 5.0f) * size * 0.025f * melt;
+            const float y = floorY - size * (1.0f - v) * (1.0f - lost) + size * 0.07f * melt * foot * (0.4f + uneven);
+            glTexCoord2f(u, v);
+            glVertex2f(x, y);
+        };
+        wax(1.0f - ending);
+        for (int row = 0; row < rows; ++row) {
+            glBegin(GL_QUAD_STRIP);
+            for (int column = 0; column <= cols; ++column) {
+                point(column, row);
+                point(column, row + 1);
+            }
+            glEnd();
+        }
+        // the drips: each a thread of the icon's own colours with a round drop at its end, which at last lets go
+        static const float kAcross[6] = { 0.30f, 0.41f, 0.50f, 0.59f, 0.70f, 0.46f };
+        for (int d = 0; d < 6; ++d) {
+            const float u = kAcross[d] + (chance(10 + d) - 0.5f) * 0.08f;
+            const float delay = 0.10f + chance(20 + d) * 0.35f;
+            const float run = std::max(0.0f, std::min(1.0f, (progress - delay) / (0.85f - delay)));
+            if (run <= 0.0f) continue;
+            const float x = (u - 0.5f) * size * (1.0f + 0.40f * melt);
+            const float top = floorY - size * 0.05f;
+            const float end = floorY + size * (0.22f + 0.30f * chance(30 + d)) * run * run;
+            const float halfTop = size * 0.045f, halfEnd = size * 0.022f;
+            glBegin(GL_QUAD_STRIP);
+            for (int step = 0; step <= 6; ++step) {
+                const float t = step / 6.0f;
+                const float y = top + (end - top) * t, half = halfTop + (halfEnd - halfTop) * t;
+                const float v = 0.56f + 0.14f * t;
+                glTexCoord2f(u - 0.02f, v); glVertex2f(x - half, y);
+                glTexCoord2f(u + 0.02f, v); glVertex2f(x + half, y);
+            }
+            glEnd();
+            auto drop = [&](float y, float radius, float stretch) {
+                glBegin(GL_TRIANGLE_FAN);
+                glTexCoord2f(u, 0.64f); glVertex2f(x, y);
+                for (int k = 0; k <= 16; ++k) {
+                    const float angle = k * 6.2832f / 16.0f;
+                    // (drawn out to a point at the top, as a falling drop is)
+                    const float up = std::sin(angle) < 0.0f ? stretch : 1.0f;
+                    glTexCoord2f(u + std::cos(angle) * 0.03f, 0.64f + std::sin(angle) * 0.03f);
+                    glVertex2f(x + std::cos(angle) * radius, y + std::sin(angle) * radius * up);
+                }
+                glEnd();
+            };
+            drop(end, size * 0.058f * std::min(1.0f, run * 2.0f), 1.5f);
+            const float falling = std::max(0.0f, std::min(1.0f, (progress - 0.55f - 0.04f * d) / 0.30f));
+            if (falling > 0.0f && falling < 1.0f)
+                drop(end + falling * falling * size * 0.8f, size * 0.040f, 2.2f);
+        }
+        glColor4f(colour[0], colour[1], colour[2], colour[3]);
+    }
+
+    // "Tornado": the icon is drawn into a whirl, wide above and narrow below, swaying from side to side and getting smaller
+    // until it is gone. For a program that opens it is the other way round: it comes out of the whirl and grows.
+    void DrawTornadoIcon(float size, float progress, bool closing) {
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        const float gone = closing ? progress : 1.0f - progress;      // how far the whirl has taken it
+        const float twist = smooth(std::min(1.0f, gone * 1.6f));
+        const float scale = std::max(0.0f, 1.0f - smooth(gone));
+        const float alpha = 1.0f - smooth((gone - 0.82f) / 0.18f);
+        const float sway = std::sin(progress * 6.2832f * 3.5f) * size * 0.16f * std::sin(gone * 3.14159f);
+        const float lift = -size * 0.12f * std::sin(gone * 3.14159f);
+        const float spin = std::pow(gone, 1.5f) * 34.0f;             // round its upright axis, faster and faster
+        glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        const int cells = 24;
+        auto point = [&](int column, int row) {
+            const float u = static_cast<float>(column) / cells, v = static_cast<float>(row) / cells;
+            const float across = u - 0.5f;
+            // (the lower rows are a turn behind the upper ones: the corkscrew of a whirl)
+            const float angle = spin + twist * 3.2f * v;
+            const float width = std::cos(angle), depth = std::sin(angle);
+            const float funnel = 1.0f - twist * 0.68f * v;
+            const float bend = std::sin(v * 5.0f + progress * 19.0f) * size * 0.07f * twist * scale;
+            // darker as it turns edge on; the nearer side sits a little lower, as seen from above
+            const float light = 1.0f - 0.35f * twist * std::fabs(depth);
+            glColor4f(colour[0] * light * alpha, colour[1] * light * alpha, colour[2] * light * alpha, colour[3] * alpha);
+            glTexCoord2f(u, v);
+            glVertex2f(across * width * size * scale * funnel + bend + sway,
+                (v - 0.5f) * size * scale + across * depth * size * scale * 0.20f * twist + lift);
+        };
+        for (int row = 0; row < cells; ++row) {
+            glBegin(GL_QUAD_STRIP);
+            for (int column = 0; column <= cells; ++column) {
+                point(column, row);
+                point(column, row + 1);
+            }
+            glEnd();
+        }
+        // streaks of air going round the funnel
+        const float air = std::sin(std::max(0.0f, std::min(1.0f, gone)) * 3.14159f);
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glEnable(GL_LINE_SMOOTH);
+        glLineWidth(1.5f);
+        for (int ring = 0; ring < 6; ++ring) {
+            const float height = ring / 5.0f;                          // 0 at the top
+            const float wide = size * (0.62f - 0.45f * height) * (0.35f + 0.65f * scale);
+            const float y = (height - 0.5f) * size * (0.35f + 0.65f * scale) + lift;
+            const float x = sway + std::sin(height * 5.0f + progress * 19.0f) * size * 0.09f * twist;
+            const float start = progress * 31.0f + ring * 1.9f;
+            glBegin(GL_LINE_STRIP);
+            for (int step = 0; step <= 20; ++step) {
+                const float t = step / 20.0f, angle = start + t * 3.9f;
+                SetColor(0.92f, 0.95f, 1.0f, 0.55f * air * t * colour[3]);
+                glVertex2f(x + std::cos(angle) * wide, y + std::sin(angle) * wide * 0.26f);
+            }
+            glEnd();
+        }
+        glPopAttrib();
+    }
+
+    // "Bubbles": a program that closes breaks up into see-through bubbles of many sizes that rise away from it as it fades;
+    // for one that opens, the bubbles sink down onto its place and the icon forms from them. (At the top of the screen the
+    // dock's "up" is downwards.)
+    void DrawBubbledIcon(float size, float progress, uint32_t seed, bool closing) {
+        auto smooth = [](float t) { t = std::max(0.0f, std::min(1.0f, t)); return t * t * (3.0f - 2.0f * t); };
+        auto chance = [seed](int n) {
+            const uint32_t h = (seed ^ (static_cast<uint32_t>(n) * 2654435761u)) * 2246822519u;
+            return static_cast<float>((h >> 8) & 0xffff) / 65535.0f;
+        };
+        const float away = closing ? progress : 1.0f - progress;      // how far the icon has gone into bubbles
+        const float direction = gSettings.dockLocation == kDockLocationTop ? 1.0f : -1.0f;
+        glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
+        float colour[4];
+        glGetFloatv(GL_CURRENT_COLOR, colour);
+        const float shown = 1.0f - smooth((away - 0.12f) / 0.60f);
+        const float half = size * 0.5f * (1.0f - 0.12f * (1.0f - shown));
+        glColor4f(colour[0] * shown, colour[1] * shown, colour[2] * shown, colour[3] * shown);
+        glBegin(GL_QUADS);
+            glTexCoord2f(0.0f, 0.0f); glVertex2f(-half, -half);
+            glTexCoord2f(1.0f, 0.0f); glVertex2f(half, -half);
+            glTexCoord2f(1.0f, 1.0f); glVertex2f(half, half);
+            glTexCoord2f(0.0f, 1.0f); glVertex2f(-half, half);
+        glEnd();
+        glDisable(GL_TEXTURE_2D);
+        glEnable(GL_BLEND);
+        glEnable(GL_LINE_SMOOTH);
+        glLineWidth(1.2f);
+        for (int b = 0; b < 26; ++b) {
+            const float delay = chance(100 + b) * 0.50f;
+            const float life = (away - delay) / (0.46f + 0.04f * chance(200 + b));
+            if (life <= 0.0f || life >= 1.0f) continue;
+            const float strength = smooth(life / 0.18f) * (1.0f - smooth((life - 0.62f) / 0.38f)) * colour[3];
+            const float radius = size * (0.045f + 0.15f * chance(300 + b) * chance(300 + b)) * (0.6f + 0.6f * life);
+            const float x = (chance(400 + b) - 0.5f) * size * (0.85f + 0.5f * life)
+                + std::sin(life * 9.0f + chance(500 + b) * 6.28f) * size * 0.07f;
+            const float y = (chance(600 + b) - 0.45f) * size * 0.75f
+                + direction * std::pow(life, 1.35f) * size * (0.7f + 0.8f * chance(700 + b));
+            // clear in the middle, tinted towards the rim
+            glBegin(GL_TRIANGLE_FAN);
+            SetColor(0.80f, 0.91f, 1.0f, 0.05f * strength);
+            glVertex2f(x, y);
+            SetColor(0.72f, 0.87f, 1.0f, 0.36f * strength);
+            for (int k = 0; k <= 24; ++k)
+                glVertex2f(x + std::cos(k * 6.2832f / 24.0f) * radius, y + std::sin(k * 6.2832f / 24.0f) * radius);
+            glEnd();
+            SetColor(0.93f, 0.97f, 1.0f, 0.75f * strength);
+            glBegin(GL_LINE_LOOP);
+            for (int k = 0; k < 24; ++k)
+                glVertex2f(x + std::cos(k * 6.2832f / 24.0f) * radius, y + std::sin(k * 6.2832f / 24.0f) * radius);
+            glEnd();
+            // the light on it
+            SetColor(1.0f, 1.0f, 1.0f, 0.85f * strength);
+            glBegin(GL_TRIANGLE_FAN);
+            for (int k = 0; k < 12; ++k)
+                glVertex2f(x - radius * 0.38f + std::cos(k * 6.2832f / 12.0f) * radius * 0.22f,
+                    y - radius * 0.40f + std::sin(k * 6.2832f / 12.0f) * radius * 0.16f);
+            glEnd();
+        }
+        glPopAttrib();
     }
 
     // One icon quad with the bounce/spin/illusion/wobble/explode transform --
@@ -7430,7 +8692,13 @@ private:
         if (e.rotation != 0.0f) glRotatef(e.rotation, 0, 0, 1);
         glScalef(e.scaleX, e.scaleY, 1.0f);
 
-        if (e.explode && e.progress > 0.0f) {
+        if (e.own == kEffectMelt) {
+            DrawMeltedIcon(size, e.progress, e.seed, e.closing);
+        } else if (e.own == kEffectTornado) {
+            DrawTornadoIcon(size, e.progress, e.closing);
+        } else if (e.own == kEffectBubbles) {
+            DrawBubbledIcon(size, e.progress, e.seed, e.closing);
+        } else if (e.explode && e.progress > 0.0f) {
             // Shatter into a 5x5 grid of flying pieces with a gravity drop,
             // kept inside the dock surface's visible bounds.
             const int cols = 5, rows = 5;
@@ -7526,8 +8794,15 @@ private:
         // Haiku reads the panel color from app_server's appearance settings;
         // here it's the Config window's "Adjust Dock Color" (Haiku grey by default).
         const float ink = DockInk();
-        DrawFilledRoundedRect(L.plate, 15.0f, gSettings.dockColor[0] / 255.0f, gSettings.dockColor[1] / 255.0f,
-            gSettings.dockColor[2] / 255.0f, gSettings.dockAlpha);
+        TakeBackdrop();
+        // (the horizontal shelf goes under everything when all of it is drawn: see DrawShelf())
+        if (!HorizontalShelf()) {
+            if (DockWallpaper::Panel() && fBackdropTexture != 0)
+                DrawBackdropRoundedRect(L.plate, 15.0f, gSettings.dockAlpha);
+            else
+                DrawFilledRoundedRect(L.plate, 15.0f, gSettings.dockColor[0] / 255.0f, gSettings.dockColor[1] / 255.0f,
+                    gSettings.dockColor[2] / 255.0f, gSettings.dockAlpha);
+        }
         // No outline around the plate, same as the Haiku build.
 
         auto drawDivider = [&](float x) {
@@ -7536,12 +8811,17 @@ private:
             glLineWidth(2.0f);
             SetColor(ink, ink, ink, gSettings.dockAlpha * 0.5f);
             glBegin(GL_LINES);
-            glVertex2f(sx, L.plate.top + 8.0f);
-            glVertex2f(sx, L.plate.bottom - 8.0f);
+            glVertex2f(sx, HorizontalShelf() ? ShelfBack(L.plate) + 2.0f : L.plate.top + 8.0f);
+            glVertex2f(sx, HorizontalShelf() ? ShelfFront(L.plate) - 2.0f : L.plate.bottom - 8.0f);
             glEnd();
         };
-        drawDivider(L.appSeparatorX);
-        drawDivider(L.widgetDividerX);
+        auto drawDividers = [&]() {
+            drawDivider(L.appSeparatorX);
+            drawDivider(L.widgetDividerX);
+            for (float at : L.userDividers) drawDivider(at);
+        };
+        if (!HorizontalShelf()) drawDividers();
+        std::vector<HRect> shelfDots;      // (on the shelf: drawn over it, and not mirrored)
 
         uint64_t now = NowMs();
         bool anyEffect = false;
@@ -7554,6 +8834,7 @@ private:
                 case kSlotLeaf: {
                     EnsureLeafIcon();
                     Effect e = (fEffectKey == "leaf") ? ComputeEffect(gSettings.openEffect, fEffectStart) : Effect();
+                    e.seed = static_cast<uint32_t>(std::hash<std::string>()("leaf"));
                     anyEffect |= e.active;
                     DrawIconWithEffect(fLeafIcon, s.bounds, 1.0f, e);
                     break;
@@ -7564,10 +8845,11 @@ private:
                     EnsureAppIcon(app);
                     Effect e;
                     if (app.closing && app.key == fClosingKey) {
-                        e = ComputeEffect(gSettings.closeEffect, fCloseStart);
+                        e = ComputeEffect(gSettings.closeEffect, fCloseStart, true);
                     } else if (fEffectKey == "app:" + app.key) {
                         e = ComputeEffect(gSettings.openEffect, fEffectStart);
                     }
+                    e.seed = static_cast<uint32_t>(std::hash<std::string>()(app.key));
                     anyEffect |= e.active;
                     DrawIconWithEffect(app.icon, s.bounds, (app.minimized && !app.closing) ? 0.45f : 1.0f, e);
 
@@ -7578,7 +8860,8 @@ private:
                         float dotY = top ? L.plate.top + 4.0f : L.plate.bottom - 5.0f;
                         float cx = (s.bounds.left + s.bounds.right) / 2.0f;
                         HRect dot{cx - 2.5f, dotY - 1.5f, cx + 2.5f, dotY + 1.5f};
-                        DrawFilledRoundedRect(dot, 1.5f, ink, ink, ink, std::max(0.6f, gSettings.dockAlpha));
+                        if (HorizontalShelf()) shelfDots.push_back(dot);
+                        else DrawFilledRoundedRect(dot, 1.5f, ink, ink, ink, std::max(0.6f, gSettings.dockAlpha));
                     }
                     // "Close enough to be the hovered icon": halfway up the zoom
                     // curve, or simply under the pointer when zoom is (nearly) off.
@@ -7596,6 +8879,7 @@ private:
                 case kSlotTrash: {
                     EnsureTrashIcon();
                     Effect e = (fEffectKey == "trash") ? ComputeEffect(gSettings.openEffect, fEffectStart) : Effect();
+                    e.seed = static_cast<uint32_t>(std::hash<std::string>()("trash"));
                     anyEffect |= e.active;
                     DrawIconWithEffect(fTrashIcon, s.bounds, 1.0f, e);
                     if (fHoverActive && s.bounds.Contains(fLayoutMouseX, fLayoutMouseY)) {
@@ -7624,6 +8908,15 @@ private:
 
         // ---- Title overlays --------------------------------------------------
         UpdateHoverTitles(labelApp, hoveredLabelIcon);
+        if (HorizontalShelf()) {
+            glEnable(GL_BLEND);
+            DrawMirrorImages(L.plate);
+            DrawShelf(L.plate);
+            drawDividers();
+            for (const HRect& dot : shelfDots)
+                DrawFilledRoundedRect(dot, 1.5f, ink, ink, ink, std::max(0.6f, gSettings.dockAlpha));
+        }
+
         if (gSettings.titleLabel && labelApp && !labelApp->windows.empty() && !gMenus.IsOpen()) {
             // SDL mode: single line above the icon + auto-focus after 750ms.
             float cx = (hoveredLabelIcon.left + hoveredLabelIcon.right) / 2.0f;
@@ -7644,12 +8937,12 @@ private:
         glPopMatrix();
 
         // Close effect finished -> drop the retained app.
-        if (!fClosingKey.empty() && now - fCloseStart >= static_cast<uint64_t>(gSettings.effectDurationMs)) {
+        if (!fClosingKey.empty() && now - fCloseStart >= EffectDurationMs(gSettings.closeEffect)) {
             fClosingKey.clear();
             fCloseStart = 0;
             SyncApps();
         }
-        if (!anyEffect && fEffectStart && now - fEffectStart >= static_cast<uint64_t>(gSettings.effectDurationMs)) {
+        if (!anyEffect && fEffectStart && now - fEffectStart >= EffectDurationMs(gSettings.openEffect)) {
             fEffectKey.clear();
             fEffectStart = 0;
         }
@@ -8237,6 +9530,7 @@ private:
                     return;
             }
         }
+        if (button == kButtonRight) SeparatorClick(lx, ly, serial);
     }
 
     void ActivateApp(const DockApp& app) {
@@ -8251,6 +9545,13 @@ private:
 
     void ClickApp(DockApp& app, int button, const HRect& b, uint32_t serial) {
         if (app.closing) return;
+        if (app.waiting && button != kButtonRight) {     // a docked app that is not running: start it
+            if (button == kButtonLeft) {
+                gMenus.CloseHover();
+                StartDockedApp(app);
+            }
+            return;
+        }
         if (button == kButtonMiddle) {
             // Close the app (all of its windows).
             if (gSettings.closeEffect != kEffectNone) {
@@ -8367,6 +9668,18 @@ private:
 
     std::vector<MenuItem> AppMenuItems(DockApp& app) {
         std::vector<MenuItem> items;
+        if (app.waiting) {
+            items.push_back(MenuItem::Header(app.displayName));
+            MenuItem open;
+            open.label = "Open";
+            open.iconName = "document-open";
+            const std::string id = app.dockId;
+            open.action = [this, id]() { for (const auto& a : fApps) if (a.waiting && a.dockId == id) { StartDockedApp(a); break; } };
+            items.push_back(open);
+            items.push_back(MenuItem::Separator());
+            items.push_back(DockMenuItem(app));
+            return items;
+        }
         if (app.windows.size() > 1 || !app.windows.empty()) {
             items.push_back(MenuItem::Header(app.displayName));
             for (Toplevel* t : app.windows) {
@@ -8433,6 +9746,10 @@ private:
             for (auto& a : fApps) if (a.key == key) for (Toplevel* t : a.windows) gToplevels.Close(t);
         };
         items.push_back(quit);
+        if (!app.tracker) {
+            items.push_back(MenuItem::Separator());
+            items.push_back(DockMenuItem(app));
+        }
         return items;
     }
 
@@ -8776,6 +10093,10 @@ private:
 
     std::string fEffectKey;
     uint64_t fEffectStart = 0;
+    std::map<std::string, uint64_t> fDockStarted;      // when a docked app was started from its icon
+    GLuint fBackdropTexture = 0, fMirrorTexture = 0;
+    int fBackdropSerial = 0;
+    int fScreenW = 1920, fScreenH = 1080;       // the dock's output, in the compositor's units
     std::string fClosingKey;
     uint64_t fCloseStart = 0;
 
@@ -10837,6 +12158,492 @@ static void ChooseFolder(std::function<void(std::string)> done) {
 
 }   // namespace Wallpaper
 
+static void RebuildConfigPanel();
+
+// =========================================================================
+// ICON THEMES (Config > Look > Icon Theme)
+// =========================================================================
+// The themes hDesktop and SnakeTracker share on Haiku (icon_theme.h): a folder in an "IconThemes" folder with theme.info
+// ("key=value" lines), "<supertype>/<subtype>" pictures for kinds of files and "tracker/<role>" ones for folders, disks and
+// the Trash. Linux has its own way of theming icons, so the chosen theme is written out as a freedesktop theme that inherits
+// the desktop's own: hDesktop looks there first, and (unless turned off) the desktop is switched to it, so that file
+// managers and other programs show the same icons. "My icons" puts the desktop's theme back.
+namespace SnakeIcons {
+
+// (a test build may point these elsewhere)
+#ifndef ICON_THEMES_RELEASE
+#define ICON_THEMES_RELEASE "https://api.github.com/repos/ablyssx74/hdesktop/releases/tags/icon-themes-1"
+#endif
+static const char* const kPackage = "snake_icon_themes-1.tar.gz";
+static const char* const kMarker = ".hdesktop-theme";   // only folders holding this are ever removed
+
+struct Theme {
+    std::string name, path, author, license, comment;
+};
+
+static std::string sStatus;                  // the line under the choices
+static std::atomic<bool> sBusy(false);       // a download is running
+
+static std::string UserFolder() { return std::string(g_get_user_data_dir()) + "/hdesktop/IconThemes"; }
+
+static std::vector<std::string> Names(const std::string& folder) {
+    std::vector<std::string> names;
+    if (DIR* d = opendir(folder.c_str())) {
+        while (struct dirent* e = readdir(d))
+            if (e->d_name[0] != '.') names.push_back(e->d_name);
+        closedir(d);
+    }
+    std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) { return ToLower(a) < ToLower(b); });
+    return names;
+}
+
+// The themes there are; of two with the same name, the one found first.
+static std::vector<Theme> List() {
+    std::vector<std::string> folders;
+    if (const char* env = g_getenv("ICON_THEMES_DIR")) folders.push_back(env);
+    folders.push_back(std::string(g_get_user_config_dir()) + "/hdesktop/IconThemes");
+    folders.push_back(UserFolder());
+    for (const char* const* d = g_get_system_data_dirs(); d && *d; ++d) folders.push_back(std::string(*d) + "/hdesktop/IconThemes");
+
+    std::vector<Theme> themes;
+    std::set<std::string> seen;
+    for (const std::string& folder : folders) {
+        for (const std::string& entry : Names(folder)) {
+            Theme theme;
+            theme.path = folder + "/" + entry;
+            const std::string info = ReadFile(theme.path + "/theme.info");
+            if (info.empty()) continue;
+            theme.name = entry;
+            for (const std::string& line : SplitList(info, '\n')) {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
+                if (value.empty()) continue;
+                if (key == "name") theme.name = value;
+                else if (key == "author") theme.author = value;
+                else if (key == "license") theme.license = value;
+                else if (key == "comment") theme.comment = value;
+            }
+            if (seen.insert(theme.name).second) themes.push_back(theme);
+        }
+    }
+    std::sort(themes.begin(), themes.end(), [](const Theme& a, const Theme& b) { return ToLower(a.name) < ToLower(b.name); });
+    return themes;
+}
+
+// "png" or "svg" by what the file holds (the themes' pictures have no extensions); empty for anything else (HVIF included).
+static const char* PictureKind(const std::string& path) {
+    FILE* file = fopen(path.c_str(), "rb");
+    if (file == nullptr) return "";
+    std::string start(65536, '\0');
+    start.resize(fread(&start[0], 1, start.size(), file));
+    fclose(file);
+    if (start.compare(0, 8, "\x89PNG\r\n\x1a\n") == 0) return "png";
+    return start.find("<svg") != std::string::npos ? "svg" : "";
+}
+
+static void RemoveTree(const std::string& path) {
+    struct stat info;
+    if (lstat(path.c_str(), &info) != 0) return;
+    if (S_ISDIR(info.st_mode)) {
+        if (DIR* d = opendir(path.c_str())) {
+            std::vector<std::string> entries;
+            while (struct dirent* e = readdir(d))
+                if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0) entries.push_back(e->d_name);
+            closedir(d);
+            for (const auto& entry : entries) RemoveTree(path + "/" + entry);
+        }
+        rmdir(path.c_str());
+    } else
+        unlink(path.c_str());
+}
+
+// Removes the themes written earlier, except the folder named.
+static void RemoveMadeThemes(const std::string& keep = std::string()) {
+    const std::string icons = std::string(g_get_user_data_dir()) + "/icons";
+    for (const std::string& entry : Names(icons)) {
+        const std::string folder = icons + "/" + entry;
+        if (entry.compare(0, strlen(kMadeThemePrefix), kMadeThemePrefix) == 0 && folder != keep
+            && FileExists(folder + "/" + kMarker)) RemoveTree(folder);
+    }
+}
+
+// --- writing the freedesktop theme ---
+struct Picture {
+    const char* context;    // "places", "mimetypes" or "devices"
+    std::string source;
+};
+typedef std::map<std::string, Picture> Pictures;   // by icon name
+
+// a kind of file under its freedesktop names
+static void AddKind(Pictures* pictures, const std::string& kind, const std::string& source) {
+    static const struct { const char* kind; const char* context; const char* names; } kSpecial[] = {
+        {"text/supertype", "mimetypes", "text-x-generic"},
+        {"audio/supertype", "mimetypes", "audio-x-generic"},
+        {"video/supertype", "mimetypes", "video-x-generic"},
+        {"image/supertype", "mimetypes", "image-x-generic"},
+        {"application/supertype", "mimetypes", "application-x-generic"},
+        {"application/x-vnd.be-directory", "places", "folder inode-directory"},
+        {"application/x-vnd.be-elfexecutable", "mimetypes", "application-x-executable"},
+        {"application/octet-stream", "mimetypes", "application-octet-stream unknown"},
+        {"application/x-vnd.be-symlink", "mimetypes", "inode-symlink"},
+        {"application/x-vnd.be-volume", "devices", "drive-harddisk"},
+        {"application/x-vnd.be-bookmark", "mimetypes", "application-x-mswinurl"},
+        {"application/x-person", "mimetypes", "text-vcard text-x-vcard"},
+        {"application/zip", "mimetypes", "application-zip package-x-generic"},
+        {"application/x-gzip", "mimetypes", "application-x-gzip application-gzip"},
+        {"application/x-rar-compressed", "mimetypes", "application-x-rar-compressed application-vnd.rar application-x-rar"},
+        {"application/x-bzip2", "mimetypes", "application-x-bzip2 application-x-bzip"},
+        {"application/x-truetype", "mimetypes", "application-x-truetype font-ttf font-x-generic"},
+        {"application/pdf", "mimetypes", "application-pdf"},
+        {"application/msword", "mimetypes", "application-msword x-office-document"},
+        {"application/vnd.ms-excel", "mimetypes", "application-vnd.ms-excel x-office-spreadsheet"},
+        {"text/x-source-code", "mimetypes", "text-x-source text-x-csrc text-x-c++src text-x-chdr text-x-c++hdr"},
+        {"text/x-email", "mimetypes", "text-x-email message-rfc822"},
+    };
+    if (kind.compare(0, 18, "application/x-vnd.") == 0 && kind.compare(0, 20, "application/x-vnd.be") != 0
+        && kind.compare(0, 20, "application/x-vnd.ms") != 0) return;   // Haiku programs' own kinds
+    for (const auto& special : kSpecial) {
+        if (kind != special.kind) continue;
+        for (const std::string& name : SplitList(special.names, ' ')) (*pictures)[name] = Picture{special.context, source};
+        return;
+    }
+    if (kind.compare(0, 20, "application/x-vnd.be") == 0) return;      // BeOS kinds that Linux has no name for
+    std::string name = kind;
+    std::replace(name.begin(), name.end(), '/', '-');
+    (*pictures)[name] = Picture{"mimetypes", source};
+}
+
+static Pictures Collect(const Theme& theme) {
+    Pictures pictures;
+    // every kind of text, sound, video and picture the system knows takes the theme's icon for its group: the desktop's own
+    // theme has one for many of them, which would otherwise show
+    static const char* const kGroups[4] = {"text", "audio", "video", "image"};
+    GList* types = g_content_types_get_registered();
+    for (const char* group : kGroups) {
+        const std::string general = theme.path + "/" + group + "/supertype";
+        if (!FileExists(general)) continue;
+        const std::string prefix = std::string(group) + "/";
+        for (GList* l = types; l != nullptr; l = l->next) {
+            const char* type = static_cast<const char*>(l->data);
+            if (strncmp(type, prefix.c_str(), prefix.size()) == 0) AddKind(&pictures, ToLower(type), general);
+        }
+    }
+    g_list_free_full(types, g_free);
+
+    // the kinds the theme has pictures for
+    for (const std::string& supertype : Names(theme.path)) {
+        const std::string folder = theme.path + "/" + supertype;
+        if (supertype == "tracker" || !IsDirectory(folder)) continue;
+        for (const std::string& subtype : Names(folder)) AddKind(&pictures, supertype + "/" + subtype, folder + "/" + subtype);
+    }
+
+    // folders, disks and the Trash
+    const std::string roles = theme.path + "/tracker/";
+    auto role = [&](const char* name, const char* context, const char* icons, const char* otherwise = nullptr) {
+        std::string source = roles + name;
+        if (!FileExists(source)) {
+            if (otherwise == nullptr) return;
+            source = roles + otherwise;
+            if (!FileExists(source)) return;
+        }
+        for (const std::string& icon : SplitList(icons, ' ')) pictures[icon] = Picture{context, source};
+    };
+    role("folder", "places", "folder inode-directory");
+    role("dir_home", "places", "user-home folder-home", "folder");
+    role("desktop", "places", "user-desktop folder-desktop", "folder");
+    role("dir_documents", "places", "folder-documents", "folder");
+    role("dir_download", "places", "folder-download folder-downloads", "folder");
+    role("dir_pictures", "places", "folder-pictures folder-images", "folder");
+    role("dir_develop", "places", "folder-development", "folder");
+    role("dir_mail", "places", "folder-mail", "folder");
+    role("dir_config", "places", "folder-config", "folder");
+    role("dir_apps", "places", "folder-applications", "folder");
+    role("dir_fonts", "places", "folder-fonts", "folder");
+    role("dir_query", "places", "folder-saved-search", "folder");
+    role("share", "places", "folder-publicshare folder-remote folder-network", "folder");
+    role("folder", "places", "folder-music folder-sound folder-videos folder-video folder-templates folder-games");
+    role("disks", "places", "folder-root");
+    role("file", "mimetypes", "unknown application-octet-stream");
+    role("printer", "devices", "printer");
+    role("harddisk", "devices", "drive-harddisk drive-harddisk-system drive-harddisk-root");
+    role("boot", "devices", "drive-harddisk-system drive-harddisk-root");
+    role("cd", "devices", "media-optical drive-optical");
+    role("floppy", "devices", "media-floppy");
+    role("trash", "places", "user-trash trashcan_empty");
+    role("trash-full", "places", "user-trash-full trashcan_full", "trash");
+    return pictures;
+}
+
+// The desktop theme's own folder (for the settings its index.theme has besides the icons).
+static std::map<std::string, std::string> BaseSettings(const std::string& base) {
+    std::vector<std::string> folders = {std::string(g_get_user_data_dir()) + "/icons", HomeDir() + "/.icons"};
+    for (const char* const* d = g_get_system_data_dirs(); d && *d; ++d) folders.push_back(std::string(*d) + "/icons");
+    for (const std::string& folder : folders) {
+        const std::string index = folder + "/" + base + "/index.theme";
+        if (FileExists(index)) return ReadIni(index)["Icon Theme"];
+    }
+    return {};
+}
+
+// Writes the theme as a freedesktop one that inherits `base`.
+static bool Write(const Theme& theme, const std::string& base, std::string* error) {
+    const Pictures pictures = Collect(theme);
+    const std::string folder = MadeThemeFolder(theme.name);
+    const std::string fresh = folder + ".new";
+    if (FileExists(folder + "/index.theme") && !FileExists(folder + "/" + kMarker)) {
+        *error = "There is an icon theme called " + MadeThemeName(theme.name) + " that hDesktop did not write.";
+        return false;
+    }
+    RemoveTree(fresh);
+    for (const char* sub : {"places", "mimetypes", "devices"}) g_mkdir_with_parents((fresh + "/" + sub).c_str(), 0755);
+
+    std::map<std::string, std::string> written;      // source -> where it was first put
+    int count = 0;
+    for (const auto& entry : pictures) {
+        const std::string& source = entry.second.source;
+        const char* kind = PictureKind(source);
+        if (kind[0] == '\0') continue;
+        const std::string relative = std::string(entry.second.context) + "/" + entry.first + "." + kind;
+        auto first = written.find(source);
+        if (first != written.end()) {
+            if (symlink(("../" + first->second).c_str(), (fresh + "/" + relative).c_str()) == 0) count++;
+            continue;
+        }
+        gchar* data = nullptr;
+        gsize size = 0;
+        if (g_file_get_contents(source.c_str(), &data, &size, nullptr)
+            && g_file_set_contents((fresh + "/" + relative).c_str(), data, size, nullptr)) {
+            written[source] = relative;
+            count++;
+        }
+        g_free(data);
+    }
+
+    const std::map<std::string, std::string> settings = BaseSettings(base);
+    std::string index = "[Icon Theme]\nName=" + theme.name + " (hDesktop)\nComment=Written by hDesktop\nInherits=" + base;
+    if (base != "hicolor") index += ",hicolor";
+    index += "\n";
+    for (const char* key : {"FollowsColorScheme", "DesktopDefault", "DesktopSizes", "ToolbarDefault", "ToolbarSizes",
+             "MainToolbarDefault", "MainToolbarSizes", "SmallDefault", "SmallSizes", "PanelDefault", "PanelSizes",
+             "DialogDefault", "DialogSizes"}) {
+        auto found = settings.find(key);
+        if (found != settings.end()) index += std::string(key) + "=" + found->second + "\n";
+    }
+    index += "Directories=places,mimetypes,devices\n";
+    static const char* const kContexts[3][2] = {{"places", "Places"}, {"mimetypes", "MimeTypes"}, {"devices", "Devices"}};
+    for (const auto& context : kContexts)
+        index += std::string("\n[") + context[0] + "]\nContext=" + context[1] + "\nSize=128\nMinSize=8\nMaxSize=512\nType=Scalable\n";
+
+    if (count == 0) {
+        *error = theme.name + " has no pictures hDesktop can show (PNG or SVG).";
+        RemoveTree(fresh);
+        return false;
+    }
+    if (!g_file_set_contents((fresh + "/index.theme").c_str(), index.c_str(), -1, nullptr)
+        || !g_file_set_contents((fresh + "/" + kMarker).c_str(), theme.path.c_str(), -1, nullptr)) {
+        *error = "The icon theme could not be written.";
+        RemoveTree(fresh);
+        return false;
+    }
+    RemoveTree(folder);
+    if (rename(fresh.c_str(), folder.c_str()) != 0) {
+        *error = "The icon theme could not be written.";
+        return false;
+    }
+    return true;
+}
+
+// Switches the desktop's icon theme. False when there is no known way to.
+static bool SetDesktopTheme(const std::string& name) {
+    if (DesktopIs("KDE")) {
+        for (const char* tool : {"/usr/lib/plasma-changeicons", "/usr/libexec/plasma-changeicons",
+                 "/usr/lib/x86_64-linux-gnu/libexec/plasma-changeicons", "/usr/lib/aarch64-linux-gnu/libexec/plasma-changeicons",
+                 "/usr/lib64/libexec/plasma-changeicons"}) {
+            if (access(tool, X_OK) != 0) continue;
+            const char* argv[] = {tool, name.c_str(), nullptr};
+            gint status = 0;
+            return g_spawn_sync(nullptr, const_cast<char**>(argv), nullptr,
+                       static_cast<GSpawnFlags>(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL), nullptr, nullptr,
+                       nullptr, nullptr, &status, nullptr)
+                && status == 0 && DesktopIconThemeName() == name;
+        }
+        return false;
+    }
+    GSettingsSchemaSource* source = g_settings_schema_source_get_default();
+    GSettingsSchema* schema = source ? g_settings_schema_source_lookup(source, "org.gnome.desktop.interface", TRUE) : nullptr;
+    if (schema == nullptr) return false;
+    bool done = false;
+    if (g_settings_schema_has_key(schema, "icon-theme")) {
+        GSettings* settings = g_settings_new("org.gnome.desktop.interface");
+        done = g_settings_set_string(settings, "icon-theme", name.c_str());
+        g_settings_sync();
+        g_object_unref(settings);
+    }
+    g_settings_schema_unref(schema);
+    return done && DesktopIconThemeName() == name;
+}
+
+// Looks icons up anew and draws what shows them again.
+static void Reload() {
+    delete gIconTheme;
+    gIconTheme = new IconTheme();
+    sIconCache.clear();
+    gThemeTrackerPicture.clear();
+    for (const Theme& theme : List()) {
+        if (theme.name == gSettings.snakeTheme && FileExists(theme.path + "/tracker/tracker"))
+            gThemeTrackerPicture = theme.path + "/tracker/tracker";
+    }
+}
+
+static void Redraw() {
+    Reload();
+    if (gDock) gDock->SettingsChanged();
+    if (gDrawer) gDrawer->RebuildList();
+    RebuildConfigPanel();
+}
+
+// Chooses a theme ("" = "My icons").
+static void Apply(const std::string& name) {
+    const std::string desktop = DesktopIconThemeName();
+    const bool ours = desktop.compare(0, strlen(kMadeThemePrefix), kMadeThemePrefix) == 0;
+    std::string base = ours ? gSettings.snakeThemeBefore : desktop;
+    if (base.empty()) base = "breeze";
+    sStatus.clear();
+
+    if (name.empty()) {
+        if (ours && !SetDesktopTheme(base)) sStatus = "The desktop's icon theme could not be changed back to " + base + ".";
+        gSettings.snakeTheme.clear();
+        gSettings.snakeThemeBefore.clear();
+        RemoveMadeThemes();
+    } else {
+        const std::vector<Theme> themes = List();
+        auto theme = std::find_if(themes.begin(), themes.end(), [&](const Theme& t) { return t.name == name; });
+        if (theme == themes.end()) {
+            sStatus = "The theme " + name + " is not there any more.";
+        } else if (Write(*theme, base, &sStatus)) {
+            gSettings.snakeTheme = name;
+            gSettings.snakeThemeBefore.clear();
+            if (gSettings.snakeThemeDesktop) {
+                if (SetDesktopTheme(MadeThemeName(name))) gSettings.snakeThemeBefore = base;
+                else sStatus = "Only hDesktop shows it: the desktop's icon theme could not be changed.";
+            } else if (ours)
+                SetDesktopTheme(base);
+            RemoveMadeThemes(MadeThemeFolder(name));
+        }
+    }
+    SaveConfiguration();
+    Redraw();
+}
+
+// A theme chosen in the desktop's own settings counts over the one chosen here.
+static bool Overruled() {
+    if (gSettings.snakeTheme.empty()) return false;
+    if (!FileExists(MadeThemeFolder(gSettings.snakeTheme) + "/index.theme")) return true;
+    return !gSettings.snakeThemeBefore.empty() && DesktopIconThemeName() != MadeThemeName(gSettings.snakeTheme);
+}
+
+static void DropIfOverruled() {
+    if (!Overruled()) return;
+    gSettings.snakeTheme.clear();
+    gSettings.snakeThemeBefore.clear();
+    RemoveMadeThemes();
+    SaveConfiguration();
+}
+
+// At the start, and then: the desktop's icon theme changing while hDesktop runs.
+static void Start() {
+    DropIfOverruled();
+    Reload();
+    static std::string sSeen = DesktopIconThemeName();
+    const std::string kdeglobals = std::string(g_get_user_config_dir()) + "/kdeglobals";
+    GFile* file = g_file_new_for_path(kdeglobals.c_str());
+    if (GFileMonitor* monitor = g_file_monitor_file(file, G_FILE_MONITOR_NONE, nullptr, nullptr)) {   // (kept for good)
+        g_signal_connect(monitor, "changed", G_CALLBACK(+[](GFileMonitor*, GFile*, GFile*, GFileMonitorEvent, gpointer) {
+            RunLater([]() {
+                const std::string now = DesktopIconThemeName();
+                if (now == sSeen) return;
+                sSeen = now;
+                DropIfOverruled();
+                Redraw();
+            });
+        }), nullptr);
+    }
+    g_object_unref(file);
+}
+
+// --- "Get Themes": the package of themes from hDesktop's releases on GitHub ---
+static void Report(const std::string& text, bool done) {
+    RunLater([text, done]() {
+        sStatus = text;
+        if (done) {
+            sBusy = false;
+            // (a theme in use is written again from the new files)
+            if (!gSettings.snakeTheme.empty()) {
+                const std::string status = sStatus;
+                Apply(gSettings.snakeTheme);
+                if (sStatus.empty()) sStatus = status;
+            }
+        }
+        RebuildConfigPanel();
+    });
+}
+
+static std::string Download() {
+    std::string release;
+    if (!Wallpaper::HttpGet(ICON_THEMES_RELEASE, &release)) return "The release could not be read from GitHub.";
+    const size_t at = release.find(std::string("\"") + kPackage + "\"");   // (the asset's name; its address comes after)
+    std::string digest, url;
+    size_t digestEnd = 0, urlEnd = 0;
+    if (at == std::string::npos || !Wallpaper::JsonString(release, "browser_download_url", at, &url, &urlEnd))
+        return "The release has no package for Linux yet.";
+    if (!Wallpaper::JsonString(release, "digest", at, &digest, &digestEnd) || digestEnd > urlEnd
+        || digest.compare(0, 7, "sha256:") != 0) return "GitHub gives no checksum for the package: it was not fetched.";
+    std::string data;
+    if (!Wallpaper::HttpGet(url, &data, 600)) return "The download failed.";
+    gchar* actual = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar*>(data.data()), data.size());
+    const bool good = actual != nullptr && digest.substr(7) == actual;
+    g_free(actual);
+    if (!good) return "The download's checksum does not match GitHub's: it was not installed.";
+
+    const std::string target = UserFolder();
+    if (g_mkdir_with_parents(target.c_str(), 0755) != 0) return "The folder " + target + " could not be made.";
+    std::string work = target + "/.download-XXXXXX";
+    if (g_mkdtemp(&work[0]) == nullptr) return "A folder to unpack in could not be made.";
+    const std::string package = work + "/" + kPackage;
+    const std::string unpacked = work + "/files";
+    mkdir(unpacked.c_str(), 0755);
+    int installed = 0;
+    if (g_file_set_contents(package.c_str(), data.data(), data.size(), nullptr)) {
+        const char* argv[] = {"tar", "-xzf", package.c_str(), "-C", unpacked.c_str(), "--no-same-owner", nullptr};
+        gint status = 0;
+        if (g_spawn_sync(nullptr, const_cast<char**>(argv), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr,
+                &status, nullptr) && status == 0) {
+            const std::string from = unpacked + "/IconThemes";
+            for (const std::string& entry : Names(from)) {
+                if (!FileExists(from + "/" + entry + "/theme.info")) continue;
+                const std::string to = target + "/" + entry;
+                // (only a theme that is one: nothing else of that name is removed)
+                if (FileExists(to + "/theme.info")) RemoveTree(to);
+                if (rename((from + "/" + entry).c_str(), to.c_str()) == 0) installed++;
+            }
+        }
+    }
+    RemoveTree(work);
+    if (installed == 0) return "The package could not be unpacked.";
+    return std::to_string(installed) + " themes were installed.";
+}
+
+static void GetThemes() {
+    if (sBusy.exchange(true)) return;
+    sStatus = "Downloading the icon themes…";
+    RebuildConfigPanel();
+    std::thread([]() { Report(Download(), true); }).detach();
+}
+
+}   // namespace SnakeIcons
+
+
 namespace KWinFx {
 
 // What KWin plays when the workspace changes: Slide and Fade Desktop are the two effects of that kind, and only one of them can
@@ -11420,8 +13227,72 @@ private:
                     fWidgets.push_back(w);
                     y += 30;
                 };
+                {
+                    // "Icon Theme": "My icons" and the themes there are, five to a row; "Get Themes" fetches more
+                    std::vector<std::string> names = {""};
+                    std::string about = "The desktop's own icons.";
+                    for (const SnakeIcons::Theme& theme : SnakeIcons::List()) {
+                        names.push_back(theme.name);
+                        if (theme.name == gSettings.snakeTheme)
+                            about = theme.author.empty() ? theme.comment : "By " + theme.author
+                                + (theme.license.empty() ? "" : "  (" + theme.license + ")");
+                    }
+                    Widget l;
+                    l.type = Widget::kLabel;
+                    l.label = "Icon Theme:";
+                    l.rect = HRect{40, y + 5, 200, y + 21};
+                    fWidgets.push_back(l);
+                    button(SnakeIcons::sBusy ? "Downloading\u2026" : "Get Themes\u2026", RGBA{0.35, 0.55, 0.86, 1},
+                        kWidth - 170.0f, 130, []() { SnakeIcons::GetThemes(); }, false);
+                    y += 32;
+                    const size_t kPerRow = 5;
+                    for (size_t first = 0; first < names.size(); first += kPerRow) {
+                        Widget c;
+                        c.type = Widget::kSegmented;
+                        const size_t end = std::min(names.size(), first + kPerRow);
+                        const std::vector<std::string> row(names.begin() + first, names.begin() + end);
+                        for (const std::string& name : row) c.options.push_back(name.empty() ? "My icons" : name);
+                        c.getInt = [row]() {
+                            for (size_t i = 0; i < row.size(); ++i)
+                                if (row[i] == gSettings.snakeTheme) return static_cast<int>(i);
+                            return -1;
+                        };
+                        c.setInt = [row](int v) {
+                            const std::string name = row[v];
+                            if (name != gSettings.snakeTheme) RunLater([name]() { SnakeIcons::Apply(name); });
+                        };
+                        // (all rows as wide per choice as a full one)
+                        const float each = (kWidth - 80.0f) / std::min(names.size(), kPerRow);
+                        c.rect = HRect{40, y, 40 + each * row.size(), y + 26};
+                        fWidgets.push_back(c);
+                        y += 30;
+                    }
+                    note(SnakeIcons::sStatus.empty() ? about : SnakeIcons::sStatus);
+                    check("Use the Icon Theme for the Desktop's Programs Too", &gSettings.snakeThemeDesktop, 40, true, true,
+                        "File managers and other programs show its icons as well",
+                        []() { if (!gSettings.snakeTheme.empty()) RunLater([]() { SnakeIcons::Apply(gSettings.snakeTheme); }); });
+                    y += 6;
+                }
+                choice("Dock Style:", {"Vertical Shelf", "Horizontal Shelf"}, []() { return gSettings.dockShelf; },
+                    [](int v) { gSettings.dockShelf = v; });
+                check("Dock Background Follows Current Wallpaper", &gSettings.dockFollowWallpaper, 40, true, OnKdePlasma());
+                check("Selector Color Follows Current Wallpaper", &gSettings.accentFollowWallpaper, 40, true, OnKdePlasma());
+                y += 6;
                 colorRow("Adjust Dock Color:", "Dock Color", gSettings.dockColor, kDockDefault);
                 colorRow("Selector Color:", "Selector Color", gSettings.accentColor, kAccentDefault);
+                // (choosing a colour of one's own ends the following of the wallpaper's; closing the picker as it was does not)
+                fWidgets.back().onClick = [this, open = fWidgets.back().onClick]() {
+                    static int before[3];
+                    static bool followed;
+                    for (int i = 0; i < 3; ++i) before[i] = gSettings.accentColor[i];
+                    followed = gSettings.accentFollowWallpaper;
+                    gSettings.accentFollowWallpaper = false;
+                    gColorPanelDoneHook = []() {
+                        if (std::equal(before, before + 3, gSettings.accentColor)) gSettings.accentFollowWallpaper = followed;
+                        gColorPanelDoneHook = nullptr;
+                    };
+                    open();
+                };
                 {
                     // "Menu & Drawer Color": the panel behind the menus and the drawer. Until it is set it is a light tint of
                     // the Selector Color; the picker starts from that, and "Defaults" in it (or choosing the same color again)
@@ -11478,7 +13349,9 @@ private:
                 y += 6;
                 std::vector<std::string> effects(kEffectNames, kEffectNames + kEffectCount);
                 effects[0] = "No Effects";
-                choice("Open App Effects:", effects, []() { return gSettings.openEffect; }, [](int v) { gSettings.openEffect = v; });
+                std::vector<std::string> opening = effects;
+                opening[kEffectExplode] = "Implode";
+                choice("Open App Effects:", opening, []() { return gSettings.openEffect; }, [](int v) { gSettings.openEffect = v; });
                 choice("Close App Effects:", effects, []() { return gSettings.closeEffect; }, [](int v) { gSettings.closeEffect = v; });
                 slider("Effect Speed (ms)", 200, 1500, "Fast", "Slow",
                     []() { return static_cast<double>(gSettings.effectDurationMs); },
@@ -11937,6 +13810,7 @@ int main(int argc, char* argv[]) {
     InstallPreviewHooks();
     gMainLoop = g_main_loop_new(nullptr, FALSE);
     gIconTheme = new IconTheme();
+    SnakeIcons::Start();
     gApps = new AppDatabase();
 
     // Installed/removed applications: refresh the database and every
