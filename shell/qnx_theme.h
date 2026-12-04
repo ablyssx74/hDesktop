@@ -2045,15 +2045,69 @@ protected:
 
 static bool gEdgeWindowsMayQuit = false;
 
+// Whether a window of another program that fills the screen is the one in front on this workspace (a program in full screen, a
+// game). The windows are looked at front to back: such a one before any ordinary window means yes. Floating windows, menus and
+// the Desktop (a feel of 1024 and up) do not count, nor does anything of this program or of the Deskbar (its window is an
+// ordinary one and may lie in front, hidden in its corner or not).
+static bool FullScreenWindowInFront() {
+    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const int32 workspace = current_workspace();
+    int32* tokens = nullptr;
+    int32 count = 0;
+    if (BPrivate::get_window_order(workspace, &tokens, &count) != B_OK || tokens == nullptr)
+        return false;
+    const team_id own = be_app != nullptr ? be_app->Team() : -1;
+    const team_id deskbar = be_roster != nullptr ? be_roster->TeamFor("application/x-vnd.Be-TSKB") : -1;
+    bool full = false, decided = false;
+    for (int32 i = 0; i < count && !decided; ++i) {      // (the front one first)
+        client_window_info* info = get_window_info(tokens[i]);
+        if (info == nullptr) continue;
+        const bool counts = info->team != own && info->team != deskbar && !info->is_mini && info->show_hide_level <= 0
+            && (info->workspaces & (1 << workspace)) != 0
+            && (info->feel == B_NORMAL_WINDOW_FEEL || info->feel == B_MODAL_APP_WINDOW_FEEL
+                || info->feel == B_MODAL_ALL_WINDOW_FEEL);
+        if (counts) {
+            full = info->window_left <= screen.left && info->window_top <= screen.top
+                && info->window_right >= screen.right && info->window_bottom >= screen.bottom;
+            decided = full || info->feel == B_NORMAL_WINDOW_FEEL;
+        }
+        free(info);
+    }
+    free(tokens);
+    return full;
+}
+
+static const uint32 kMsgLookForFullScreen = 'qFsc';
+
+// A bar of a theme, along an edge of the screen and in front of the windows; out of the way while a window fills the screen.
 class EdgeWindow : public BWindow {
 public:
     EdgeWindow(BRect frame, const char* title)
         : BWindow(frame, title, B_NO_BORDER_WINDOW_LOOK, B_FLOATING_ALL_WINDOW_FEEL,
             B_NOT_MOVABLE | B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_AVOID_FOCUS
-            | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES) {}
+            | B_WILL_ACCEPT_FIRST_CLICK, B_ALL_WORKSPACES) {
+        BMessage look(kMsgLookForFullScreen);
+        fWatch = new BMessageRunner(BMessenger(this), &look, 250000);
+    }
+    ~EdgeWindow() override { delete fWatch; }
+    void MessageReceived(BMessage* message) override {
+        if (message->what != kMsgLookForFullScreen) {
+            BWindow::MessageReceived(message);
+            return;
+        }
+        const bool away = FullScreenWindowInFront();
+        if (away != fAway) {
+            fAway = away;
+            if (away) Hide();
+            else Show();
+        }
+    }
     // (never closed by a click or a quit of its program: its owner ends it, or, when the program itself is ending and could
     // not wait for the window, sets gEdgeWindowsMayQuit and sends it B_QUIT_REQUESTED)
     bool QuitRequested() override { return gEdgeWindowsMayQuit; }
+private:
+    BMessageRunner* fWatch = nullptr;
+    bool fAway = false;
 };
 
 static EdgeWindow* gShelf = nullptr;
