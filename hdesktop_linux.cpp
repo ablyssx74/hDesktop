@@ -204,7 +204,7 @@ struct Settings {
     int    menuColor[3] = {185, 200, 234};        // ...unless it is set here (Settings > Menu & Drawer Color)
     int    effectDurationMs = 750;
     int    dockShelf = 1;                      // Dock Style: 0 the upright panel, 1 a flat shelf that mirrors the icons
-    bool   dockFollowWallpaper = false;        // the dock's panel is the wallpaper behind it, softly blurred
+    bool   dockFollowWallpaper = true;         // the dock's panel is the wallpaper behind it, softly blurred
     bool   accentFollowWallpaper = true;       // the selector colour is taken from the wallpaper
     int    previewWidth = 180;        // window preview card width (logical px); height follows 180:110
     int    openEffect = kEffectSpin;
@@ -904,6 +904,9 @@ static void LoadConfiguration() {
     getInt("effect_duration", gSettings.effectDurationMs);
     getInt("dock_shelf", gSettings.dockShelf);
     gSettings.dockShelf = std::clamp(gSettings.dockShelf, 0, 1);
+    // (a dock colour chosen before the wallpaper could be followed stays too)
+    gSettings.dockFollowWallpaper = gSettings.dockColor[0] == 216 && gSettings.dockColor[1] == 216
+        && gSettings.dockColor[2] == 216;
     getBool("dock_follow_wallpaper", gSettings.dockFollowWallpaper);
     // (a selector colour chosen before the wallpaper's could be followed stays)
     gSettings.accentFollowWallpaper = gSettings.accentColor[0] == 70 && gSettings.accentColor[1] == 110
@@ -4341,28 +4344,105 @@ static void CornerArc(float cx, float cy, float radius, float startDeg, float en
     }
 }
 
+// ---- Smooth edges ----------------------------------------------------------
+// There is no multisampling, and GL's smooth lines do nothing with premultiplied colours, so a rounded or slanted edge
+// is smoothed by hand: it fades out over one pixel of the screen. A straight edge that lies on pixels stays as sharp.
+static float gDevicePixel = 1.0f;                    // one pixel of the screen, in the units drawn in
+
+typedef std::vector<std::pair<float, float>> Outline;      // convex, in either direction round
+typedef std::function<void(float x, float y, float coverage)> OutlineVertex;      // sets colour (and so on), gives the point
+
+static Outline RoundedOutline(const HRect& rc, float radius) {
+    const float corners[4][3] = { { rc.right - radius, rc.top + radius, 270.0f }, { rc.right - radius, rc.bottom - radius, 0.0f },
+        { rc.left + radius, rc.bottom - radius, 90.0f }, { rc.left + radius, rc.top + radius, 180.0f } };
+    Outline outline;
+    for (const auto& corner : corners) {
+        for (float angle = corner[2]; angle <= corner[2] + 90.01f; angle += 7.5f) {
+            const float rad = angle * 3.14159265f / 180.0f;
+            outline.push_back({ corner[0] + radius * std::cos(rad), corner[1] + radius * std::sin(rad) });
+        }
+    }
+    return outline;
+}
+
+// For each point of the outline, the step that moves its two edges outwards by 1.
+static Outline OutlineNormals(Outline& points) {
+    Outline kept;
+    for (const auto& p : points)
+        if (kept.empty() || std::hypot(p.first - kept.back().first, p.second - kept.back().second) > 0.05f) kept.push_back(p);
+    while (kept.size() > 1 && std::hypot(kept.front().first - kept.back().first, kept.front().second - kept.back().second) <= 0.05f)
+        kept.pop_back();
+    points.swap(kept);
+    const size_t n = points.size();
+    float area = 0.0f;
+    for (size_t i = 0; i < n; ++i)
+        area += points[i].first * points[(i + 1) % n].second - points[(i + 1) % n].first * points[i].second;
+    const float turn = area >= 0.0f ? 1.0f : -1.0f;
+    auto edge = [&](size_t from) {
+        const float dx = points[(from + 1) % n].first - points[from].first, dy = points[(from + 1) % n].second - points[from].second;
+        const float length = std::max(0.0001f, std::hypot(dx, dy));
+        return std::make_pair(turn * dy / length, -turn * dx / length);
+    };
+    Outline normals;
+    for (size_t i = 0; i < n; ++i) {
+        const auto a = edge((i + n - 1) % n), b = edge(i);
+        float x = a.first + b.first, y = a.second + b.second;
+        const float length = std::max(0.0001f, std::hypot(x, y));
+        x /= length;
+        y /= length;
+        const float along = std::max(0.5f, x * a.first + y * a.second);
+        normals.push_back({ x / along, y / along });
+    }
+    return normals;
+}
+
+// A band between the outline moved by `inner` and by `outer`, its coverage going from one to the other.
+static void OutlineBand(const Outline& points, const Outline& normals, float inner, float innerCover, float outer,
+        float outerCover, const OutlineVertex& vertex) {
+    glBegin(GL_QUAD_STRIP);
+    for (size_t k = 0; k <= points.size(); ++k) {
+        const size_t i = k % points.size();
+        vertex(points[i].first + normals[i].first * inner, points[i].second + normals[i].second * inner, innerCover);
+        vertex(points[i].first + normals[i].first * outer, points[i].second + normals[i].second * outer, outerCover);
+    }
+    glEnd();
+}
+
+static void FillOutline(Outline points, const OutlineVertex& vertex) {
+    const Outline normals = OutlineNormals(points);
+    if (points.size() < 3) return;
+    const float half = gDevicePixel * 0.5f;
+    glBegin(GL_POLYGON);
+    for (size_t i = 0; i < points.size(); ++i)
+        vertex(points[i].first - normals[i].first * half, points[i].second - normals[i].second * half, 1.0f);
+    glEnd();
+    OutlineBand(points, normals, -half, 1.0f, half, 0.0f, vertex);
+}
+
+// A line one pixel wide along the outline.
+static void StrokeOutline(Outline points, const OutlineVertex& vertex) {
+    const Outline normals = OutlineNormals(points);
+    if (points.size() < 3) return;
+    OutlineBand(points, normals, -gDevicePixel, 0.0f, 0.0f, 1.0f, vertex);
+    OutlineBand(points, normals, 0.0f, 1.0f, gDevicePixel, 0.0f, vertex);
+}
+
 // The one pixel outline of a rounded rectangle (see DrawFilledRoundedRect).
 static void DrawRoundedRectOutline(const HRect& rc, float radius, float r, float g, float b, float a) {
     radius = std::min(radius, std::min(rc.Width(), rc.Height()) / 2.0f);
-    SetColor(r, g, b, a);
-    glLineWidth(1.0f);
-    glBegin(GL_LINE_LOOP);
-    CornerArc(rc.right - 0.5f - radius, rc.top + 0.5f + radius, radius, 270.0f, 360.0f);
-    CornerArc(rc.right - 0.5f - radius, rc.bottom - 0.5f - radius, radius, 0.0f, 90.0f);
-    CornerArc(rc.left + 0.5f + radius, rc.bottom - 0.5f - radius, radius, 90.0f, 180.0f);
-    CornerArc(rc.left + 0.5f + radius, rc.top + 0.5f + radius, radius, 180.0f, 270.0f);
-    glEnd();
+    const HRect inside{rc.left + 0.5f, rc.top + 0.5f, rc.right - 0.5f, rc.bottom - 0.5f};
+    StrokeOutline(RoundedOutline(inside, radius), [=](float x, float y, float cover) {
+        SetColor(r, g, b, a * cover);
+        glVertex2f(x, y);
+    });
 }
 
 static void DrawFilledRoundedRect(const HRect& rc, float radius, float r, float g, float b, float a) {
     radius = std::min(radius, std::min(rc.Width(), rc.Height()) / 2.0f);
-    SetColor(r, g, b, a);
-    glBegin(GL_POLYGON);
-    CornerArc(rc.right - radius, rc.top + radius, radius, 270.0f, 360.0f);
-    CornerArc(rc.right - radius, rc.bottom - radius, radius, 0.0f, 90.0f);
-    CornerArc(rc.left + radius, rc.bottom - radius, radius, 90.0f, 180.0f);
-    CornerArc(rc.left + radius, rc.top + radius, radius, 180.0f, 270.0f);
-    glEnd();
+    FillOutline(RoundedOutline(rc, radius), [=](float x, float y, float cover) {
+        SetColor(r, g, b, a * cover);
+        glVertex2f(x, y);
+    });
 }
 
 // Draws a texture into a logical rect at the given opacity.
@@ -7958,18 +8038,32 @@ private:
     // The Haiku build computes this twice, once for drawing and once for hit
     // testing; here both use the same function so they can't drift apart.
     // Haiku's magnification: a Gaussian over the 2D distance to the pointer,
-    // 180px wide. Scaled by fZoomBlend, which eases in and out (see
+    // 180px wide, that fades to nothing (DockZoomFalloff()). Scaled by fZoomBlend, which eases in and out (see
     // UpdateZoomBlend()) -- Wayland only reports the pointer while it's over
     // the dock's input region, so without easing the zoom would snap on at the
     // region's edge and snap off when leaving it.
+    // How much of the peak a part gets whose resting center is `distance` pixels from the pointer: the bell curve as it is
+    // within 110 pixels, then fading to nothing at kDockZoomReach. It must reach nothing without a step: it was cut off at
+    // 180 pixels, where it still gave over a third of the zoom, so a part (the wide tray most of all) jumped as the pointer
+    // moved.
+    static constexpr float kDockZoomReach = 270.0f;
+    static float DockZoomFalloff(float distance) {
+        if (distance >= kDockZoomReach) return 0.0f;
+        const float ratio = distance / 180.0f;
+        float bell = std::exp(-ratio * ratio);
+        if (distance > 110.0f) {
+            const float t = (distance - 110.0f) / (kDockZoomReach - 110.0f);
+            bell *= 1.0f - t * t * (3.0f - 2.0f * t);
+        }
+        return bell;
+    }
+
     float MagnifyScale(float centerX, float centerY) const {
         if (fZoomBlend <= 0.0f) return 1.0f;
         float dx = fZoomPointX - centerX;
         float dy = fZoomPointY - centerY;
         float d = std::sqrt(dx * dx + dy * dy);
-        if (d >= 180.0f) return 1.0f;
-        float ratio = d / 180.0f;
-        return 1.0f + (gSettings.iconZoom - 1.0f) * std::exp(-ratio * ratio) * fZoomBlend;
+        return 1.0f + (gSettings.iconZoom - 1.0f) * DockZoomFalloff(d) * fZoomBlend;
     }
 
     // Moves fZoomBlend toward 1 while hovering and 0 after the pointer leaves
@@ -8287,20 +8381,11 @@ private:
     void DrawBackdropRoundedRect(const HRect& rect, float radius, float a) {
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
-        glColor4f(a, a, a, a);
-        const float corners[4][3] = { { rect.right - radius, rect.top + radius, 270.0f },
-            { rect.right - radius, rect.bottom - radius, 0.0f }, { rect.left + radius, rect.bottom - radius, 90.0f },
-            { rect.left + radius, rect.top + radius, 180.0f } };
-        glBegin(GL_POLYGON);
-        for (const auto& corner : corners) {
-            for (float angle = corner[2]; angle <= corner[2] + 90.0f; angle += 10.0f) {
-                const float rad = angle * 3.14159265f / 180.0f;
-                const float x = corner[0] + radius * std::cos(rad), y = corner[1] + radius * std::sin(rad);
-                BackdropCoord(x, y);
-                glVertex2f(x, y);
-            }
-        }
-        glEnd();
+        FillOutline(RoundedOutline(rect, radius), [this, a](float x, float y, float cover) {
+            glColor4f(a * cover, a * cover, a * cover, a * cover);
+            BackdropCoord(x, y);
+            glVertex2f(x, y);
+        });
         glBindTexture(GL_TEXTURE_2D, 0);
         glDisable(GL_TEXTURE_2D);
     }
@@ -8339,41 +8424,31 @@ private:
             }
         }
         auto nearness = [back, front](float y) { return std::max(0.0f, std::min(1.0f, (y - back) / (front - back))); };
-        auto sheet = [this, &outline](const std::function<void(float, float)>& colour, bool textured) {
-            glBegin(GL_POLYGON);
-            for (const auto& point : outline) {
-                colour(point.first, point.second);
-                if (textured) BackdropCoord(point.first, point.second);
-                glVertex2f(point.first, point.second);
-            }
-            glEnd();
+        auto sheet = [this, &outline](const std::function<void(float, float, float)>& colour, bool textured) {
+            FillOutline(outline, [&](float x, float y, float cover) {
+                colour(x, y, cover);
+                if (textured) BackdropCoord(x, y);
+                glVertex2f(x, y);
+            });
         };
-        auto outlineStroke = [&]() {
-            glEnable(GL_LINE_SMOOTH);
-            glLineWidth(1.0f);
-            glBegin(GL_LINE_LOOP);
-            for (const auto& point : outline) {
-                paint(1.0f, 1.0f, 1.0f, 0.14f + 0.46f * nearness(point.second));
-                glVertex2f(point.first, point.second);
-            }
-            glEnd();
-            glDisable(GL_LINE_SMOOTH);
-        };
-        outlineStroke();
+        StrokeOutline(outline, [&](float x, float y, float cover) {
+            paint(1.0f, 1.0f, 1.0f, (0.14f + 0.46f * nearness(y)) * cover);
+            glVertex2f(x, y);
+        });
         if (pictured) {
             // (behind, the sheen goes first: it is the nearer of the two)
-            auto sheen = [&]() { sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, 0.02f + 0.14f * nearness(y)); }, false); };
+            auto sheen = [&]() { sheet([&](float, float y, float cover) { paint(1.0f, 1.0f, 1.0f, (0.02f + 0.14f * nearness(y)) * cover); }, false); };
             sheen();
             glEnable(GL_TEXTURE_2D);
             glBindTexture(GL_TEXTURE_2D, fBackdropTexture);
-            sheet([&](float, float y) { paint(1.0f, 1.0f, 1.0f, alpha * (0.6f + 0.4f * nearness(y))); }, true);
+            sheet([&](float, float y, float cover) { paint(1.0f, 1.0f, 1.0f, alpha * (0.6f + 0.4f * nearness(y)) * cover); }, true);
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
         } else {
-            sheet([&](float, float y) {
+            sheet([&](float, float y, float cover) {
                 const float t = nearness(y), light = 0.30f * t;
                 paint((gSettings.dockColor[0] / 255.0f) + (1.0f - (gSettings.dockColor[0] / 255.0f)) * light, (gSettings.dockColor[1] / 255.0f) + (1.0f - (gSettings.dockColor[1] / 255.0f)) * light,
-                    (gSettings.dockColor[2] / 255.0f) + (1.0f - (gSettings.dockColor[2] / 255.0f)) * light, alpha * (0.55f + 0.45f * t));
+                    (gSettings.dockColor[2] / 255.0f) + (1.0f - (gSettings.dockColor[2] / 255.0f)) * light, alpha * (0.55f + 0.45f * t) * cover);
             }, false);
         }
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -8766,6 +8841,7 @@ private:
         UpdateClockTexture();
 
         glViewport(0, 0, fPixelW, fPixelH);
+        gDevicePixel = fPixelW > 0 ? static_cast<float>(fWidth) / fPixelW : 1.0f;
         glMatrixMode(GL_PROJECTION);
         glLoadIdentity();
         glOrtho(0, fWidth, fHeight, 0, -1, 1);
@@ -12644,6 +12720,189 @@ static void GetThemes() {
 }   // namespace SnakeIcons
 
 
+// =========================================================================
+// hDESKBAR (Config > Widgets)
+// =========================================================================
+// The SnakeTracker Deskbar for Wayland, a program of its own. It is fetched from its repository on GitHub and built in a
+// terminal, where everything that happens is seen and the install is confirmed: as a package where makepkg is (Arch and
+// its kin), else into ~/.local.
+// "Start hDesktop When You Log In": an entry in the desktop's autostart folder (~/.config/autostart).
+namespace Autostart {
+
+static constexpr const char* kGroup = "Desktop Entry";
+
+static std::string UserEntry() {
+    return std::string(g_get_user_config_dir()) + "/autostart/hdesktop.desktop";
+}
+
+// Whether an entry is there and not switched off.
+static bool Active(const std::string& path) {
+    GKeyFile* file = g_key_file_new();
+    bool active = false;
+    if (g_key_file_load_from_file(file, path.c_str(), G_KEY_FILE_NONE, nullptr)) {
+        active = !g_key_file_get_boolean(file, kGroup, "Hidden", nullptr);
+        if (g_key_file_has_key(file, kGroup, "X-GNOME-Autostart-enabled", nullptr))
+            active = active && g_key_file_get_boolean(file, kGroup, "X-GNOME-Autostart-enabled", nullptr);
+    }
+    g_key_file_free(file);
+    return active;
+}
+
+static bool Enabled() {
+    // (the user's own entry, when there is one, overrides the system's)
+    return Active(FileExists(UserEntry()) ? UserEntry() : std::string("/etc/xdg/autostart/hdesktop.desktop"));
+}
+
+static void Set(bool on) {
+    const std::string path = UserEntry();
+    GKeyFile* file = g_key_file_new();
+    // an entry that is there keeps what it says (its own command, say); switching off only marks it hidden
+    if (!g_key_file_load_from_file(file, path.c_str(),
+            static_cast<GKeyFileFlags>(G_KEY_FILE_KEEP_COMMENTS | G_KEY_FILE_KEEP_TRANSLATIONS), nullptr)) {
+        // the installed program, or else this very one
+        char* found = g_find_program_in_path("hdesktop");
+        if (found == nullptr) found = g_file_read_link("/proc/self/exe", nullptr);
+        const std::string program = found != nullptr ? found : "hdesktop";
+        g_free(found);
+        g_key_file_set_string(file, kGroup, "Type", "Application");
+        g_key_file_set_string(file, kGroup, "Name", "hDesktop");
+        g_key_file_set_string(file, kGroup, "Comment", "Start the hDesktop dock with the session");
+        g_key_file_set_string(file, kGroup, "Exec",
+            (program.find(' ') == std::string::npos ? program : ShellQuote(program)).c_str());
+        g_key_file_set_string(file, kGroup, "Icon", "user-desktop");
+        g_key_file_set_boolean(file, kGroup, "Terminal", FALSE);
+    }
+    if (on) {
+        g_key_file_remove_key(file, kGroup, "Hidden", nullptr);
+        if (g_key_file_has_key(file, kGroup, "X-GNOME-Autostart-enabled", nullptr))
+            g_key_file_set_boolean(file, kGroup, "X-GNOME-Autostart-enabled", TRUE);
+    } else {
+        g_key_file_set_boolean(file, kGroup, "Hidden", TRUE);
+    }
+    g_mkdir_with_parents((std::string(g_get_user_config_dir()) + "/autostart").c_str(), 0755);
+    GError* error = nullptr;
+    if (!g_key_file_save_to_file(file, path.c_str(), &error))
+        WarnLog("cannot write %s: %s\n", path.c_str(), error ? error->message : "?");
+    g_clear_error(&error);
+    g_key_file_free(file);
+}
+
+}   // namespace Autostart
+
+namespace Deskbar {
+
+static std::string Program() {
+    if (char* found = g_find_program_in_path("hdeskbar")) {
+        const std::string path = found;
+        g_free(found);
+        return path;
+    }
+    const std::string local = HomeDir() + "/.local/bin/hdeskbar";
+    return FileExists(local) ? local : std::string();
+}
+
+static bool Running() {
+    bool running = false;
+    if (DIR* d = opendir("/proc")) {
+        while (struct dirent* e = readdir(d)) {
+            if (!g_ascii_isdigit(e->d_name[0])) continue;
+            if (Trim(ReadFile(std::string("/proc/") + e->d_name + "/comm")) == "hdeskbar") { running = true; break; }
+        }
+        closedir(d);
+    }
+    return running;
+}
+
+// The command that runs `script` in a terminal; empty when no terminal is known.
+static std::string TerminalFor(const std::string& script) {
+    if (!gSettings.terminalCommand.empty()) return gSettings.terminalCommand + " " + ShellQuote(script);
+    static const char* const kTerminals[][2] = {{"xdg-terminal-exec", ""}, {"konsole", "-e"}, {"gnome-terminal", "--"},
+        {"kgx", "-e"}, {"ptyxis", "--"}, {"xfce4-terminal", "-x"}, {"alacritty", "-e"}, {"kitty", ""}, {"foot", ""},
+        {"wezterm", "start --"}, {"xterm", "-e"}};
+    // (the desktop's own terminal first)
+    std::vector<int> order;
+    if (DesktopIs("KDE")) order.push_back(1);
+    if (DesktopIs("GNOME")) order.push_back(2);
+    for (int i = 0; i < static_cast<int>(sizeof(kTerminals) / sizeof(kTerminals[0])); ++i) order.push_back(i);
+    for (int i : order) {
+        char* found = g_find_program_in_path(kTerminals[i][0]);
+        if (found == nullptr) continue;
+        g_free(found);
+        return std::string(kTerminals[i][0]) + " " + kTerminals[i][1] + " " + ShellQuote(script);
+    }
+    return std::string();
+}
+
+static const char* const kInstallScript = R"sh(#!/bin/sh
+# written by hDesktop: fetches hDeskbar from GitHub, builds it and installs it
+set -e
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/hdesktop"
+source="$cache/hDeskbar"
+finish() {
+    status=$?
+    echo
+    [ $status = 0 ] || echo "hDeskbar was not installed."
+    printf "Press Enter to close this window. "
+    read answer || true
+}
+trap finish EXIT
+echo "Fetching hDeskbar from https://github.com/ablyssx74/hDeskbar"
+mkdir -p "$cache"
+if [ -d "$source/.git" ]; then
+    git -C "$source" fetch origin main
+    git -C "$source" reset --hard FETCH_HEAD
+else
+    git clone https://github.com/ablyssx74/hDeskbar.git "$source"
+fi
+if command -v makepkg >/dev/null; then
+    cd "$source/linux"
+    makepkg -sif
+    program=/usr/bin/hdeskbar
+else
+    make -C "$source" clean
+    make -C "$source"
+    make -C "$source" PREFIX="$HOME/.local" install
+    program="$HOME/.local/bin/hdeskbar"
+fi
+echo
+if pgrep -x hdeskbar >/dev/null; then
+    echo "hDeskbar is installed. Quit it and start it again to use this version."
+elif command -v systemd-run >/dev/null && systemd-run --user --collect -p KillMode=process "$program" >/dev/null 2>&1; then
+    echo "hDeskbar is installed and running."
+else
+    echo "hDeskbar is installed. Start it from the applications menu."
+fi
+)sh";
+
+static std::string sStatus;
+
+static void Install() {
+    const std::string folder = std::string(g_get_user_cache_dir()) + "/hdesktop";
+    const std::string script = folder + "/install-hdeskbar.sh";
+    sStatus.clear();
+    if (g_mkdir_with_parents(folder.c_str(), 0755) != 0 || !g_file_set_contents(script.c_str(), kInstallScript, -1, nullptr)
+        || chmod(script.c_str(), 0755) != 0) {
+        sStatus = "The install script could not be written.";
+    } else {
+        const std::string command = TerminalFor(script);
+        if (command.empty()) sStatus = "No terminal was found: run " + script + " in one.";
+        else {
+            LaunchCommand(command);
+            sStatus = "The install runs in the terminal window.";
+        }
+    }
+    RebuildConfigPanel();
+}
+
+static void Start() {
+    const std::string program = Program();
+    if (!program.empty()) LaunchCommand(ShellQuote(program));
+    sStatus = "hDeskbar was started.";
+    RebuildConfigPanel();
+}
+
+}   // namespace Deskbar
+
 namespace KWinFx {
 
 // What KWin plays when the workspace changes: Slide and Fade Desktop are the two effects of that kind, and only one of them can
@@ -13192,6 +13451,22 @@ private:
                 slider("Icon Zoom Size (%)", 100, 250, "None", "Large",
                     []() { return static_cast<double>(std::lround(gSettings.iconZoom * 100.0f)); },
                     [](double v) { gSettings.iconZoom = static_cast<float>(std::lround(v)) / 100.0f; });
+                {
+                    Widget w;
+                    w.type = Widget::kCheck;
+                    w.label = "Start hDesktop When You Log In";
+                    w.getBool = []() { return Autostart::Enabled(); };
+                    w.setBool = [](bool on) { Autostart::Set(on); };
+                    double tw;
+                    MeasureText(w.label, 12, false, &tw, nullptr);
+                    w.rect = HRect{40, y, static_cast<float>(40 + 26 + tw), y + 20};
+                    if (!DesktopIs("KDE") && !DesktopIs("GNOME") && !DesktopIs("XFCE")) {
+                        w.help = "Hyprland, Sway, niri and the like start programs from their own configuration instead";
+                        w.helpRect = HRect{w.rect.right + 6, y + 2, w.rect.right + 22, y + 18};
+                    }
+                    fWidgets.push_back(w);
+                    y += 24;
+                }
                 note(std::string("Taskbar: ") + gToplevels.BackendName() + "   ·   Workspaces: " + gWorkspaces.BackendName());
                 break;
             }
@@ -13207,6 +13482,17 @@ private:
                 note("Programs", 26);
                 check("Notifications", &gSettings.notificationServer, 40, false, true, "hDesktop shows desktop notifications");
                 check("Check for Updates", &gSettings.checkForUpdates, 317);
+                y += 12;
+                {
+                    note("hDeskbar, the SnakeTracker Deskbar", 26);
+                    const bool installed = !Deskbar::Program().empty();
+                    button(installed ? "Update hDeskbar\u2026" : "Install hDeskbar\u2026", RGBA{0.35, 0.55, 0.86, 1}, 40, 160,
+                        []() { Deskbar::Install(); }, !installed || Deskbar::Running());
+                    if (installed && !Deskbar::Running())
+                        button("Start hDeskbar", RGBA{0.35, 0.55, 0.86, 1}, 215, 140, []() { Deskbar::Start(); });
+                    note(!Deskbar::sStatus.empty() ? Deskbar::sStatus
+                        : "Built from its source on GitHub, in a terminal where you confirm the install.");
+                }
                 break;
             }
             case 2: {   // Look
@@ -13278,21 +13564,29 @@ private:
                 check("Dock Background Follows Current Wallpaper", &gSettings.dockFollowWallpaper, 40, true, OnKdePlasma());
                 check("Selector Color Follows Current Wallpaper", &gSettings.accentFollowWallpaper, 40, true, OnKdePlasma());
                 y += 6;
-                colorRow("Adjust Dock Color:", "Dock Color", gSettings.dockColor, kDockDefault);
-                colorRow("Selector Color:", "Selector Color", gSettings.accentColor, kAccentDefault);
                 // (choosing a colour of one's own ends the following of the wallpaper's; closing the picker as it was does not)
-                fWidgets.back().onClick = [this, open = fWidgets.back().onClick]() {
-                    static int before[3];
-                    static bool followed;
-                    for (int i = 0; i < 3; ++i) before[i] = gSettings.accentColor[i];
-                    followed = gSettings.accentFollowWallpaper;
-                    gSettings.accentFollowWallpaper = false;
-                    gColorPanelDoneHook = []() {
-                        if (std::equal(before, before + 3, gSettings.accentColor)) gSettings.accentFollowWallpaper = followed;
-                        gColorPanelDoneHook = nullptr;
+                auto endsFollowing = [this](int* color, bool* follow) {
+                    fWidgets.back().onClick = [color, follow, open = fWidgets.back().onClick]() {
+                        static int before[3];
+                        static int* sColor;
+                        static bool* sFollow;
+                        static bool followed;
+                        sColor = color;
+                        sFollow = follow;
+                        for (int i = 0; i < 3; ++i) before[i] = color[i];
+                        followed = *follow;
+                        *follow = false;
+                        gColorPanelDoneHook = []() {
+                            if (std::equal(before, before + 3, sColor)) *sFollow = followed;
+                            gColorPanelDoneHook = nullptr;
+                        };
+                        open();
                     };
-                    open();
                 };
+                colorRow("Adjust Dock Color:", "Dock Color", gSettings.dockColor, kDockDefault);
+                endsFollowing(gSettings.dockColor, &gSettings.dockFollowWallpaper);
+                colorRow("Selector Color:", "Selector Color", gSettings.accentColor, kAccentDefault);
+                endsFollowing(gSettings.accentColor, &gSettings.accentFollowWallpaper);
                 {
                     // "Menu & Drawer Color": the panel behind the menus and the drawer. Until it is set it is a light tint of
                     // the Selector Color; the picker starts from that, and "Defaults" in it (or choosing the same color again)

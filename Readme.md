@@ -34,7 +34,7 @@ session:
 
 | Session | How |
 |---|---|
-| KDE Plasma, XFCE, GNOME | copy `/usr/share/hdesktop/hdesktop-autostart.desktop` to `~/.config/autostart/` |
+| KDE Plasma, XFCE, GNOME | check "Start hDesktop When You Log In" in Config > Dock (or copy `/usr/share/hdesktop/hdesktop-autostart.desktop` to `~/.config/autostart/`) |
 | Sway | add `exec hdesktop` to `~/.config/sway/config` |
 | Hyprland | add `exec-once = hdesktop` to `~/.config/hypr/hyprland.conf` |
 | labwc | add `hdesktop >/dev/null 2>&1 &` to `~/.config/labwc/autostart` (XFCE's Wayland session: `~/.config/xfce4/labwc/autostart`) |
