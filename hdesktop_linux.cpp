@@ -77,6 +77,7 @@
 #include <pango/pangocairo.h>
 #include <librsvg/rsvg.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include "linux/trayicons.h"
 #include <glib.h>
 #include <glib-unix.h>
 #include <gio/gio.h>
@@ -6326,6 +6327,85 @@ private:
 
 static VolumeControl gVolume;
 
+// ---- Sharp pictures for tray items -----------------------------------------
+// The large artwork a small tray picture may be drawn from: the icons of the Windows programs that run (their own and the
+// .ico files beside them) and the theme's icon of the item's name. See linux/trayicons.h.
+static const std::vector<trayicons::Artwork>& ArtworkOfProgram(const std::string& exe) {
+    struct Kept { time_t changed = 0; std::vector<trayicons::Artwork> artwork; };
+    static std::map<std::string, Kept> cache;
+    struct stat info;
+    const time_t changed = stat(exe.c_str(), &info) == 0 ? info.st_mtime : 0;
+    Kept& kept = cache[exe];
+    if (kept.changed == changed) return kept.artwork;
+    kept.changed = changed;
+    kept.artwork.clear();
+    auto add = [&kept](const std::string& path) {
+        for (const trayicons::IconSet& set : trayicons::ReadIconFile(path)) {
+            trayicons::Artwork art = trayicons::MakeArtwork(set);
+            if (art.large && kept.artwork.size() < 96) kept.artwork.push_back(std::move(art));
+        }
+    };
+    add(exe);
+    const std::string folder = exe.substr(0, exe.rfind('/'));
+    for (const std::string& where : {folder, folder + "/public"}) {
+        GDir* dir = g_dir_open(where.c_str(), 0, nullptr);
+        if (dir == nullptr) continue;
+        while (const char* name = g_dir_read_name(dir)) {
+            if (g_str_has_suffix(name, ".ico")) add(where + "/" + name);
+        }
+        g_dir_close(dir);
+    }
+    return kept.artwork;
+}
+
+static std::vector<std::string> RunningWindowsPrograms() {
+    std::vector<std::string> programs;
+    DIR* proc = opendir("/proc");
+    if (proc == nullptr) return programs;
+    while (dirent* e = readdir(proc)) {
+        const pid_t pid = atoi(e->d_name);
+        if (pid <= 0) continue;
+        const std::vector<std::string> arguments = ProcList(pid, "cmdline");
+        if (arguments.empty()) continue;
+        // (a Windows program goes by its Windows path, or by its Unix one when "wine" was given that)
+        const bool unixPath = arguments[0][0] == '/' && g_str_has_suffix(ToLower(arguments[0]).c_str(), ".exe");
+        if (!unixPath && !IsWindowsPath(arguments[0])) continue;
+        if (!unixPath && ToLower(arguments[0]).compare(2, 9, "\\windows\\") == 0) continue;     // (Wine's own services)
+        RunningProgram program;
+        if (!ReadRunningProgram(pid, program)) continue;
+        auto add = [&programs](const std::string& exe) {
+            if (std::find(programs.begin(), programs.end(), exe) == programs.end()) programs.push_back(exe);
+        };
+        add(unixPath ? arguments[0] : UnixPathOf(program, program.arguments[0]));
+        if (SteamBehindHelper(program)) add(UnixPathOf(program, program.arguments[0]));
+    }
+    closedir(proc);
+    return programs;
+}
+
+// A tray item's picture, drawn px large: from artwork that looks like it, or else smoothly enlarged. Nothing when the
+// picture is large enough as it is.
+static cairo_surface_t* SharpTrayPicture(cairo_surface_t* picture, const std::string& id, const std::string& title, int px) {
+    const int size = std::max(cairo_image_surface_get_width(picture), cairo_image_surface_get_height(picture));
+    if (size >= 48 || px * 4 <= size * 5) return nullptr;
+    std::vector<const trayicons::Artwork*> candidates;
+    for (const std::string& exe : RunningWindowsPrograms())
+        for (const trayicons::Artwork& art : ArtworkOfProgram(exe)) candidates.push_back(&art);
+    std::vector<trayicons::Artwork> named;
+    for (const std::string& name : {ToLower(id), ToLower(title)}) {
+        if (name.empty() || name.find_first_of("/ ") != std::string::npos
+            || name.find_first_not_of("0123456789") == std::string::npos) continue;
+        trayicons::Artwork art = trayicons::MakeArtwork(trayicons::Wrap(gIconTheme->Load(name, 256)));
+        if (art.large) named.push_back(std::move(art));
+    }
+    for (const trayicons::Artwork& art : named) candidates.push_back(&art);
+    const trayicons::Match match = trayicons::Find(picture, candidates);
+    trayicons::Surface drawn = match.art ? trayicons::Compose(picture, match, px) : trayicons::Enlarge(picture, px);
+    DebugLog("tray: picture of %s (%d px): %s, %.3f\n", id.c_str(), size,
+        match.art ? (match.badge ? "artwork and badge" : "artwork") : "enlarged", match.distance);
+    return cairo_surface_reference(drawn.get());
+}
+
 // =========================================================================
 // SYSTEM TRAY (StatusNotifierItem + dbusmenu)
 // =========================================================================
@@ -8386,6 +8466,7 @@ private:
         std::string name = attention && !it->attentionIconName.empty() ? it->attentionIconName : it->iconName;
         if (!name.empty()) s = gIconTheme->Load(name, px, it->iconThemePath);
         IconRef pix = attention && it->attentionPixmap ? it->attentionPixmap : it->pixmap;
+        if (s == nullptr && pix) s = SharpTrayPicture(pix.get(), it->id, it->title, px);
         if (s == nullptr && pix) {
             s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, px, px);
             cairo_t* cr = cairo_create(s);
