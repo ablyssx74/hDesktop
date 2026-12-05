@@ -9133,7 +9133,8 @@ private:
         const float alpha = 1.0f - smooth((gone - 0.82f) / 0.18f);
         const float sway = std::sin(progress * 6.2832f * 3.5f) * size * 0.16f * std::sin(gone * 3.14159f);
         const float lift = -size * 0.12f * std::sin(gone * 3.14159f);
-        const float spin = std::pow(gone, 1.5f) * 34.0f;             // round its upright axis, faster and faster
+        // round its upright axis, faster and faster; one that opens comes out turning the same way, as the air does
+        const float spin = std::pow(gone, 1.5f) * (closing ? 34.0f : -34.0f);
         glPushAttrib(GL_ENABLE_BIT | GL_CURRENT_BIT | GL_LINE_BIT | GL_COLOR_BUFFER_BIT);
         float colour[4];
         glGetFloatv(GL_CURRENT_COLOR, colour);
