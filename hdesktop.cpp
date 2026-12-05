@@ -1116,6 +1116,15 @@ inline rgb_color DrawerHot() {
     if (gDrawerUseSystemColors) return ui_color(B_MENU_SELECTION_BACKGROUND_COLOR);
     return NavUI::PillHot();
 }
+// The see-through panel's colour, with its alpha: the same bytes as the inside of DrawerFrameView's picture of the panel.
+// The drawer's scrolling grid and scroll bar have it as their view colour, so that the app_server fills what is to be drawn
+// again with the panel itself. (Left to show the panel behind them, they had it cleared to nothing first and drawn after,
+// and the compositor showed the screen through those holes: bands across the drawer while it scrolled.)
+inline rgb_color DrawerPanelColor() {
+    rgb_color color = DrawerFill();
+    color.alpha = static_cast<uint8>(std::lround(255.0f * (1.0f - gDrawerTransparency / 100.0f)));
+    return color;
+}
 
 // The title popup is a row of pills (the same look as Tracker's selected labels). A BWindow is always a rectangle,
 // so the corners next to a pill's round ends would show as squares; instead the screen behind the popup is captured
@@ -5996,9 +6005,8 @@ public:
 
     DrawerView(BRect frame) : BView(frame, "DrawerView", B_FOLLOW_ALL, B_WILL_DRAW), fSnake(NavUI::SnakeLookPreference()) {
         if (fSnake && DrawerIsTranslucent()) {
-            // a see-through panel: this view draws no background (the panel behind it, drawn by DrawerFrameView, shows through)
-            SetViewColor(B_TRANSPARENT_COLOR);
-            SetFlags(Flags() | B_TRANSPARENT_BACKGROUND);
+            // a see-through panel: the background is the panel's own see-through colour (see DrawerPanelColor())
+            SetViewColor(DrawerPanelColor());
         } else if (fSnake)
             SetViewColor(DrawerFill());
         else
@@ -6123,7 +6131,7 @@ public:
             const BPoint at = ConvertToScreen(BPoint(0, 0)) - Window()->Frame().LeftTop();
             const BRect source = Bounds().OffsetByCopy(at) & gDrawerWallBitmap->Bounds();
             if (source.IsValid()) DrawBitmap(gDrawerWallBitmap, source, source.OffsetByCopy(-at));
-        } else if (!DrawerIsTranslucent()) {       // (a see-through panel keeps what the frame view drew behind this view)
+        } else if (!DrawerIsTranslucent()) {       // (a see-through panel's background is filled in by the app_server)
             SetDrawingMode(B_OP_COPY);
             SetHighColor(fill);
             FillRect(Bounds());
@@ -6906,7 +6914,7 @@ class WallScrollBar : public BScrollBar {
 public:
     WallScrollBar(BRect frame, BView* target)
         : BScrollBar(frame, "DashboardScrollBar", target, 0.0f, 0.0f, B_VERTICAL), fGrab(-1.0f) {
-        SetViewColor(B_TRANSPARENT_COLOR);
+        SetViewColor(DrawerIsTranslucent() ? DrawerPanelColor() : B_TRANSPARENT_COLOR);
     }
 
     virtual void Draw(BRect updateRect) {
@@ -7020,8 +7028,8 @@ public:
             // the view and its own scroll bar, which draws no dark trough. The view makes itself as tall as its contents, so it
             // lies in a plain view of the visible size, which clips it (as a scroll view would).
             BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_ALL, 0);
-            if (DrawerIsTranslucent()) clip->SetFlags(clip->Flags() | B_TRANSPARENT_BACKGROUND);
-            clip->SetViewColor(DrawerIsTranslucent() || gDrawerWallBitmap != nullptr ? B_TRANSPARENT_COLOR : DrawerFill());
+            clip->SetViewColor(DrawerIsTranslucent() ? DrawerPanelColor()
+                : gDrawerWallBitmap != nullptr ? B_TRANSPARENT_COLOR : DrawerFill());
             panel->AddChild(clip);
             DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
             clip->AddChild(drawerView);
