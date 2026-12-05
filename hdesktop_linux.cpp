@@ -8446,7 +8446,18 @@ private:
         return 1.0f + (gSettings.iconZoom - 1.0f) * DockZoomFalloff(d) * fZoomBlend;
     }
 
-    // Moves fZoomBlend toward 1 while hovering and 0 after the pointer leaves
+    // How far in the pointer has come from above the resting dock (below it, for a dock at the top): 0 where the dock's
+    // area begins, 1 from the middle of the resting icons on. Beside the dock the zoom grows by itself as the pointer comes
+    // near; from this side the pointer is already close to the icons where the area begins, so the zoom follows it in.
+    float ZoomDepth() const {
+        const float fromEdge = (gSettings.dockLocation == kDockLocationTop) ? fLayoutMouseY : fHeight - fLayoutMouseY;
+        const float start = gSettings.baseIconSize + 45.0f;            // just inside the area of the resting dock
+        const float full = 25.0f + gSettings.baseIconSize / 2.0f;      // the middle of a resting icon
+        const float t = std::min(1.0f, std::max(0.0f, (start - fromEdge) / (start - full)));
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    // Moves fZoomBlend toward what the hovering pointer asks for and toward 0 after it leaves
     // (then keeping the last pointer position, so the icons shrink back from
     // where it left). Returns true while still settling.
     bool UpdateZoomBlend() {
@@ -8454,7 +8465,10 @@ private:
         uint64_t nowMs = NowMs();
         float dt = fZoomBlendMs ? std::min<float>(static_cast<float>(nowMs - fZoomBlendMs), 33.0f) : 16.0f;
         fZoomBlendMs = nowMs;
-        const float target = fHoverActive ? 1.0f : 0.0f;
+        // (it only grows while the pointer stays: going back up over a zoomed icon, which reaches past the resting dock,
+        // leaves it as it is)
+        fZoomApproach = fHoverActive ? std::max(fZoomApproach, ZoomDepth()) : 0.0f;
+        const float target = fZoomApproach;
         if (fHoverActive) {
             fZoomPointX = fLayoutMouseX;
             fZoomPointY = fLayoutMouseY;
@@ -10535,6 +10549,7 @@ private:
     bool fPointerInside = false;
     bool fHoverActive = false;
     float fZoomBlend = 0.0f;              // 0..1 strength of the hover magnification
+    float fZoomApproach = 0.0f;           // how far in the pointer has been since it came (ZoomDepth())
     uint64_t fZoomBlendMs = 0;
     float fZoomPointX = -1000, fZoomPointY = -1000;
 

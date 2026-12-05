@@ -377,6 +377,12 @@ float fIconZoom = 2.42f;
 // within 110 pixels, then fading to nothing at kDockZoomReach. It must reach nothing without a step: it was cut off at 180
 // pixels, where it still gave over a third of the zoom, so a part (the wide tray most of all) jumped as the pointer moved.
 static const float kDockZoomReach = 270.0f;
+// How much of the zoom there is at all (0 = the resting dock, 1 = all of it). Beside the dock the bell curve below starts
+// near nothing, but straight above it the pointer is already close to the icons where the dock's area begins, and they
+// jumped to most of their size. So this follows the pointer in from that edge, and is eased in time as well, for a pointer
+// that crosses the margin in one step, and for the way out.
+static float gDockZoomEngage = 0.0f;
+static bool gDockZoomSettling = false;     // (still on its way: frames follow each other quickly)
 static inline float DockZoomFalloff(float distance) {
     if (distance >= kDockZoomReach) return 0.0f;
     const float ratio = distance / 180.0f;
@@ -385,7 +391,7 @@ static inline float DockZoomFalloff(float distance) {
         const float t = (distance - 110.0f) / (kDockZoomReach - 110.0f);
         bell *= 1.0f - t * t * (3.0f - 2.0f * t);
     }
-    return bell;
+    return bell * gDockZoomEngage;
 }
 float maxDockHeight = 160.0f;
 float fDockAlpha = 0.93f;
@@ -12021,7 +12027,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
 
                 float scale = 1.0f;
-                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distance2D < kDockZoomReach) {
                     scale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
 
@@ -12060,7 +12066,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float distanceTrash2D = std::sqrt(distanceTrashX * distanceTrashX + distanceTrashY * distanceTrashY);
 
             float trashScale = 1.0f;
-            if (fCursorIsInsideHitbox && distanceTrash2D < kDockZoomReach) {
+            if (gDockZoomEngage > 0.0f && distanceTrash2D < kDockZoomReach) {
                 trashScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceTrash2D);
             }
 
@@ -12104,7 +12110,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	        float trayScale = 1.0f;
 	        // FIX: Base magnification entirely on the 2D radial distance sphere
-	        if (fCursorIsInsideHitbox && distanceTray2D < kDockZoomReach) {
+	        if (gDockZoomEngage > 0.0f && distanceTray2D < kDockZoomReach) {
 	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * DockZoomFalloff(distanceTray2D);
 	        }
 
@@ -12133,7 +12139,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceClock2D = std::sqrt(distanceClockX * distanceClockX + distanceClockY * distanceClockY);
 
                 float clockScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceClock2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceClock2D < kDockZoomReach) {
                     clockScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceClock2D);
                 }
 
@@ -12153,7 +12159,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
                 const float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
-                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distance2D < kDockZoomReach) {
                     eyeballsScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
                 eyeballsWidth = baseEyeballsWidth * eyeballsScale;
@@ -12178,7 +12184,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceVol2D = std::sqrt(distanceVolX * distanceVolX + distanceVolY * distanceVolY);
 
                 float volScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceVol2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceVol2D < kDockZoomReach) {
                     volScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceVol2D);
                 }
 
@@ -12206,7 +12212,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceCpu2D = std::sqrt(distanceCpuX * distanceCpuX + distanceCpuY * distanceCpuY);
 
                 float cpuScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceCpu2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceCpu2D < kDockZoomReach) {
                     cpuScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceCpu2D);
                 }
 
@@ -12234,7 +12240,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceWorkspace2D = std::sqrt(distanceWorkspaceX * distanceWorkspaceX + distanceWorkspaceY * distanceWorkspaceY);
 
                 float workspaceScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceWorkspace2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceWorkspace2D < kDockZoomReach) {
                     workspaceScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceWorkspace2D);
                 }
 
@@ -13697,7 +13703,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
 
                 float scale = 1.0f;
-                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distance2D < kDockZoomReach) {
                     scale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
 
@@ -13736,7 +13742,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float distanceTrash2D = std::sqrt(distanceTrashX * distanceTrashX + distanceTrashY * distanceTrashY);
 
             float trashScale = 1.0f;
-            if (fCursorIsInsideHitbox && distanceTrash2D < kDockZoomReach) {
+            if (gDockZoomEngage > 0.0f && distanceTrash2D < kDockZoomReach) {
                 trashScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceTrash2D);
             }
 
@@ -13780,7 +13786,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	        float trayScale = 1.0f;
 	        // FIX: Base magnification entirely on the 2D radial distance sphere
-	        if (fCursorIsInsideHitbox && distanceTray2D < kDockZoomReach) {
+	        if (gDockZoomEngage > 0.0f && distanceTray2D < kDockZoomReach) {
 	            trayScale = 1.0f + (TrayZoomLimit(trayLayout, fIconZoom, baseSize) - 1.0f) * DockZoomFalloff(distanceTray2D);
 	        }
 
@@ -13809,7 +13815,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceClock2D = std::sqrt(distanceClockX * distanceClockX + distanceClockY * distanceClockY);
 
                 float clockScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceClock2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceClock2D < kDockZoomReach) {
                     clockScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceClock2D);
                 }
 
@@ -13829,7 +13835,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 const float distanceX = std::abs(fMouseX - ZoomCenterX(progressiveX + (baseEyeballsWidth / 2.0f)));
                 const float distanceY = std::abs(fMouseY - DockEdgeY(10.0f + (baseSize / 2.0f)));
                 const float distance2D = std::sqrt(distanceX * distanceX + distanceY * distanceY);
-                if (fCursorIsInsideHitbox && distance2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distance2D < kDockZoomReach) {
                     eyeballsScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distance2D);
                 }
                 eyeballsWidth = baseEyeballsWidth * eyeballsScale;
@@ -13854,7 +13860,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceVol2D = std::sqrt(distanceVolX * distanceVolX + distanceVolY * distanceVolY);
 
                 float volScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceVol2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceVol2D < kDockZoomReach) {
                     volScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceVol2D);
                 }
 
@@ -13882,7 +13888,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceCpu2D = std::sqrt(distanceCpuX * distanceCpuX + distanceCpuY * distanceCpuY);
 
                 float cpuScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceCpu2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceCpu2D < kDockZoomReach) {
                     cpuScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceCpu2D);
                 }
 
@@ -13910,7 +13916,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 float distanceWorkspace2D = std::sqrt(distanceWorkspaceX * distanceWorkspaceX + distanceWorkspaceY * distanceWorkspaceY);
 
                 float workspaceScale = 1.0f;
-                if (fCursorIsInsideHitbox && distanceWorkspace2D < kDockZoomReach) {
+                if (gDockZoomEngage > 0.0f && distanceWorkspace2D < kDockZoomReach) {
                     workspaceScale = 1.0f + (fIconZoom - 1.0f) * DockZoomFalloff(distanceWorkspace2D);
                 }
 
@@ -18168,7 +18174,7 @@ int main(int argc, char* argv[]) {
     StartLiveTray();
 
     while (appExecuting) {
-        if (SDL_WaitEventTimeout(&incomingEventPackage, (gCompositor && needsRender) ? 8 : 30)) {
+        if (SDL_WaitEventTimeout(&incomingEventPackage, (gDockZoomSettling || (gCompositor && needsRender)) ? 8 : 30)) {
             do {
                 // =========================================================================
                 // ANTI-FOCUS HIJACK INTERCEPTION PROTOCOL
@@ -18515,6 +18521,28 @@ int main(int argc, char* argv[]) {
         if (deltaTime > 0.1f) deltaTime = 0.1f;
 
         float smoothingMultiplier = 1.0f - std::exp(-baseAnimationSpeed * deltaTime);
+
+        // The zoom comes in over the margin between the edge of the dock's area away from the screen's edge and the top of a
+        // fully zoomed icon, so nothing changes size under a pointer that is on the icons.
+        float zoomWanted = 0.0f;
+        if (cursorIsInsideDock) {
+            const float depth = (gDockLocation == kDockLocationTop)
+                ? static_cast<float>(dockPanelH - localMouseY) - currentY + verticalTopPadding
+                : static_cast<float>(localMouseY) - currentY + verticalTopPadding;
+            const float margin = std::min(90.0f, std::max(36.0f,
+                static_cast<float>(dockPanelH + verticalTopPadding) - (10.0f + fBaseIconSize * fIconZoom)));
+            const float t = std::min(1.0f, std::max(0.0f, depth / margin));
+            zoomWanted = t * t * (3.0f - 2.0f * t);
+        }
+        const bool zoomMoving = std::abs(zoomWanted - gDockZoomEngage) > 0.004f;
+        if (zoomMoving) {
+            gDockZoomEngage += (zoomWanted - gDockZoomEngage) * (1.0f - std::exp(-deltaTime / 0.065f));
+            needsRender = true;
+        } else if (gDockZoomEngage != zoomWanted) {
+            gDockZoomEngage = zoomWanted;
+            needsRender = true;
+        }
+        gDockZoomSettling = std::abs(zoomWanted - gDockZoomEngage) > 0.004f;
 
         if (std::abs(currentY - targetY) > 0.1f) {
             currentY += (targetY - currentY) * smoothingMultiplier;
