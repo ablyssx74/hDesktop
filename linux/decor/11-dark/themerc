@@ -1,0 +1,14 @@
+full_width_title=true
+title_vertical_offset_active=0
+title_vertical_offset_inactive=0
+title_alignment=left
+title_horizontal_offset=6
+shadow_delta_x=-10
+shadow_delta_y=-10
+button_offset=4
+button_spacing=0
+button_layout=|HMC
+buttons_in_tab=false
+haiku_stacked_tabs=false
+active_text_color=#F2F2F4
+inactive_text_color=#8C8E94

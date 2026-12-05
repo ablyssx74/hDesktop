@@ -1,0 +1,6 @@
+The window decoration for KWin (Plasma 6) that draws the title bars of hDesktop's XP, 11 and QNX themes, from the xfwm4
+themes in linux/decor. It is a copy of the one in https://github.com/ablyssx74/b6-themes-linux-kde under a name of its own
+(org.kde.hdesktop.frames, themes in <share>/hdesktop/frames), so that both can be installed side by side.
+
+Built and installed by Makefile.linux where cmake, KDecoration3 and KCoreAddons are there. It has to be built again when a
+new Plasma changes the decoration interface.

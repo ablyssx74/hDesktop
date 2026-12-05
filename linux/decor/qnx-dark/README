@@ -1,0 +1,6 @@
+qnx-dark
+--------
+
+A window frame in the look of the QNX Neutrino 6 desktop, to go with hDesktop's QNX (dark) theme: a blue title bar between a box
+at its left end and the minimize, zoom and close buttons at its right. Drawn by decorators-native/make_qnx.py; not made by
+or connected with QNX or BlackBerry.

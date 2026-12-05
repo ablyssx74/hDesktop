@@ -1,0 +1,12 @@
+/* XPM */
+static char * bottom_right_active_xpm[] = {
+"6 4 4 1",
+". c #0A50D8 s active_keep_2",
+"+ c #2470F0",
+"@ c #1460EC",
+"# c #0024B4",
+"...+@#",
+"++++@#",
+"@@@@@#",
+"######"
+};

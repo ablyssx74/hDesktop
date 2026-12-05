@@ -60,6 +60,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -228,6 +229,13 @@ struct Settings {
     std::string mixerCommand;
     std::string terminalCommand;
     bool   checkForUpdates = true;
+    // Config > Themes: what stands at the foot of the screen (a ShellTheme)
+    int    theme = 0;
+    bool   themeBarFollows = true;      // a theme's taskbar is the wallpaper behind it, softly blurred
+    bool   themeSelectorFollows = true; // ... and its selector takes the wallpaper's colour
+    std::string plasmaPanels;           // the Plasma panels a theme moved out of its way: "id:hiding;..."
+    std::set<std::string> themeShelfClosed = {"Games"};   // the groups and panels of the QNX shelf that are closed
+    std::string userFrames;             // KWin's window decoration before a theme brought its own: "library|theme"
     // Wallpaper (KDE Plasma): rotates the desktop picture from folders or an online source
     bool   wallpaperOn = false;
     std::set<std::string> wallpaperSources = {"folders"};   // any of: folders, bing, wikimedia, wallhaven, picsum, artic
@@ -238,6 +246,8 @@ struct Settings {
     bool   wallpaperPerWorkspace = false;      // a picture of its own on each workspace
     int    wallpaperIndex = 0;                 // next picture of a folder in order
 };
+
+enum ShellTheme { kShellDock = 0, kShellXp, kShellXpDark, kShellEleven, kShellElevenDark, kShellQnx, kShellQnxDark, kShellThemeCount };
 
 // The picture each workspace has when "a picture of its own on each workspace" is on: workspace id -> file (kept between runs)
 static std::map<std::string, std::string> gWallpaperByWorkspace;
@@ -651,8 +661,10 @@ static bool Follow(int screenW, int screenH) {
     struct stat info;
     const long long changed = !source.path.empty() && stat(source.path.c_str(), &info) == 0 ? info.st_mtime : 0;
     char tail[160];
+    const bool wantPicture = gSettings.dockFollowWallpaper || (gSettings.theme != kShellDock && gSettings.themeBarFollows);
+    const bool wantAccent = gSettings.accentFollowWallpaper || (gSettings.theme != kShellDock && gSettings.themeSelectorFollows);
     snprintf(tail, sizeof(tail), "|%lld|%d|%d,%d,%d|%d%d|%d|%dx%d", changed, source.fill, source.ground[0], source.ground[1],
-        source.ground[2], gSettings.dockFollowWallpaper, gSettings.accentFollowWallpaper, gSettings.dockLocation, screenW,
+        source.ground[2], wantPicture, wantAccent, gSettings.dockLocation, screenW,
         screenH);
     const std::string key = source.path + tail;
     if (key == sSeen) return false;
@@ -682,14 +694,14 @@ static bool Follow(int screenW, int screenH) {
         }
     }
     // (a picture shown at its own size keeps it, however small it was loaded)
-    if (gSettings.dockFollowWallpaper && !source.path.empty()) {       // (none known: the chosen colour stays)
+    if (wantPicture && !source.path.empty()) {       // (none known: the chosen colour stays)
         MakeBackdrop(picture, static_cast<float>(width), static_cast<float>(height), originalW, originalH, width * 4,
             source.fill, source.ground, static_cast<float>(screenW), static_cast<float>(screenH));
     } else {
         sSerial = 0;
         sPixels.clear();
     }
-    sHaveAccent = gSettings.accentFollowWallpaper && !picture.empty()
+    sHaveAccent = wantAccent && !picture.empty()
         && SnakeWallpaperColor::Suggest(picture.data(), width, height, width * 4, &sAccent);
     return true;
 }
@@ -757,6 +769,14 @@ static void SaveConfiguration() {
     g_key_file_set_integer(kf, g, "drawer_transparency", gSettings.drawerTransparency);
     g_key_file_set_integer(kf, g, "effect_duration", gSettings.effectDurationMs);
     g_key_file_set_integer(kf, g, "dock_shelf", gSettings.dockShelf);
+    g_key_file_set_integer(kf, g, "theme", gSettings.theme);
+    g_key_file_set_boolean(kf, g, "theme_bar_follows_wallpaper", gSettings.themeBarFollows);
+    g_key_file_set_boolean(kf, g, "theme_selector_follows_wallpaper", gSettings.themeSelectorFollows);
+    g_key_file_set_string(kf, g, "theme_plasma_panels", gSettings.plasmaPanels.c_str());
+    g_key_file_set_string(kf, g, "theme_user_frames", gSettings.userFrames.c_str());
+    std::string shelfClosed;
+    for (const std::string& title : gSettings.themeShelfClosed) shelfClosed += title + ";";
+    g_key_file_set_string(kf, g, "theme_shelf_closed", shelfClosed.c_str());
     g_key_file_set_boolean(kf, g, "dock_follow_wallpaper", gSettings.dockFollowWallpaper);
     g_key_file_set_boolean(kf, g, "accent_follow_wallpaper", gSettings.accentFollowWallpaper);
     g_key_file_set_integer(kf, g, "preview_width", gSettings.previewWidth);
@@ -908,6 +928,19 @@ static void LoadConfiguration() {
     gSettings.drawerTransparency = std::clamp(gSettings.drawerTransparency, 0, 80);
     getInt("effect_duration", gSettings.effectDurationMs);
     getInt("dock_shelf", gSettings.dockShelf);
+    getInt("theme", gSettings.theme);
+    gSettings.theme = std::clamp(gSettings.theme, 0, kShellThemeCount - 1);
+    getBool("theme_bar_follows_wallpaper", gSettings.themeBarFollows);
+    getBool("theme_selector_follows_wallpaper", gSettings.themeSelectorFollows);
+    getString("theme_plasma_panels", gSettings.plasmaPanels);
+    getString("theme_user_frames", gSettings.userFrames);
+    if (g_key_file_has_key(kf, g, "theme_shelf_closed", nullptr)) {
+        std::string closed;
+        getString("theme_shelf_closed", closed);
+        gSettings.themeShelfClosed.clear();
+        for (size_t at = 0, end; (end = closed.find(';', at)) != std::string::npos; at = end + 1)
+            gSettings.themeShelfClosed.insert(closed.substr(at, end - at));
+    }
     gSettings.dockShelf = std::clamp(gSettings.dockShelf, 0, 1);
     // (a dock colour chosen before the wallpaper could be followed stays too)
     gSettings.dockFollowWallpaper = gSettings.dockColor[0] == 216 && gSettings.dockColor[1] == 216
@@ -7336,7 +7369,13 @@ struct DockApp {
 // Hyprland the compositor's own IPC supplies them and does the moving. Anywhere
 // else (labwc, ...) there is nothing to draw in the mini desktops, so the popup is
 // just a way to pick a workspace.
+namespace XpTheme { class Taskbar; }
+namespace QnxTheme { class Shelf; }
+
 class WorkspacePopup : public PopupSurface {
+    friend class XpTheme::Taskbar;
+    friend class QnxTheme::Shelf;
+
 public:
     WorkspacePopup(zwlr_layer_surface_v1* parent, const PopupAnchor& anchor, uint32_t serial) {
         fList = gWorkspaces.List();
@@ -7520,7 +7559,10 @@ private:
 
     void Close() { if (onClose) onClose(); }
 
-    void Gather() {
+    void Gather() { fWins = GatherWindows(fList); }
+
+    // The windows on the workspaces of `list`.
+    static std::vector<Win> GatherWindows(const std::vector<WorkspaceInfo>& list) {
         std::vector<Win> wins;
         if (gWorkspaces.HasWindowSource()) {
             for (auto& w : gWorkspaces.QueryWindows()) {
@@ -7530,8 +7572,8 @@ private:
                 win.appId = w.appId;
                 win.gx = w.x; win.gy = w.y; win.gw = w.w; win.gh = w.h;
                 win.activated = w.focused;
-                for (int i = 0; i < static_cast<int>(fList.size()); ++i) {
-                    if (w.allWorkspaces || fList[i].name == w.workspace || fList[i].id == w.workspace) win.wss.push_back(i);
+                for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+                    if (w.allWorkspaces || list[i].name == w.workspace || list[i].id == w.workspace) win.wss.push_back(i);
                 }
                 win.ipc = w;
                 win.viaIpc = true;
@@ -7548,14 +7590,14 @@ private:
                 win.minimized = t->minimized;
                 win.activated = t->activated;
                 win.t = t;
-                for (int i = 0; i < static_cast<int>(fList.size()); ++i) {
-                    if (t->onAllDesktops || (t->desktops.empty() && fList[i].active) ||
-                        (!fList[i].id.empty() && t->desktops.count(fList[i].id))) win.wss.push_back(i);
+                for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+                    if (t->onAllDesktops || (t->desktops.empty() && list[i].active) ||
+                        (!list[i].id.empty() && t->desktops.count(list[i].id))) win.wss.push_back(i);
                 }
                 wins.push_back(std::move(win));
             }
         }
-        fWins = std::move(wins);
+        return wins;
     }
 
     const Win* FindWin(const std::string& key) const {
@@ -7563,13 +7605,15 @@ private:
         return nullptr;
     }
 
-    bool CanDrag(const Win& w) const { return w.viaIpc || (w.t && gToplevels.CanMoveToWorkspace(w.t)); }
+    static bool CanDrag(const Win& w) { return w.viaIpc || (w.t && gToplevels.CanMoveToWorkspace(w.t)); }
 
-    void MoveTo(const Win& w, int target) {
+    void MoveTo(const Win& w, int target) { MoveWindow(w, fList[target]); }
+
+    static void MoveWindow(const Win& w, const WorkspaceInfo& to) {
         if (w.viaIpc) {
-            gWorkspaces.MoveWindow(w.ipc, fList[target].name.empty() ? fList[target].id : fList[target].name);
+            gWorkspaces.MoveWindow(w.ipc, to.name.empty() ? to.id : to.name);
         } else if (w.t) {
-            gToplevels.MoveToWorkspace(w.t, fList[target].id);
+            gToplevels.MoveToWorkspace(w.t, to.id);
         }
     }
 
@@ -7723,7 +7767,17 @@ struct DockLayout {
 
 enum AutoHideState { STATE_VISIBLE, STATE_HIDING, STATE_HIDDEN, STATE_SHOWING };
 
+// a theme in place of the dock (linux/xp_theme.h, after the dock engine)
+static bool ThemedShell() { return gSettings.theme != kShellDock; }
+static void RedrawTheme();
+static void ApplyTheme();
+static bool ElevenStyle(int theme);
+static bool QnxStyle(int theme);
+static bool ThemeFramesAvailable(int theme);
+
 class DockEngine : public Surface {
+    friend class XpTheme::Taskbar;
+
 public:
     zwlr_layer_surface_v1* layerSurface = nullptr;
 
@@ -7818,10 +7872,18 @@ public:
         }
         InvalidateTextures();
         gMenus.CloseHover();
+        fHoverKey.clear();
+        fClosingKey.clear();
+        fThemeCleared = false;
+        ApplyTheme();
         RequestRender();
     }
 
     void RequestRender() {
+        if (ThemedShell()) {      // the theme's bar is what shows; the dock only has to empty itself once
+            RedrawTheme();
+            if (fThemeCleared) return;
+        }
         fDirty = true;
         if (!fConfigured || fFrameCallback || fRenderIdle) return;
         fRenderIdle = g_idle_add_full(G_PRIORITY_HIGH_IDLE, [](gpointer p) -> gboolean {
@@ -7904,7 +7966,7 @@ private:
     // SURFACE / EGL PLUMBING
     // =====================================================================
     static uint32_t LayerForSettings() {
-        return gSettings.keepAboveWindows ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+        return gSettings.keepAboveWindows && !ThemedShell() ? ZWLR_LAYER_SHELL_V1_LAYER_TOP : ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
     }
 
     // Haiku: targetWindowHeight = ceil(iconSize * 2 + 50), full screen width,
@@ -7913,11 +7975,12 @@ private:
     // Screen-edge strip kept free of windows ("Reserve Screen Space"): the
     // resting plate height + its 15px margin from the edge. 0 = none.
     static int ReservedZone() {
-        return (gSettings.reserveSpace && !gSettings.autoHide)
+        return (gSettings.reserveSpace && !gSettings.autoHide && !ThemedShell())
             ? static_cast<int>(std::ceil(gSettings.baseIconSize + 20.0f + 15.0f)) : 0;
     }
 
     int PanelHeight() const {
+        if (ThemedShell()) return 1;
         return static_cast<int>(std::ceil(gSettings.baseIconSize * (std::max(gSettings.iconZoom, 1.8f) + 0.2f) + 50.0f));
     }
 
@@ -7964,6 +8027,7 @@ private:
     void Configure(uint32_t serial, uint32_t w, uint32_t h) {
         zwlr_layer_surface_v1_ack_configure(layerSurface, serial);
         bool sizeChanged = (static_cast<int>(w) != fWidth || static_cast<int>(h) != fHeight);
+        fThemeCleared = false;
         if (w > 0) fWidth = static_cast<int>(w);
         if (h > 0) fHeight = static_cast<int>(h);
         fConfigured = true;
@@ -8055,7 +8119,7 @@ private:
                 DeleteTexture(app.icon);
                 continue;
             }
-            if (gSettings.closeEffect != kEffectNone && fInitialSyncDone && fClosingKey.empty()) {
+            if (gSettings.closeEffect != kEffectNone && fInitialSyncDone && fClosingKey.empty() && !ThemedShell()) {
                 app.closing = true;
                 fClosingKey = app.key;
                 fCloseStart = now;
@@ -8383,25 +8447,23 @@ private:
         int key = IconPixels(gSettings.baseIconSize);
         if (app.icon.id != 0 && app.iconKey == key) return;
         DeleteTexture(app.icon);
+        cairo_surface_t* s = AppSurface(app, key);
+        app.icon = UploadTexture(s, gSettings.baseIconSize, gSettings.baseIconSize);
+        cairo_surface_destroy(s);
+        app.iconKey = key;
+    }
+
+    // A program's picture, `px` pixels across.
+    static cairo_surface_t* AppSurface(const DockApp& app, int px) {
         const std::string chosen = ChosenIcon(app);
         if (!chosen.empty()) {
-            if (cairo_surface_t* s = gIconTheme->Load(chosen, key)) {     // (a picture that is gone: the usual icon)
-                app.icon = UploadTexture(s, gSettings.baseIconSize, gSettings.baseIconSize);
-                cairo_surface_destroy(s);
-                app.iconKey = key;
-                return;
-            }
+            if (cairo_surface_t* s = gIconTheme->Load(chosen, px)) return s;     // (a picture that is gone: the usual icon)
         }
         if (app.tracker) {
             // Haiku's own Tracker icon, whatever the desktop's theme; a theme chosen in the settings may bring one
-            cairo_surface_t* s = gThemeTrackerPicture.empty() ? nullptr : IconTheme::LoadFile(gThemeTrackerPicture, key);
-            if (s == nullptr) s = RenderSvgData(kTrackerSvg, sizeof(kTrackerSvg), key);
-            if (s) {
-                app.icon = UploadTexture(s, gSettings.baseIconSize, gSettings.baseIconSize);
-                cairo_surface_destroy(s);
-                app.iconKey = key;
-                return;
-            }
+            cairo_surface_t* s = gThemeTrackerPicture.empty() ? nullptr : IconTheme::LoadFile(gThemeTrackerPicture, px);
+            if (s == nullptr) s = RenderSvgData(kTrackerSvg, sizeof(kTrackerSvg), px);
+            if (s) return s;
         }
         std::vector<std::string> names;
         // (a launcher made when docking has the program's own icon, better than what KWin names for such windows)
@@ -8413,8 +8475,11 @@ private:
         names.push_back(ToLower(app.appId));
         size_t dot = app.appId.rfind('.');
         if (dot != std::string::npos) names.push_back(ToLower(app.appId.substr(dot + 1)));
-        app.icon = LoadIconTexture(names, gSettings.baseIconSize, app.displayName);
-        app.iconKey = key;
+        for (const auto& n : names) {
+            if (n.empty()) continue;
+            if (cairo_surface_t* s = gIconTheme->Load(n, px)) return s;
+        }
+        return MakePlaceholderIcon(px, app.displayName);
     }
 
     // The Haiku leaf (AboutSystem's icon) becomes the distribution's logo.
@@ -8461,6 +8526,14 @@ private:
         int key = px * 1000003 + static_cast<int>(it->revision % 1000003);
         if (it->texture.id != 0 && it->textureKey == key) return;
         DeleteTexture(it->texture);
+        cairo_surface_t* s = TraySurface(it, px);
+        it->texture = UploadTexture(s, logicalSize, logicalSize);
+        it->textureKey = key;
+        cairo_surface_destroy(s);
+    }
+
+    // A tray item's picture, `px` pixels across.
+    static cairo_surface_t* TraySurface(TrayItem* it, int px) {
         bool attention = (it->status == "NeedsAttention");
         cairo_surface_t* s = nullptr;
         std::string name = attention && !it->attentionIconName.empty() ? it->attentionIconName : it->iconName;
@@ -8474,9 +8547,7 @@ private:
             cairo_destroy(cr);
         }
         if (s == nullptr) s = MakePlaceholderIcon(px, it->title);
-        it->texture = UploadTexture(s, logicalSize, logicalSize);
-        it->textureKey = key;
-        cairo_surface_destroy(s);
+        return s;
     }
 
     // Hover titles / date tooltip capsules, cached by string.
@@ -9334,6 +9405,20 @@ private:
         fDirty = false;
         eglMakeCurrent(gEgl.display, fEglSurface, fEglSurface, gEgl.context);
 
+        if (ThemedShell()) {      // empty, and out of the pointer's way
+            glViewport(0, 0, fPixelW, fPixelH);
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            wl_region* nowhere = wl_compositor_create_region(gWl.compositor);
+            wl_surface_set_input_region(surface, nowhere);
+            wl_region_destroy(nowhere);
+            fRegionX = fRegionY = fRegionW = fRegionH = fRegionBand = -1;
+            fPointerInside = false;
+            fThemeCleared = true;
+            eglSwapBuffers(gEgl.display, fEglSurface);
+            return;
+        }
+
         UpdateAutoHide();
         UpdateClockTexture();
 
@@ -10164,34 +10249,44 @@ private:
             int oy = static_cast<int>(it->rect.top + DirectionalOffset());
             Output* out = enteredOutputs.empty() ? nullptr : *enteredOutputs.begin();
             if (out && gSettings.dockLocation == kDockLocationBottom) oy = out->height - (fHeight - oy);
-            std::string service = it->service, path = it->path;
-            HRect rect = it->rect;
-            auto showMenu = [this, service, path, rect, serial, ox, oy]() {
-                TrayItem* item = nullptr;
-                for (TrayItem* t : gTray.VisibleItems()) if (t->service == service && t->path == path) item = t;
-                if (item == nullptr) return;
-                if (!gTray.HasMenu(item)) {
-                    gTray.ContextMenu(item, ox, oy);
+            const HRect rect = it->rect;
+            if (button == kButtonRight && MenuJustClosed()) return;
+            TrayItemClick(it, button, ox, oy,
+                [this, rect, serial](std::vector<MenuItem> items) { OpenMenu(rect, std::move(items), serial); });
+            return;
+        }
+    }
+
+    // A click on a tray item: its action, or its menu, shown by `open`.
+    static void TrayItemClick(TrayItem* it, int button, int ox, int oy,
+        std::function<void(std::vector<MenuItem>)> open) {
+        const std::string service = it->service, path = it->path;
+        auto showMenu = [service, path, ox, oy, open]() {
+            TrayItem* item = nullptr;
+            for (TrayItem* t : gTray.VisibleItems()) if (t->service == service && t->path == path) item = t;
+            if (item == nullptr) return;
+            if (!gTray.HasMenu(item)) {
+                gTray.ContextMenu(item, ox, oy);
+                return;
+            }
+            gTray.FetchMenu(item, [service, path, ox, oy, open](std::vector<MenuItem> items) {
+                TrayItem* still = nullptr;
+                for (TrayItem* t : gTray.VisibleItems()) if (t->service == service && t->path == path) still = t;
+                if (still == nullptr) return;
+                if (items.empty()) {
+                    gTray.ContextMenu(still, ox, oy);
                     return;
                 }
-                gTray.FetchMenu(item, [this, rect, serial, item, ox, oy](std::vector<MenuItem> items) {
-                    if (items.empty()) {
-                        gTray.ContextMenu(item, ox, oy);
-                        return;
-                    }
-                    OpenMenu(rect, std::move(items), serial);
-                });
-            };
-            if (button == kButtonLeft) {
-                if (it->itemIsMenu) showMenu();
-                else gTray.Activate(it, ox, oy);
-            } else if (button == kButtonMiddle) {
-                gTray.SecondaryActivate(it, ox, oy);
-            } else if (button == kButtonRight) {
-                if (MenuJustClosed()) return;
-                showMenu();
-            }
-            return;
+                open(std::move(items));
+            });
+        };
+        if (button == kButtonLeft) {
+            if (it->itemIsMenu) showMenu();
+            else gTray.Activate(it, ox, oy);
+        } else if (button == kButtonMiddle) {
+            gTray.SecondaryActivate(it, ox, oy);
+        } else if (button == kButtonRight) {
+            showMenu();
         }
     }
 
@@ -10331,7 +10426,9 @@ private:
     }
 
     // AsyncCpuMenuRunner::_DisplayCPUGraphMenu()
-    void OpenCpuMenu(const HRect& b, uint32_t serial) {
+    void OpenCpuMenu(const HRect& b, uint32_t serial) { OpenMenu(b, CpuMenuItems(), serial); }
+
+    std::vector<MenuItem> CpuMenuItems() {
         std::vector<MenuItem> items;
 
         MenuItem quitApps;
@@ -10370,7 +10467,7 @@ private:
             };
             items.push_back(power);
         }
-        OpenMenu(b, items, serial);
+        return items;
     }
 
     static bool IsSessionCritical(const std::string& name) {
@@ -10634,6 +10731,7 @@ private:
     int fWidth = 0, fHeight = 0;
     int fPixelW = 0, fPixelH = 0;
     bool fConfigured = false;
+    bool fThemeCleared = false;     // (a theme is on, and the dock has been drawn empty)
     bool fDirty = true;
     guint fRenderIdle = 0;
     wl_callback* fFrameCallback = nullptr;
@@ -10713,6 +10811,12 @@ const wl_callback_listener DockEngine::kFrameListener = {
 
 static DockEngine* gDock = nullptr;
 
+#include "linux/xp_theme.h"
+#include "linux/eleven_theme.h"
+#include "linux/qnx_theme.h"
+#include "linux/shell_decor.h"
+#include "linux/shell_themes.h"
+
 // =========================================================================
 // APP DRAWER (HaikuAppDrawerWindow + DrawerView)
 // =========================================================================
@@ -10777,8 +10881,8 @@ public:
         const bool dockTop = gSettings.dockLocation == kDockLocationTop;
         // 30px gap on the free edge, 170px on the dock's edge, 40px at the sides.
         cfg.marginLeft = cfg.marginRight = 40;
-        cfg.marginTop = dockTop ? 170 : 30;
-        cfg.marginBottom = dockTop ? 30 : 170;
+        cfg.marginTop = !ThemedShell() && dockTop ? 170 : 30;
+        cfg.marginBottom = ThemedShell() || dockTop ? 30 : 170;
         cfg.keyboard = ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE;
         cfg.nameSpace = "hdesktop-drawer";
         RebuildList();
@@ -13804,10 +13908,10 @@ private:
 
     static constexpr float kContentTop = 84;     // under the title and the tab bar
     static constexpr float kFooterHeight = 46;   // About / Shutdown / Close, on every tab
-    static constexpr int kTabCount = 5;
+    static constexpr int kTabCount = 6;
 
     static const char* TabName(int tab) {
-        static const char* const names[kTabCount] = {"Dock", "Widgets", "Look", "Wallpaper", "Workspaces"};
+        static const char* const names[kTabCount] = {"Dock", "Widgets", "Look", "Wallpaper", "Workspaces", "Themes"};
         return names[tab];
     }
 
@@ -14298,6 +14402,44 @@ private:
                 note("Desktop Effects changes), so they apply to every program.", 18);
                 break;
             }
+            case 5: {   // Themes
+                choice("Theme:", {"Default", "XP Style", "XP Dark", "11 Style", "11 Dark", "QNX", "QNX Dark"}, []() { return gSettings.theme; },
+                    [](int v) { gSettings.theme = v; }, [this]() { fRelayoutPending = true; });
+                if (!ThemedShell()) {
+                    note("Default is the dock. A theme puts a taskbar and a Start menu in its place.", 18);
+                    break;
+                }
+                if (OnKdePlasma()) {
+                    if (ThemeFramesAvailable(gSettings.theme))
+                        note("Window title bars change to match, and Default brings back yours.", 18);
+                    else note("Matching title bars need hDesktop installed with its window decoration (see the Readme).", 18);
+                    y += 8;
+                }
+                if (QnxStyle(gSettings.theme)) {
+                    note("A shelf down the right edge with the programs, a system monitor, a player and the", 18);
+                    note("workspaces, and a taskbar with a Launch menu, in the look of QNX Neutrino.", 18);
+                    if (OnKdePlasma()) note("A Plasma panel at the bottom moves to the top edge and hides until Default is back.", 18);
+                    y += 8;
+                    note("The Widgets tab chooses what the taskbar shows: clock, volume and tray. Click a", 18);
+                    note("title on the shelf to close or open what is under it.", 18);
+                    break;
+                }
+                if (ElevenStyle(gSettings.theme)) {
+                    note("A taskbar along the bottom edge, with the Start button and the programs in its middle,", 18);
+                    note("and a Start menu with a search line, in the look of Windows 11.", 18);
+                } else {
+                    note("A taskbar along the bottom edge, with a button for every program, the tray and the", 18);
+                    note("clock, and a Start menu in two columns, in the look of Windows XP.", 18);
+                }
+                if (OnKdePlasma()) note("A Plasma panel at the bottom moves to the top edge and hides until Default is back.", 18);
+                y += 8;
+                check("Taskbar Background Follows Current Wallpaper", &gSettings.themeBarFollows);
+                check("Selector Follows Current Wallpaper", &gSettings.themeSelectorFollows);
+                y += 8;
+                note("The Widgets tab chooses what the taskbar shows: clock, volume, CPU graph, tray", 18);
+                note("and workspace switcher.", 18);
+                break;
+            }
         }
         return y;
     }
@@ -14668,6 +14810,7 @@ int main(int argc, char* argv[]) {
 
     gDock = new DockEngine();
     gDock->Create();
+    ApplyTheme();
     gOnOutputsChanged = []() { if (gDock) gDock->RequestRender(); };
 
     AttachWaylandSource();
@@ -14682,6 +14825,7 @@ int main(int argc, char* argv[]) {
     }
     g_main_loop_run(gMainLoop);
 
+    LeaveTheme();       // (the Plasma panels back where they were)
     gMenus.CloseAll();
     gMenus.CloseHover();
     gDrawer.reset();

@@ -1,0 +1,14 @@
+/* XPM */
+static char * right_inactive_xpm[] = {
+"3 8 2 1",
+". c #F9F9FA s inactive_keep_2",
+"+ c #B4B8C0",
+"..+",
+"..+",
+"..+",
+"..+",
+"..+",
+"..+",
+"..+",
+"..+"
+};

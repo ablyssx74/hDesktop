@@ -1,0 +1,17 @@
+{
+    "KPlugin": {
+        "Description": "The window frames of hDesktop's XP, 11 and QNX themes",
+        "EnabledByDefault": true,
+        "Name": "hDesktop frames"
+    },
+    "org.kde.kdecoration3": {
+        "defaultTheme": "qnx",
+        "themeListKeyword": "themes",
+        "themes": true,
+        "blur": false,
+        "recommendedBorderSize": "None",
+        "styles": [
+            "titled"
+        ]
+    }
+}
