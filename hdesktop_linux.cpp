@@ -2209,14 +2209,35 @@ static bool SaveWindowsIcon(const std::string& exe, const std::string& png) {
     return good;
 }
 
+// Steam's windows belong to its web helper, which does nothing when started by itself: what is to be started, named and
+// pictured is Steam, which the helper's command line points to.
+static bool SteamBehindHelper(RunningProgram& program) {
+    if (!program.wine) return false;
+    const std::string& helper = program.arguments[0];
+    const size_t slash = helper.find_last_of("/\\");
+    if (ToLower(helper.substr(slash == std::string::npos ? 0 : slash + 1)) != "steamwebhelper.exe") return false;
+    for (const std::string& argument : program.arguments) {
+        if (argument.compare(0, 11, "-steampath=") != 0) continue;
+        const std::string steam = argument.substr(11);
+        if (steam.size() < 3 || steam[1] != ':') return false;
+        program.arguments = {steam};
+        const std::string exe = UnixPathOf(program, steam);
+        program.folder = exe.substr(0, exe.rfind('/'));
+        return true;
+    }
+    return false;
+}
+
 // Writes the launcher; returns its desktop file id, or nothing when it could not be written.
-static std::string WriteLauncher(const RunningProgram& program, const std::string& appId, const std::string& themedIcon) {
+static std::string WriteLauncher(const RunningProgram& running, const std::string& appId, const std::string& themedIcon) {
     std::string slug;
     for (unsigned char c : ToLower(appId)) slug += g_ascii_isalnum(c) ? static_cast<char>(c) : '-';
     if (slug.empty()) return std::string();
 
+    RunningProgram program = running;
+    const bool steam = SteamBehindHelper(program);
     std::vector<std::string> command;
-    const std::string name = ProgramName(program);
+    const std::string name = steam ? std::string("Steam") : ProgramName(program);
     std::string icon;
     if (program.wine) {
         std::string loader = "wine";
