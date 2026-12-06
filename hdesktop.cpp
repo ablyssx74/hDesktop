@@ -2366,6 +2366,20 @@ static bool ApplyLiveTrayPictures() {
 
 // ----- "Who is watching you?" -----
 
+static GLuint UploadCircleTexture(const std::vector<uint32>& pixels, int size) {
+    GLuint texture = 0;
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return texture;
+}
+
 // A smooth filled circle as a picture (white, or black), with a dark ring of the given share of its radius.
 static GLuint CircleTexture(uint8_t fill, float ring) {
     const int size = 128;
@@ -2382,17 +2396,30 @@ static GLuint CircleTexture(uint8_t fill, float ring) {
             pixels[y * size + x] = ((uint32)(coverage * 255.0f) << 24) | (gray << 16) | (gray << 8) | gray;
         }
     }
-    GLuint texture = 0;
-    glGenTextures(1, &texture);
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, pixels.data());
-    glBindTexture(GL_TEXTURE_2D, 0);
-    return texture;
+    return UploadCircleTexture(pixels, size);
+}
+
+// The white of an eye, a little rounder than a flat disc: a light from the top left shades it towards the lower right, inside the
+// same dark ring.
+static GLuint ShadedEyeTexture() {
+    const int size = 128;
+    std::vector<uint32> pixels(size * size);
+    const float radius = size / 2.0f - 1.0f;
+    const float ring = 0.14f;
+    const float lightX = -0.28f * radius, lightY = -0.32f * radius;
+    for (int y = 0; y < size; ++y) {
+        for (int x = 0; x < size; ++x) {
+            const float dx = x + 0.5f - size / 2.0f, dy = y + 0.5f - size / 2.0f;
+            const float d = std::sqrt(dx * dx + dy * dy);
+            const float coverage = std::max(0.0f, std::min(1.0f, radius - d + 0.5f));
+            const float inner = std::max(0.0f, std::min(1.0f, radius * (1.0f - ring) - d + 0.5f));
+            const float away = std::min(1.0f, std::sqrt((dx - lightX) * (dx - lightX) + (dy - lightY) * (dy - lightY)) / (1.6f * radius));
+            const float white = 252.0f - 42.0f * away * away;
+            const uint32 gray = (uint32)(20.0f + (white - 20.0f) * inner);
+            pixels[y * size + x] = ((uint32)(coverage * 255.0f) << 24) | (gray << 16) | (gray << 8) | gray;
+        }
+    }
+    return UploadCircleTexture(pixels, size);
 }
 
 static void TrayQuad(GLuint texture, float centerX, float centerY, float radiusX, float radiusY) {
@@ -2409,12 +2436,13 @@ static void TrayQuad(GLuint texture, float centerX, float centerY, float radiusX
 static float gEyesMouseX = 0.0f;
 static float gEyesMouseY = 0.0f;
 
-// Two eyes in the box at (left, top), their pupils turned to the pointer.
+// Two eyes in the box at (left, top), their pupils turned to the pointer. Each eye is shaded round, its black pupil throws a soft
+// shadow on the white, on the side the eye looks to, and a small light is on the pupil's upper left.
 static void DrawTrayEyes(float left, float top, float width, float height) {
-    static GLuint white = 0, pupil = 0;
-    if (white == 0) { white = CircleTexture(250, 0.14f); pupil = CircleTexture(16, 0.0f); }
+    static GLuint white = 0, pupil = 0, light = 0;
+    if (white == 0) { white = ShadedEyeTexture(); pupil = CircleTexture(0, 0.0f); light = CircleTexture(255, 0.0f); }
     const float radiusX = width * 0.24f, radiusY = height * 0.5f;
-    const float pupilRadius = height * 0.17f;
+    const float pupilRadius = height * 0.18f;
     for (int eye = 0; eye < 2; ++eye) {
         const float centerX = left + width * (eye == 0 ? 0.25f : 0.75f), centerY = top + height * 0.5f;
         TrayQuad(white, centerX, centerY, radiusX, radiusY);
@@ -2422,7 +2450,23 @@ static void DrawTrayEyes(float left, float top, float width, float height) {
         float dx = gEyesMouseX - centerX, dy = gEyesMouseY - centerY;
         const float length = std::sqrt((dx / reachX) * (dx / reachX) + (dy / reachY) * (dy / reachY));
         if (length > 1.0f) { dx /= length; dy /= length; }
-        TrayQuad(pupil, centerX + dx, centerY + dy, pupilRadius, pupilRadius);
+        const float pupilX = centerX + dx, pupilY = centerY + dy;
+        // (the shadow is always the same size. Straight ahead it falls to the lower right; as the pupil turns it swings round to the
+        // side away from where the eye looks, which is the side towards the middle of the white, where it can be seen)
+        const float lookX = std::max(-1.0f, std::min(1.0f, dx / reachX)), lookY = std::max(-1.0f, std::min(1.0f, dy / reachY));
+        const float lookLength = std::sqrt(lookX * lookX + lookY * lookY);
+        const float restAngle = std::atan2(0.76f, 0.65f);
+        float turn = lookLength > 0.01f ? std::atan2(-lookY, -lookX) - restAngle : 0.0f;
+        while (turn > 3.14159265f) turn -= 6.2831853f;
+        while (turn < -3.14159265f) turn += 6.2831853f;
+        const float shadowAngle = restAngle + turn * std::min(1.0f, lookLength / 0.5f);
+        const float shadowX = std::cos(shadowAngle), shadowY = std::sin(shadowAngle);
+        glColor4f(1.0f, 1.0f, 1.0f, 0.34f);
+        TrayQuad(pupil, pupilX + pupilRadius * 0.34f * shadowX, pupilY + pupilRadius * 0.34f * shadowY, pupilRadius, pupilRadius);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        TrayQuad(pupil, pupilX, pupilY, pupilRadius, pupilRadius);
+        TrayQuad(light, pupilX - pupilRadius * 0.38f, pupilY - pupilRadius * 0.40f, pupilRadius * 0.22f, pupilRadius * 0.22f);
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
     }
 }
 
