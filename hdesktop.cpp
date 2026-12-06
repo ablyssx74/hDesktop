@@ -3556,6 +3556,8 @@ private:
     HelpBadge* fIconThemeHelp = nullptr;
     BButton* fGetThemesButton = nullptr;
     bool fApplyingIcons = false;
+    bool fIconThemeShown = true;
+    BView* fIconThemeOverlay = nullptr;   // (the pill menu's click catcher, over the field)
 
     // The icon themes there are, with the one applied marked; the "?" says what that one is and who made it.
     void FillIconThemes() {
@@ -3600,6 +3602,33 @@ private:
         }
         fApplyingIcons = true;
         fIconThemeField->SetEnabled(false);
+    }
+
+    // Whether SnakeTracker's Tracker is running: only then are icons drawn sharp at every size (stock Tracker keeps 16 and 32 px
+    // pictures, which look pixelated when an SVG or PNG theme is shown larger), so the Icon Theme choice is offered only then.
+    static bool SnakeTrackerRunning() {
+        app_info info;
+        if (be_roster->GetAppInfo("application/x-vnd.Be-TRAK", &info) != B_OK) return false;
+        image_info image; int32 cookie = 0;
+        while (get_next_image_info(info.team, &cookie, &image) == B_OK)
+            if (strstr(image.name, "SnakeTracker") != nullptr) return true;
+        return false;
+    }
+
+    void ShowIconThemeChoice() {
+        const bool shown = SnakeTrackerRunning();
+        if (shown == fIconThemeShown) return;
+        fIconThemeShown = shown;
+        for (BView* view : { (BView*)fIconThemeField, fIconThemeOverlay, (BView*)fIconThemeHelp, (BView*)fGetThemesButton }) {
+            if (shown) view->Show();
+            else view->Hide();
+        }
+        fPane[2]->Invalidate();
+    }
+
+    void WindowActivated(bool active) override {
+        if (active) ShowIconThemeChoice();
+        BView::WindowActivated(active);
     }
 
     // the theme changed, here or in SnakeTracker: the menu and the dock's icons shown in this window
@@ -3737,7 +3766,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             fIconThemeField = new BMenuField(BRect(150.0f, 920.0f, 330.0f, 945.0f), "icon_theme_field", nullptr, menu);
             fIconThemeField->SetViewColor(B_TRANSPARENT_COLOR);
             AddChild(fIconThemeField);
-            AddChild(new PillMenuFieldOverlay(fIconThemeField));
+            fIconThemeOverlay = new PillMenuFieldOverlay(fIconThemeField);
+            AddChild(fIconThemeOverlay);
             fIconThemeHelp = new HelpBadge(BRect(96.0f, 960.0f, 112.0f, 976.0f), "");
             AddChild(fIconThemeHelp);
             fGetThemesButton = new BButton(BRect(360.0f, 1000.0f, 470.0f, 1024.0f), "get_themes_btn",
@@ -4464,6 +4494,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case 2: {
                 text("Rounded Edges", 62.0f, 134.0f);
                 text("Dock Style:", 280.0f, 134.0f);
+                if (!fIconThemeShown) {   // (no icon theme without SnakeTracker: HVIF icons stay sharp in the stock Tracker)
+                    text("Without SnakeTracker, choose HVIF icons for the Leaf, Tracker", 30.0f, 18.0f);
+                    text("and Trash icons below. They stay sharp at every size.", 30.0f, 34.0f);
+                }
+                if (fIconThemeShown)
                 if (BBitmap* appearance = AppearanceIconBitmap()) {   // beside "Icon Theme:"
                     v->SetDrawingMode(B_OP_ALPHA);
                     v->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
@@ -4487,7 +4522,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 text("Use System Colors", 266.0f, 252.0f);
                 text("Selector/Deskbar Follow Current Wallpaper", 62.0f, 160.0f);
                 text("Dock Background Follows Current Wallpaper", 62.0f, 184.0f);
-                text("Icon Theme:", 70.0f, 26.0f);
+                if (fIconThemeShown) text("Icon Theme:", 70.0f, 26.0f);
                 for (int which = 0; which < kDockIconCount; ++which) {   // the icons, as they are now
                     BBitmap* icon = DockIconBitmap(which, 32);
                     if (icon == nullptr) continue;
@@ -4773,6 +4808,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         for (BCheckBox* box : fThemeWallpaperCheckbox) box->SetTarget(this);
         fThemeField->Menu()->SetTargetForItems(this);
         FillIconThemes();
+        ShowIconThemeChoice();
         fMediaField->Menu()->SetTargetForItems(this);
         for (BMenuField* field : fThemeStyleField) field->Menu()->SetTargetForItems(this);
         fWorldViewField->Menu()->SetTargetForItems(this);
