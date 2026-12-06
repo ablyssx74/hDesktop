@@ -9663,11 +9663,38 @@ private:
 
     void DrawVolume(const DockSlot& s, float ratio) {
         fVolumeRect = s.bounds;
-        DrawFilledRect(s.bounds, 0.03f, 0.05f, 0.03f, 0.95f);
-        HRect fill = s.bounds;
-        fill.right = s.bounds.left + s.bounds.Width() * gVolume.level;
-        if (gVolume.muted) DrawFilledRect(fill, 0.55f, 0.55f, 0.55f, 0.6f);
-        else DrawFilledRect(fill, 0.2f, 1.0f, 0.2f, 0.85f);
+        // A pill with rounded ends, as the Haiku dock draws it: the dark trough, and the level up to its share of the width,
+        // cut to the pill's shape.
+        const HRect& b = s.bounds;
+        const float radius = std::min(b.Height(), b.Width()) / 2.0f;
+        DrawFilledRoundedRect(b, radius, 0.03f, 0.05f, 0.03f, 0.95f);
+        const float right = std::min(b.right, b.left + b.Width() * gVolume.level);
+        if (right > b.left + 0.5f) {
+            // the shape's height at x: full, but near an end it follows the circle of the end
+            auto inset = [&](float x) {
+                const float fromEnd = std::min(x - b.left, b.right - x);
+                if (fromEnd >= radius) return 0.0f;
+                const float across = radius - fromEnd;
+                return radius - std::sqrt(std::max(0.0f, radius * radius - across * across));
+            };
+            Outline part;
+            for (float x = b.left; ; x += 0.5f) {
+                const float at = std::min(x, right);
+                part.push_back({ at, b.top + inset(at) });
+                if (at >= right) break;
+            }
+            for (float x = right; ; x -= 0.5f) {
+                const float at = std::max(x, b.left);
+                part.push_back({ at, b.bottom - inset(at) });
+                if (at <= b.left) break;
+            }
+            const bool muted = gVolume.muted;
+            FillOutline(part, [=](float x, float y, float cover) {
+                if (muted) SetColor(0.55f, 0.55f, 0.55f, 0.6f * cover);
+                else SetColor(0.2f, 1.0f, 0.2f, 0.85f * cover);
+                glVertex2f(x, y);
+            });
+        }
         // No outline: on a dark dock color it read as a white frame.
         if (fHoverActive && s.bounds.Contains(fLayoutMouseX, fLayoutMouseY)) {
             char buf[32];

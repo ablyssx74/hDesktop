@@ -131,6 +131,16 @@ static std::string StableAppPath(const std::string& path) {
     return path;
 }
 
+// Wine's own picture of a wine glass (32x32), which a program with no icon of its own gets from Wine and which winewayland saves like
+// any other: a dock shows the icon of the Wine program instead, which is sharp at any size. (A hash of its pixels, B_RGBA32.)
+static bool IsStockWineIcon(int width, int height, const void* pixels) {
+    if (width != 32 || height != 32) return false;
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    const unsigned char* bytes = static_cast<const unsigned char*>(pixels);
+    for (size_t i = 0; i < 32 * 32 * 4; ++i) hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+    return hash == 0xc8e14e7607bf7139ULL;
+}
+
 // What a Windows program's team runs: Wine (winewayland) writes it as ~/config/cache/wine-icons/<team>.launch, since the
 // command line the system keeps for a team is cut off long before it says which program that is.
 static bool ReadWineLaunch(team_id team, DockedApp& app) {
