@@ -2438,7 +2438,7 @@ static float gEyesMouseY = 0.0f;
 
 // Two eyes in the box at (left, top), their pupils turned to the pointer. Each eye is shaded round, its black pupil throws a soft
 // shadow on the white, on the side the eye looks to, and a small light is on the pupil's upper left.
-static void DrawTrayEyes(float left, float top, float width, float height) {
+static void DrawTrayEyes(float left, float top, float width, float height, float zoom = 1.0f) {
     static GLuint white = 0, pupil = 0, light = 0;
     if (white == 0) { white = ShadedEyeTexture(); pupil = CircleTexture(0, 0.0f); light = CircleTexture(255, 0.0f); }
     const float radiusX = width * 0.24f, radiusY = height * 0.5f;
@@ -2461,8 +2461,13 @@ static void DrawTrayEyes(float left, float top, float width, float height) {
         while (turn < -3.14159265f) turn += 6.2831853f;
         const float shadowAngle = restAngle + turn * std::min(1.0f, lookLength / 0.5f);
         const float shadowX = std::cos(shadowAngle), shadowY = std::sin(shadowAngle);
-        glColor4f(1.0f, 1.0f, 1.0f, 0.34f);
-        TrayQuad(pupil, pupilX + pupilRadius * 0.34f * shadowX, pupilY + pupilRadius * 0.34f * shadowY, pupilRadius, pupilRadius);
+        // (the shadow is for the size the dock has them at rest: as the dock magnifies the eyes it fades away, gone by 1.6 times)
+        float shadowFade = std::max(0.0f, std::min(1.0f, (1.6f - zoom) / 0.5f));
+        shadowFade = shadowFade * shadowFade * (3.0f - 2.0f * shadowFade);
+        if (shadowFade > 0.01f) {
+            glColor4f(1.0f, 1.0f, 1.0f, 0.34f * shadowFade);
+            TrayQuad(pupil, pupilX + pupilRadius * 0.34f * shadowX, pupilY + pupilRadius * 0.34f * shadowY, pupilRadius, pupilRadius);
+        }
         glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
         TrayQuad(pupil, pupilX, pupilY, pupilRadius, pupilRadius);
         TrayQuad(light, pupilX - pupilRadius * 0.38f, pupilY - pupilRadius * 0.40f, pupilRadius * 0.22f, pupilRadius * 0.22f);
@@ -15194,7 +15199,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	            item.currentRenderHeight = itemHeight;
 
 	            if (item.isEyes)
-	                DrawTrayEyes(itemLeft, itemTop, itemWidth, itemHeight);
+	                DrawTrayEyes(itemLeft, itemTop, itemWidth, itemHeight, trayScaleFactor);
 	            else if (IsHostedTrayItem(item.name)) {
 	                // its window lies over this place; this shows while the dock slides
 	                // (only where the window will be: ProcessController's is as wide as its bars, in the middle of the place)
@@ -15339,7 +15344,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             glEnable(GL_TEXTURE_2D);
             glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
             glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-            DrawTrayEyes(currentX, top, width, height);
+            DrawTrayEyes(currentX, top, width, height, dynamicScales[eyeballsSlotIdx]);
             fDockSpans.push_back({ "eyes", currentX, currentX + width });
             glBindTexture(GL_TEXTURE_2D, 0);
             glDisable(GL_TEXTURE_2D);
