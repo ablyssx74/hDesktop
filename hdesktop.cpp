@@ -2805,6 +2805,35 @@ static BBitmap* DockIconBitmap(int which, int size) {
     return bitmap;
 }
 
+// A file without an icon of its own shows its kind's icon. For an icon theme's pictures the system's list of file types
+// holds only 16 and 32 pixels, which look blocky when enlarged; the theme also keeps the full picture
+// (settings/Tracker/SnakeIcons, see icon_theme.h), and that one is drawn here. false: the system's way is the right one.
+static bool DrawThemedKindIcon(const char* path, BBitmap* bitmap) {
+    BFile file(path, B_READ_ONLY);   // (a folder does not open, and keeps its own ways)
+    BNodeInfo node(&file);
+    char kind[B_MIME_TYPE_LENGTH];
+    if (file.InitCheck() != B_OK || !file.IsFile() || node.InitCheck() != B_OK || node.GetType(kind) != B_OK) return false;
+
+    uint8* vector = nullptr;
+    size_t length = 0;
+    type_code type = 0;
+    const bool nodeVector = node.GetIcon(&vector, &length, &type) == B_OK;
+    delete[] vector;
+    vector = nullptr;
+    BAppFileInfo app(&file);
+    const bool appVector = app.InitCheck() == B_OK && app.GetIcon(&vector, &length) == B_OK;
+    delete[] vector;
+    BBitmap old(BRect(0, 0, B_LARGE_ICON - 1, B_LARGE_ICON - 1), B_CMAP8);
+    if (nodeVector || appVector || node.GetIcon(&old, B_LARGE_ICON) == B_OK
+        || (app.InitCheck() == B_OK && app.GetIcon(&old, B_LARGE_ICON) == B_OK)) return false;
+
+    BPath kept;
+    std::vector<char> picture;
+    const BString name = BString("Tracker/SnakeIcons/") << IconThemes::TypeName(kind);
+    return IconThemes::SettingsFile(name.String(), &kept) && IconThemes::ReadAll(kept.Path(), picture) && !picture.empty()
+        && IconThemes::DrawPicture(&picture[0], picture.size(), bitmap);
+}
+
 // The picture of a chosen file: the file's own bytes if it is an icon or an image, else the icon the file has.
 // Why no icon could be had from a file, for the user.
 static const char* NoIconText(const entry_ref& ref) {
@@ -2974,7 +3003,9 @@ private:
         BEntry entry(fApp.path.c_str(), true);
         if (entry.GetRef(&ref) != B_OK) return nullptr;
         BBitmap* bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
-        if (BNodeInfo::GetTrackerIcon(&ref, bitmap, static_cast<icon_size>(size)) != B_OK) {
+        BPath target(&entry);
+        if (!DrawThemedKindIcon(target.Path(), bitmap)
+            && BNodeInfo::GetTrackerIcon(&ref, bitmap, static_cast<icon_size>(size)) != B_OK) {
             delete bitmap;
             return nullptr;
         }
@@ -17203,7 +17234,8 @@ private:
         BBitmap* haikuBitmap = new BBitmap(bounds, B_RGBA32);
 
         // Pull the icon information from the true target node
-        if (nodeInfo.GetTrackerIcon(haikuBitmap, icon_size(targetSize)) == B_OK) {
+        if (DrawThemedKindIcon(resolvedPath.Path(), haikuBitmap)
+            || nodeInfo.GetTrackerIcon(haikuBitmap, icon_size(targetSize)) == B_OK) {
             texture.width = targetSize;
             texture.height = targetSize;
 
