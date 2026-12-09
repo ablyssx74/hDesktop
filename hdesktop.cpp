@@ -306,7 +306,7 @@ inline bool DrawerIsTranslucent() { return gCompositor && gDrawerTransparency > 
 bool gNavFollowWallpaper = true;
 // "Dock Background Follows Current Wallpaper": the dock's panel is the wallpaper behind it, softly blurred under a light or
 // dark veil (as SnakeTracker's Deskbar is), in place of the colour of Haiku's Appearance settings.
-bool gDockFollowWallpaper = false;
+bool gDockFollowWallpaper = true;
 // Config > Look > Dock Style: the dock's panel stands upright behind the icons (the vertical shelf), or lies flat as a shelf
 // the icons stand on, which mirrors them (the horizontal shelf; a dock at the top of the screen keeps the upright panel).
 enum { kShelfVertical = 0, kShelfHorizontal = 1 };
