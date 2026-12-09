@@ -94,6 +94,11 @@ extern char** environ;
 #ifndef B_TRANSPARENT_WINDOW
 #define B_TRANSPARENT_WINDOW 0x80000000   // RenkuOS only; on Haiku the flag does not exist (and the compositor path never runs)
 #endif
+// The window flag that makes a window's own alpha count: RenkuOS has B_TRANSPARENT_WINDOW; Looncraz's compositor (BPrivate::
+// is_compositing_enabled(), in Haiku's own libbe) has B_COMPOSITE_WINDOW. Set where the compositor is detected.
+static uint32 gHdTransparentWindowFlag = 0x80000000;
+#undef B_TRANSPARENT_WINDOW
+#define B_TRANSPARENT_WINDOW gHdTransparentWindowFlag
 static bool gCompositor = false;
 static PFNGLBLENDFUNCSEPARATEPROC gHdBlendFuncSeparate = nullptr;
 
@@ -18226,7 +18231,12 @@ int main(int argc, char* argv[]) {
 
     {   // asks app_server: only after SDL has made the application object
         bool (*isComposited)() = (bool (*)())dlsym(RTLD_DEFAULT, "is_composited_desktop");
-        gCompositor = (isComposited != nullptr && isComposited() && getenv("HDESKTOP_FAKE_TRANSPARENCY") == nullptr);
+        // (a Haiku with Looncraz's compositor has it as BPrivate::is_compositing_enabled())
+        bool (*isCompositing)() = (bool (*)())dlsym(RTLD_DEFAULT, "_ZN8BPrivate22is_compositing_enabledEv");
+        const bool renkuComposited = (isComposited != nullptr && isComposited());
+        const bool composited = renkuComposited || (isCompositing != nullptr && isCompositing());
+        if (!renkuComposited) gHdTransparentWindowFlag = 0x01000000;   // B_COMPOSITE_WINDOW
+        gCompositor = (composited && getenv("HDESKTOP_FAKE_TRANSPARENCY") == nullptr);
         DebugLog("[hdesktop] composited desktop: %s\n", gCompositor ? "yes (real transparency)" : "no (transparency is faked)");
     }
     InstallSnakeControlLook();
