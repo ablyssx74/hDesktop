@@ -1716,7 +1716,9 @@ static TrayLayout ComputeTrayLayout(float baseSize) {
 
     // One or two rows have the full size; more are made a little smaller, to stay near the height of the dock's icons.
     const float fullHeight = rows.size() * 16.0f + (rows.size() - 1) * kTrayRowSpacing;
-    const float scale = chosen
+    // The dock shrinks to fit the screen (see DockFittedIconSize): the tray's items shrink with its icons, so it gives room too.
+    const float fit = (baseSize < fIconSizeSetting && fIconSizeSetting > 0.0f) ? std::max(0.4f, baseSize / fIconSizeSetting) : 1.0f;
+    const float scale = chosen * fit
         * (rows.size() <= 2 ? 1.0f : std::max(0.7f, std::min(1.0f, baseSize * 1.2f / fullHeight)));
     layout.width = *std::max_element(rowWidths.begin(), rowWidths.end()) * scale;
     layout.height = fullHeight * scale;
