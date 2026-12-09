@@ -121,6 +121,22 @@ static bool QnxStyle(int theme) { return theme == kShellQnx || theme == kShellQn
 // which style's taskbar a theme has
 static int StyleOf(int theme) { return theme == kShellDock ? 0 : ElevenStyle(theme) ? 2 : QnxStyle(theme) ? 3 : 1; }
 
+// hDeskbar hides itself while a theme's taskbar is up (it has one of its own): a file in the runtime folder says so, holding the
+// process number of this program (hDeskbar checks that it is still running, for a stop that left the file).
+static void PublishShellTheme(bool shown) {
+    const char* runtime = g_getenv("XDG_RUNTIME_DIR");
+    if (runtime == nullptr) return;
+    gchar* path = g_build_filename(runtime, "hdesktop-shell-theme", nullptr);
+    if (shown) {
+        gchar* pid = g_strdup_printf("%d\n", static_cast<int>(getpid()));
+        g_file_set_contents(path, pid, -1, nullptr);
+        g_free(pid);
+    } else {
+        unlink(path);
+    }
+    g_free(path);
+}
+
 static void TakeDownTaskbar() {
     if (!XpTheme::sBar) return;
     XpTheme::CloseStartMenu();
@@ -164,15 +180,18 @@ static void ApplyTheme() {
             MovePlasmaPanels();
         }
         RedrawTheme();
+        PublishShellTheme(true);
     } else {
         TakeDownTaskbar();
         RestorePlasmaPanels(false);
+        PublishShellTheme(false);
     }
     applied = gSettings.theme;
 }
 
 // On the way out.
 static void LeaveTheme() {
+    PublishShellTheme(false);
     XpTheme::sStart.reset();
     QnxTheme::sShelf.reset();
     XpTheme::sBar.reset();
