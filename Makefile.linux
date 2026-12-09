@@ -97,7 +97,7 @@ $(GEN_DIR)/hdesktop_linux.o: hdesktop_linux.cpp VERSION linux/trayicons.h linux/
 $(TARGET): $(GEN_DIR)/hdesktop_linux.o $(PROTO_OBJECTS)
 	$(CXX) $^ -o $@ $(LDFLAGS) $(LIBS)
 
-FRAMES = qnx qnx-dark xp xp-dark 11 11-dark
+FRAMES = b6+r qnx qnx-dark xp xp-dark 11 11-dark
 
 install: all
 	install -Dm755 $(TARGET) $(DESTDIR)$(PREFIX)/bin/$(BIN_NAME)

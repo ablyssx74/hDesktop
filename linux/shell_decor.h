@@ -19,6 +19,7 @@ static const char* ThemeFrames(int theme) {
         case kShellElevenDark: return "11-dark";
         case kShellQnx: return "qnx";
         case kShellQnxDark: return "qnx-dark";
+        case kShellDock: return gSettings.haikuFrames ? "b6+r" : nullptr;      // (the Haiku frames, shipped like the others)
         default: return nullptr;
     }
 }
@@ -98,13 +99,14 @@ static void WriteWindowFrames(const WindowFrames& frames) {
     }
 }
 
-// A theme chosen in the settings (`chosen`) brings its window frames. The ones in use until then are remembered, and come
-// back with the default theme; ones chosen by hand in the meantime stay, and are the ones remembered from then on. At the
-// start (not `chosen`) frames are only changed if they are a theme's already.
+// A theme chosen in the settings (`chosen`) brings its window frames; the default theme brings the Haiku ones (b6+r) unless the
+// settings say otherwise. The ones in use until then are remembered, and come back when the Haiku frames are turned off;
+// ones chosen by hand in the meantime stay, and are the ones remembered from then on. At the start (not `chosen`) frames are
+// only changed if they are a theme's already, or the Haiku frames are asked for and the ones in use are not ours.
 static void SwitchWindowFrames(bool chosen) {
     if (!OnKdePlasma()) return;
     const WindowFrames now = ReadWindowFrames();
-    if (!chosen && !now.Ours()) return;
+    if (!chosen && !now.Ours() && !(gSettings.theme == kShellDock && gSettings.haikuFrames)) return;
     if (ThemeFramesAvailable(gSettings.theme)) {
         if (!now.Ours()) {
             gSettings.userFrames = now.library + "|" + now.theme;
@@ -112,7 +114,7 @@ static void SwitchWindowFrames(bool chosen) {
         }
         const WindowFrames wanted{kFramesPlugin, ThemeFrames(gSettings.theme)};
         if (now.library != wanted.library || now.theme != wanted.theme) WriteWindowFrames(wanted);
-    } else if (gSettings.theme == kShellDock && chosen && now.Ours()) {
+    } else if (gSettings.theme == kShellDock && chosen && now.Ours() && !gSettings.haikuFrames) {
         const size_t bar = gSettings.userFrames.find('|');
         WindowFrames before;
         if (bar != std::string::npos)

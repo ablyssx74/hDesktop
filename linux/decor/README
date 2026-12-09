@@ -1,4 +1,4 @@
 Window frames for the themes of the Linux build, one folder for each: xfwm4 themes, the same pictures as the "qnx", "xp" and
 "11" decorators of the Haiku xfwm_decorators package, drawn from scratch for hDesktop (not made by or connected with
-Microsoft, QNX or BlackBerry). They are installed as <share>/hdesktop/frames/<folder> and drawn by the window decoration for
+Microsoft, QNX or BlackBerry). "b6+r" is the Haiku look of the Default theme (the same theme as in the b6-themes package). They are installed as <share>/hdesktop/frames/<folder> and drawn by the window decoration for
 KWin in linux/frames.

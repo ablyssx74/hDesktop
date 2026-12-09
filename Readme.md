@@ -46,9 +46,9 @@ Wayfire has no workspace protocol, so the workspace widget reads its IPC: keep t
 
 Config > Themes puts an XP, 11 or QNX desktop (each light and dark) in place of the dock. On KDE
 Plasma their window title bars come with them, drawn by a window decoration of hDesktop's own
-(`linux/frames`), and Default brings back the one you had. It is built where `cmake`, `kdecoration`
-and `kcoreaddons` are installed, and has to be built again when a new Plasma changes the decoration
-interface.
+(`linux/frames`), and Default brings the Haiku ones (b6+r, shipped the same way; Config > Themes can turn
+that off to keep the ones you had). It is built where `cmake`, `kdecoration` and `kcoreaddons` are
+installed, and has to be built again when a new Plasma changes the decoration interface.
 
 On KDE Plasma, KWin only grants the window-list protocol to installed clients, so the
 taskbar part of the dock needs `make install` (running from the build tree still shows

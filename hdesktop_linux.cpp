@@ -235,6 +235,7 @@ struct Settings {
     bool   themeSelectorFollows = true; // ... and its selector takes the wallpaper's colour
     std::string plasmaPanels;           // the Plasma panels a theme moved out of its way: "id:hiding;..."
     std::set<std::string> themeShelfClosed = {"Games"};   // the groups and panels of the QNX shelf that are closed
+    bool   haikuFrames = true;          // Default theme: the Haiku window frames (b6+r, shipped), not the user's own
     std::string userFrames;             // KWin's window decoration before a theme brought its own: "library|theme"
     // Wallpaper (KDE Plasma): rotates the desktop picture from folders or an online source
     bool   wallpaperOn = false;
@@ -774,6 +775,7 @@ static void SaveConfiguration() {
     g_key_file_set_boolean(kf, g, "theme_selector_follows_wallpaper", gSettings.themeSelectorFollows);
     g_key_file_set_string(kf, g, "theme_plasma_panels", gSettings.plasmaPanels.c_str());
     g_key_file_set_string(kf, g, "theme_user_frames", gSettings.userFrames.c_str());
+    g_key_file_set_boolean(kf, g, "haiku_frames", gSettings.haikuFrames);
     std::string shelfClosed;
     for (const std::string& title : gSettings.themeShelfClosed) shelfClosed += title + ";";
     g_key_file_set_string(kf, g, "theme_shelf_closed", shelfClosed.c_str());
@@ -934,6 +936,7 @@ static void LoadConfiguration() {
     getBool("theme_selector_follows_wallpaper", gSettings.themeSelectorFollows);
     getString("theme_plasma_panels", gSettings.plasmaPanels);
     getString("theme_user_frames", gSettings.userFrames);
+    getBool("haiku_frames", gSettings.haikuFrames);
     if (g_key_file_has_key(kf, g, "theme_shelf_closed", nullptr)) {
         std::string closed;
         getString("theme_shelf_closed", closed);
@@ -14456,11 +14459,17 @@ private:
                     [](int v) { gSettings.theme = v; }, [this]() { fRelayoutPending = true; });
                 if (!ThemedShell()) {
                     note("Default is the dock. A theme puts a taskbar and a Start menu in its place.", 18);
+                    if (OnKdePlasma() && FramesPluginInstalled() && FramesThemeInstalled("b6+r")) {
+                        y += 8;
+                        check("Haiku window title bars (b6+r)", &gSettings.haikuFrames, 40, true, true, nullptr,
+                            []() { SwitchWindowFrames(true); });
+                        note("Turn it off to go back to the title bars you had.", 18);
+                    }
                     break;
                 }
                 if (OnKdePlasma()) {
                     if (ThemeFramesAvailable(gSettings.theme))
-                        note("Window title bars change to match, and Default brings back yours.", 18);
+                        note("Window title bars change to match, and Default brings back the Haiku ones.", 18);
                     else note("Matching title bars need hDesktop installed with its window decoration (see the Readme).", 18);
                     y += 8;
                 }
