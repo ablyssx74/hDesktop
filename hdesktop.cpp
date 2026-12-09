@@ -6461,11 +6461,9 @@ public:
 	    {
 	        std::vector<std::string> keys;
 	        auto addKeys = [&keys](const BEntry& file) {
-	            BEntry resolved(file);
 	            BPath resolvedPath;
-	            if (resolved.InitCheck() != B_OK) return;
 	            entry_ref ref;
-	            if (resolved.GetRef(&ref) != B_OK) return;
+	            if (file.GetRef(&ref) != B_OK) return;
 	            BEntry real(&ref, true);
 	            BFile program(&real, B_READ_ONLY);
 	            char signature[B_MIME_TYPE_LENGTH];
