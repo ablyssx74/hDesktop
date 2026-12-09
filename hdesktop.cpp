@@ -6460,14 +6460,28 @@ public:
 	    // (the keys the dock keeps it under)
 	    {
 	        std::vector<std::string> keys;
-	        BFile program(&entry, B_READ_ONLY);
-	        char signature[B_MIME_TYPE_LENGTH];
-	        if (program.InitCheck() == B_OK && BAppFileInfo(&program).GetSignature(signature) == B_OK && signature[0] != '\0')
-	            keys.push_back(std::string("sig:") + signature);
-	        BEntry resolved(&item->ref, true);
-	        BPath resolvedPath;
-	        if (resolved.InitCheck() == B_OK && resolved.GetPath(&resolvedPath) == B_OK)
-	            keys.push_back("path:" + StableAppPath(resolvedPath.Path()));
+	        auto addKeys = [&keys](const BEntry& file) {
+	            BEntry resolved(file);
+	            BPath resolvedPath;
+	            if (resolved.InitCheck() != B_OK) return;
+	            entry_ref ref;
+	            if (resolved.GetRef(&ref) != B_OK) return;
+	            BEntry real(&ref, true);
+	            BFile program(&real, B_READ_ONLY);
+	            char signature[B_MIME_TYPE_LENGTH];
+	            if (program.InitCheck() == B_OK && BAppFileInfo(&program).GetSignature(signature) == B_OK && signature[0] != '\0')
+	                keys.push_back(std::string("sig:") + signature);
+	            if (real.GetPath(&resolvedPath) == B_OK) keys.push_back("path:" + StableAppPath(resolvedPath.Path()));
+	        };
+	        addKeys(entry);
+	        // (a program in a folder of its own stands for the folder: the dock knows the folder's actual program, a
+	        // Firefox-bin, by its own signature)
+	        if (parentEntry != nullptr) {
+	            BDirectory folder(parentEntry);
+	            BEntry sibling;
+	            while (folder.InitCheck() == B_OK && folder.GetNextEntry(&sibling) == B_OK)
+	                if (sibling.IsFile()) addKeys(sibling);
+	        }
 	        for (const std::string& key : keys) {
 	            const std::vector<uint8> data = AppIconData(key);
 	            if (data.empty()) continue;
