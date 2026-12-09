@@ -352,6 +352,11 @@ public:
         fIcons[path] = bitmap;
         return bitmap;
     }
+    // The icon of a program of the menu: the one the user chose for it (as for a docked app), else the program's.
+    const BBitmap* OfProgram(const std::string& path) {
+        const std::string key = ChosenIconKeyOfPath(path);
+        return key.empty() ? OfFile(path) : OfApp(key, path, std::string());
+    }
     // The icon of a docked or running app: the one the user chose, a Windows program's saved one, else the program's.
     const BBitmap* OfApp(const std::string& key, const std::string& path, const std::string& wineIcon) {
         const uint32 stamp = key.empty() ? 0 : AppIconStamp(key);
@@ -824,7 +829,7 @@ private:
                 ShelfItem item;
                 item.label = program.first;
                 item.path = program.second;
-                item.icon = fIcons.OfFile(program.second);
+                item.icon = fIcons.OfProgram(program.second);
                 group.items.push_back(item);
             }
             groups.push_back(group);
@@ -1190,7 +1195,7 @@ static std::vector<MenuEntry> FolderEntries(const std::string& path, IconStore& 
         if (target.IsDirectory()) item.folder = at.Path();
         else item.program = PreferredProgram(at.Path());
         if (item.program == kSummitGpuPath) item.label = kSummitGpuName;
-        item.icon = icons.OfFile(at.Path());
+        item.icon = item.folder.empty() ? icons.OfProgram(at.Path()) : icons.OfFile(at.Path());
         found[item.label] = item;
     }
     std::vector<MenuEntry> entries;

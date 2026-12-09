@@ -93,6 +93,7 @@ static void ElevenText(BView* v, const char* text, float x, float baseline, floa
 
 // A file's own icon at a size (the caller's to delete).
 static BBitmap* ElevenFileIcon(const std::string& path, int size) {
+    if (BBitmap* chosen = ChosenProgramIcon(path, size)) return chosen;     // (the icon the user chose for it)
     entry_ref ref;
     BEntry entry(path.c_str(), true);
     if (entry.GetRef(&ref) != B_OK) return nullptr;

@@ -7,13 +7,16 @@
 #include <Entry.h>
 #include <Locker.h>
 #include <OS.h>
+#include <AppFileInfo.h>
 #include <Directory.h>
+#include <File.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Path.h>
 #include <SupportDefs.h>
 
 #include <ctype.h>
+#include <string.h>
 #include <map>
 #include <string>
 #include <vector>
@@ -129,6 +132,70 @@ static std::string StableAppPath(const std::string& path) {
         if (BEntry(candidate.c_str()).Exists()) return candidate;
     }
     return path;
+}
+
+// The key a program's chosen icon (see gAppIcons) is kept under, found from the program's file: its signature, then its
+// path, then those of the other programs in its folder when it stands for a folder of its own (Firefox's launcher is not the
+// program the dock knows). Empty: the user has chosen none for it.
+static std::string ChosenIconKeyOfProgram(const BEntry& file, const BEntry* folder) {
+    std::vector<std::string> keys;
+    auto addKeys = [&keys](const BEntry& one) {
+        entry_ref ref;
+        if (one.GetRef(&ref) != B_OK) return;
+        BEntry real(&ref, true);
+        BFile program(&real, B_READ_ONLY);
+        char signature[B_MIME_TYPE_LENGTH];
+        if (program.InitCheck() == B_OK && BAppFileInfo(&program).GetSignature(signature) == B_OK && signature[0] != '\0')
+            keys.push_back(std::string("sig:") + signature);
+        BPath path;
+        if (real.GetPath(&path) == B_OK) keys.push_back("path:" + StableAppPath(path.Path()));
+    };
+    addKeys(file);
+    if (folder != nullptr) {
+        BDirectory directory(folder);
+        BEntry sibling;
+        while (directory.InitCheck() == B_OK && directory.GetNextEntry(&sibling) == B_OK)
+            if (sibling.IsFile()) addKeys(sibling);
+    }
+    for (const std::string& key : keys)
+        if (AppIconStamp(key) != 0) return key;
+    return std::string();
+}
+
+// The same for a program given by its path (or a link to one, or a folder of its own with programs in it): all the themes'
+// lists and menus use it, so that a chosen icon is shown wherever the program is.
+static std::string ChosenIconKeyOfPath(const std::string& path) {
+    entry_ref ref;
+    BEntry link(path.c_str(), true);
+    if (link.GetRef(&ref) != B_OK) return std::string();
+    BEntry target(&ref);
+    if (target.IsDirectory()) {
+        BDirectory directory(&target);
+        BEntry inside;
+        while (directory.InitCheck() == B_OK && directory.GetNextEntry(&inside) == B_OK) {
+            if (!inside.IsFile()) continue;
+            const std::string key = ChosenIconKeyOfProgram(inside, nullptr);
+            if (!key.empty()) return key;
+        }
+        return std::string();
+    }
+    BEntry folder;
+    BPath at;
+    // (a program in a folder of its own stands for the folder; not the folders that hold all programs)
+    const bool inOwnFolder = target.GetParent(&folder) == B_OK && folder.GetPath(&at) == B_OK
+        && strcmp(at.Path(), "/boot/system/apps") != 0 && strcmp(at.Path(), "/boot/system/preferences") != 0
+        && strcmp(at.Path(), "/boot/system/demos") != 0 && strcmp(at.Path(), "/boot/system/bin") != 0
+        && strcmp(at.Path(), "/boot/system") != 0 && strcmp(at.Path(), "/boot") != 0
+        && strncmp(at.Path(), "/boot/home/config/non-packaged/", 31) != 0;
+    return ChosenIconKeyOfProgram(target, inOwnFolder ? &folder : nullptr);
+}
+
+static BBitmap* BitmapFromIconData(const std::vector<uint8>& data, int size);     // (shell_icons.h)
+
+// The picture the user chose for the program at the path, size pixels square (the caller's to delete), or nullptr.
+static BBitmap* ChosenProgramIcon(const std::string& path, int size) {
+    const std::string key = ChosenIconKeyOfPath(path);
+    return key.empty() ? nullptr : BitmapFromIconData(AppIconData(key), size);
 }
 
 // Wine's own picture of a wine glass (32x32), which a program with no icon of its own gets from Wine and which winewayland saves like

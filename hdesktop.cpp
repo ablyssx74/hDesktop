@@ -6459,36 +6459,14 @@ public:
 	    // 0. The icon the user gave this app in the dock ("Edit Icon"), found by the program's signature or its path
 	    // (the keys the dock keeps it under)
 	    {
-	        std::vector<std::string> keys;
-	        auto addKeys = [&keys](const BEntry& file) {
-	            BPath resolvedPath;
-	            entry_ref ref;
-	            if (file.GetRef(&ref) != B_OK) return;
-	            BEntry real(&ref, true);
-	            BFile program(&real, B_READ_ONLY);
-	            char signature[B_MIME_TYPE_LENGTH];
-	            if (program.InitCheck() == B_OK && BAppFileInfo(&program).GetSignature(signature) == B_OK && signature[0] != '\0')
-	                keys.push_back(std::string("sig:") + signature);
-	            if (real.GetPath(&resolvedPath) == B_OK) keys.push_back("path:" + StableAppPath(resolvedPath.Path()));
-	        };
-	        addKeys(entry);
-	        // (a program in a folder of its own stands for the folder: the dock knows the folder's actual program, a
-	        // Firefox-bin, by its own signature)
-	        if (parentEntry != nullptr) {
-	            BDirectory folder(parentEntry);
-	            BEntry sibling;
-	            while (folder.InitCheck() == B_OK && folder.GetNextEntry(&sibling) == B_OK)
-	                if (sibling.IsFile()) addKeys(sibling);
-	        }
-	        for (const std::string& key : keys) {
-	            const std::vector<uint8> data = AppIconData(key);
-	            if (data.empty()) continue;
-	            BBitmap* chosen = BitmapFromIconData(data, 48);
-	            if (chosen == nullptr) continue;
-	            delete item->icon;
-	            item->icon = chosen;
-	            iconLoaded = true;
-	            break;
+	        const std::string key = ChosenIconKeyOfProgram(entry, parentEntry);
+	        if (!key.empty()) {
+	            BBitmap* chosen = BitmapFromIconData(AppIconData(key), 48);
+	            if (chosen != nullptr) {
+	                delete item->icon;
+	                item->icon = chosen;
+	                iconLoaded = true;
+	            }
 	        }
 	    }
 
