@@ -224,7 +224,7 @@ static bool VolumeSliderShown() { return fShowVolume && !(SystemVolumeChosen() &
 
 // The separators between the dock's parts, set with a right click in the space between two of them: the two the dock
 // has of its own ("launchers", "trash") can be taken away, and one can be put after anything else.
-static std::set<std::string> gSeparatorsOff, gSeparatorsAdded;
+static std::set<std::string> gSeparatorsOff = { "launchers", "trash" }, gSeparatorsAdded;   // (new installs: none)
 
 bool fShowAppCpu = true;   // Config > Widgets > App CPU Overlays: how busy each app is, beside its icon
 
@@ -294,10 +294,12 @@ bool gNavRoundedEdges = true;
 bool gNavUseSystemColors = false;
 bool gDrawerUseSystemColors = false;
 bool gDrawerColorAuto = true;
+// "Drawer Color Follows Current Wallpaper": the drawer's panel and lit pills take their colour from the wallpaper, as the selector does.
+bool gDrawerFollowWallpaper = true;
 rgb_color gDrawerColor = {185, 200, 234, 255};
 // Settings > Drawer Transparency (RenkuOS, where a window can be see-through): how see-through the drawer's panel is, in percent;
 // the icons and the text stay as they are. 0 is the opaque panel. Without a compositor there is nothing to see through.
-int gDrawerTransparency = 0;
+int gDrawerTransparency = 25;
 inline bool DrawerIsTranslucent() { return gCompositor && gDrawerTransparency > 0; }
 
 // "Selector/Deskbar Follow Current Wallpaper": the selector takes a colour from the wallpaper of the workspace shown (see
@@ -1120,11 +1122,15 @@ inline rgb_color PillText(rgb_color fill) {
 // Selector Color's tint).
 inline rgb_color DrawerFill() {
     if (gDrawerUseSystemColors) return ui_color(B_MENU_BACKGROUND_COLOR);
+    if (gDrawerFollowWallpaper && gHaveWallpaperAccent)
+        return NavUI::MixColor(gWallpaperAccent, rgb_color{255, 255, 255, 255}, NavUI::DarkTheme() ? 0.62f : 0.42f);
     if (!gDrawerColorAuto) return gDrawerColor;
     return NavUI::PillFill();
 }
 inline rgb_color DrawerHot() {
     if (gDrawerUseSystemColors) return ui_color(B_MENU_SELECTION_BACKGROUND_COLOR);
+    if (gDrawerFollowWallpaper && gHaveWallpaperAccent)
+        return NavUI::MixColor(gWallpaperAccent, rgb_color{255, 255, 255, 255}, NavUI::DarkTheme() ? 0.18f : 0.0f);
     return NavUI::PillHot();
 }
 // The see-through panel's colour, with its alpha: the same bytes as the inside of DrawerFrameView's picture of the panel.
@@ -3072,7 +3078,7 @@ static void AnnounceDockIcon(int which) {
 enum { kConfigTabCount = 6 };
 static const char* const kConfigTabNames[kConfigTabCount] = { "Dock", "Widgets", "Look", "Effects", "Thumbnails", "Themes" };
 static const float kConfigTabBarTop = 76.0f, kConfigTabBarBottom = 102.0f;
-static const float kConfigPaneTop = 112.0f, kConfigPaneHeight = 274.0f;
+static const float kConfigPaneTop = 112.0f, kConfigPaneHeight = 292.0f;
 static BRect ConfigShutdownRect(float w) { return BRect(25.0f, 44.0f, w / 2.0f - 6.0f, 68.0f); }
 static BRect ConfigAboutRect(float w) { return BRect(w / 2.0f + 6.0f, 44.0f, w - 25.0f, 68.0f); }
 static BRect ConfigTabRect(int tab, float w) {
@@ -3128,6 +3134,7 @@ public:
                     gDrawerColor = fControl->ValueAsColor();
                     gDrawerColor.alpha = 255;
                     gDrawerColorAuto = false;
+                    gDrawerFollowWallpaper = false;
                 } else {
                     gNavAccent = fControl->ValueAsColor();
                     gNavAccent.alpha = 255;
@@ -3138,6 +3145,7 @@ public:
                 if (fDrawer) {
                     // back to following the Selector Color
                     gDrawerColorAuto = true;
+                    gDrawerFollowWallpaper = false;
                     fControl->SetValue(DrawerFill());
                 } else {
                     gNavAccent = rgb_color{70, 110, 200, 255};
@@ -3512,6 +3520,9 @@ private:
     BCheckBox* fNavSystemColorsCheckbox;
     BCheckBox* fNavWallpaperCheckbox = nullptr;
     BCheckBox* fDockWallpaperCheckbox = nullptr;
+    BCheckBox* fDrawerWallpaperCheckbox = nullptr;
+    int        fLookSnakeApplied = 1;   // the controls start shown
+    HelpMark*  fLookMark[6] = {};   // Rounded Edges, the two Use System Colors, the three wallpaper rows
     BMenuField* fDockShelfField = nullptr;
     BCheckBox* fDrawerSystemColorsCheckbox;
     BCheckBox* fThumbnailsCheckbox;
@@ -3665,6 +3676,7 @@ private:
             if (shown) view->Show();
             else view->Hide();
         }
+        ApplyLookLayout();
         fPane[2]->Invalidate();
     }
 
@@ -4059,13 +4071,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         // that opens the colour control, and Use System Colors (Haiku's own menu colours instead).
         fDrawerColorButton = new BButton(BRect(76.0f, 264.0f, 232.0f, 288.0f), "drawer_color_btn",
             "Drawer Color" B_UTF8_ELLIPSIS, new BMessage(MSG_DRAWER_COLOR_OPEN));
-        fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors);
+        fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors && !gDrawerFollowWallpaper);
         AddChild(fDrawerColorButton);
         fDrawerSystemColorsCheckbox = new BCheckBox(BRect(230.0f, 268.0f, 250.0f, 284.0f), "drawer_system_cb", nullptr,
             new BMessage(MSG_DRAWER_SYSTEM_COLORS_TOGGLED));
         fDrawerSystemColorsCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fDrawerSystemColorsCheckbox->SetValue(gDrawerUseSystemColors ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fDrawerSystemColorsCheckbox);
+        fDrawerWallpaperCheckbox = new BCheckBox(BRect(76.0f, 384.0f, 96.0f, 400.0f), "drawer_wallpaper_cb", nullptr,
+            new BMessage('drwp'));
+        fDrawerWallpaperCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fDrawerWallpaperCheckbox->SetValue(gDrawerFollowWallpaper ? B_CONTROL_ON : B_CONTROL_OFF);
+        AddChild(fDrawerWallpaperCheckbox);
         {   // the drawer panel's transparency, on the drawer colour's row (on a composited desktop the panel is see-through; without one the Desktop's wallpaper shows through it)
             BString label;
             label.SetToFormat("Transparency: %d%%", static_cast<int>(gDrawerTransparency));
@@ -4134,6 +4151,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         AddChild(new HelpMark(BPoint(102.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f, 364.0f),
             "The dock's panel takes the wallpaper behind it, softly blurred, in place of the color of Haiku's\n"
             "Appearance settings. The Dock Transparency slider still sets how solid it is."));
+        AddChild(new HelpMark(BPoint(102.0f + plain12.StringWidth("Drawer Color Follows Current Wallpaper") + 6.0f, 388.0f),
+            "The drawer's panel and its lit rows take a colour from the wallpaper, one that stands out in it. A wallpaper\n"
+            "nearly without colour leaves Drawer Color."));
 
         // Row 6: Window Preview Thumbnails
         BRect thumbnailsCheckboxRect(35.0f, 637.0f, 55.0f, 653.0f);
@@ -4386,6 +4406,46 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         BuildTabs(frame);
     }
 
+    // The rows of the Look tab's colours: without SnakeTracker there is no Selector/Deskbar to colour, so its two rows are not
+    // shown and the others close up.
+    struct LookRows { float navWp, dockWp, drawerWp, drawerBtn, selBtn; };
+    LookRows LookLayout() const {
+        if (fIconThemeShown) return LookRows{ 146.0f, 170.0f, 194.0f, 224.0f, 260.0f };
+        return LookRows{ 0.0f, 148.0f, 172.0f, 202.0f, 0.0f };
+    }
+    void ApplyLookLayout() {
+        const LookRows r = LookLayout();
+        const bool snake = fIconThemeShown;
+        BFont plain12(be_plain_font);
+        plain12.SetSize(12.0f);
+        auto at = [](BView* v, float y) { if (v != nullptr) v->MoveTo(v->Frame().left, y); };
+        at(fNavWallpaperCheckbox, r.navWp);
+        at(fDockWallpaperCheckbox, r.dockWp);
+        at(fDrawerWallpaperCheckbox, r.drawerWp);
+        at(fDrawerColorButton, r.drawerBtn);
+        at(fDrawerSystemColorsCheckbox, r.drawerBtn + 4.0f);
+        at(fDrawerTransparencySlider, r.drawerBtn - 14.0f);
+        at(fSelectorColorButton, r.selBtn);
+        at(fNavSystemColorsCheckbox, r.selBtn + 4.0f);
+        auto mark = [&](int i, BView*, float x, float y) {
+            if (fLookMark[i] != nullptr) fLookMark[i]->MoveTo(x - 20.0f, y);
+        };
+        mark(0, nullptr, 62.0f + plain12.StringWidth("Rounded Edges") + 6.0f, 122.0f);
+        mark(1, nullptr, 266.0f + plain12.StringWidth("Use System Colors") + 6.0f, r.drawerBtn + 4.0f);
+        mark(2, nullptr, 266.0f + plain12.StringWidth("Use System Colors") + 6.0f, r.selBtn + 4.0f);
+        mark(3, nullptr, 62.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f, r.navWp);
+        mark(4, nullptr, 62.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f, r.dockWp);
+        mark(5, nullptr, 62.0f + plain12.StringWidth("Drawer Color Follows Current Wallpaper") + 6.0f, r.drawerWp);
+        if (fLookSnakeApplied == (snake ? 1 : 0)) return;     // (IsHidden() is true for all of them while the tab is not shown)
+        fLookSnakeApplied = snake ? 1 : 0;
+        for (BView* v : { (BView*)fNavWallpaperCheckbox, (BView*)fSelectorColorButton, (BView*)fNavSystemColorsCheckbox,
+                (BView*)fLookMark[2], (BView*)fLookMark[3] }) {
+            if (v == nullptr) continue;
+            if (snake) v->Show();
+            else v->Hide();
+        }
+    }
+
     // Moves every control into the pane of its tab, at its place there (a pane starts under the tab bar). The labels are drawn
     // by Draw() at the same places (the constants there). The panes are what is hidden and shown when the tab changes, so the
     // controls keep their own Show()/Hide() for what the settings need (the thumbnail sliders).
@@ -4454,26 +4514,24 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         }
         put(fRoundedEdgesCheckbox, 2, 35.0f, 122.0f);
         putField(fDockShelfField, 2, 360.0f, 117.0f);
-        put(fNavWallpaperCheckbox, 2, 35.0f, 148.0f);
-        put(fDockWallpaperCheckbox, 2, 35.0f, 172.0f);
-        put(fDrawerColorButton, 2, 76.0f, 200.0f);
-        put(fDrawerSystemColorsCheckbox, 2, 240.0f, 204.0f);
-        put(fDrawerTransparencySlider, 2, 395.0f, 186.0f);
-        put(fSelectorColorButton, 2, 76.0f, 236.0f);
-        put(fNavSystemColorsCheckbox, 2, 240.0f, 240.0f);
-        {   // the [?] marks, by where they were
-            BFont plain12(be_plain_font);
-            plain12.SetSize(12.0f);
+        {   // the marks, in the order they were made (the places are set by ApplyLookLayout)
             std::vector<HelpMark*> marks;
             for (int32 i = 0; i < CountChildren(); ++i)
                 if (HelpMark* mark = dynamic_cast<HelpMark*>(ChildAt(i))) marks.push_back(mark);
-            const float ys[5] = { 122.0f, 204.0f, 240.0f, 148.0f, 172.0f };
-            const float xs[5] = { 62.0f + plain12.StringWidth("Rounded Edges") + 6.0f,
-                266.0f + plain12.StringWidth("Use System Colors") + 6.0f, 266.0f + plain12.StringWidth("Use System Colors") + 6.0f,
-                62.0f + plain12.StringWidth("Selector/Deskbar Follow Current Wallpaper") + 6.0f,
-                62.0f + plain12.StringWidth("Dock Background Follows Current Wallpaper") + 6.0f };
-            for (size_t i = 0; i < marks.size() && i < 5; ++i) put(marks[i], 2, xs[i], ys[i]);
+            for (size_t i = 0; i < marks.size() && i < 6; ++i) {
+                fLookMark[i] = marks[i];
+                put(marks[i], 2, 0.0f, 0.0f);
+            }
         }
+        put(fNavWallpaperCheckbox, 2, 35.0f, 0.0f);
+        put(fDockWallpaperCheckbox, 2, 35.0f, 0.0f);
+        put(fDrawerWallpaperCheckbox, 2, 35.0f, 0.0f);
+        put(fDrawerColorButton, 2, 76.0f, 0.0f);
+        put(fDrawerSystemColorsCheckbox, 2, 240.0f, 0.0f);
+        put(fDrawerTransparencySlider, 2, 395.0f, 0.0f);
+        put(fSelectorColorButton, 2, 76.0f, 0.0f);
+        put(fNavSystemColorsCheckbox, 2, 240.0f, 0.0f);
+        ApplyLookLayout();
         // Effects
         putField(fEffectsMenuField, 3, 145.0f, 12.0f);
         putField(fCloseEffectsMenuField, 3, 145.0f, 45.0f);
@@ -4549,21 +4607,28 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 }
                 // the two colours in use, beside their buttons (they follow a colour as it is chosen)
                 const rgb_color rim = rgb_color{110, 115, 130, 255};
-                BRect drawerSwatch(30.0f + dx, 198.0f, 62.0f + dx, 226.0f), selectorSwatch(30.0f + dx, 234.0f, 62.0f + dx, 262.0f);
+                const LookRows rows = LookLayout();
+                BRect drawerSwatch(30.0f + dx, rows.drawerBtn - 2.0f, 62.0f + dx, rows.drawerBtn + 26.0f),
+                    selectorSwatch(30.0f + dx, rows.selBtn - 2.0f, 62.0f + dx, rows.selBtn + 26.0f);
                 v->SetDrawingMode(B_OP_COPY);
                 v->SetHighColor(DrawerFill());
                 v->FillRoundRect(drawerSwatch, 5.0f, 5.0f);
                 v->SetHighColor(rim);
                 v->StrokeRoundRect(drawerSwatch, 5.0f, 5.0f);
-                v->SetHighColor(NavAccentColor());
-                v->FillRoundRect(selectorSwatch, 5.0f, 5.0f);
-                v->SetHighColor(rim);
-                v->StrokeRoundRect(selectorSwatch, 5.0f, 5.0f);
+                if (fIconThemeShown) {
+                    v->SetHighColor(NavAccentColor());
+                    v->FillRoundRect(selectorSwatch, 5.0f, 5.0f);
+                    v->SetHighColor(rim);
+                    v->StrokeRoundRect(selectorSwatch, 5.0f, 5.0f);
+                }
                 v->SetHighColor(rgb_color{220, 225, 235, 255});
-                text("Use System Colors", 266.0f, 216.0f);
-                text("Use System Colors", 266.0f, 252.0f);
-                text("Selector/Deskbar Follow Current Wallpaper", 62.0f, 160.0f);
-                text("Dock Background Follows Current Wallpaper", 62.0f, 184.0f);
+                text("Use System Colors", 266.0f, rows.drawerBtn + 16.0f);
+                if (fIconThemeShown) {
+                    text("Use System Colors", 266.0f, rows.selBtn + 16.0f);
+                    text("Selector/Deskbar Follow Current Wallpaper", 62.0f, rows.navWp + 12.0f);
+                }
+                text("Dock Background Follows Current Wallpaper", 62.0f, rows.dockWp + 12.0f);
+                text("Drawer Color Follows Current Wallpaper", 62.0f, rows.drawerWp + 12.0f);
                 if (fIconThemeShown) text("Icon Theme:", 70.0f, 26.0f);
                 for (int which = 0; which < kDockIconCount; ++which) {   // the icons, as they are now
                     BBitmap* icon = DockIconBitmap(which, 32);
@@ -4868,6 +4933,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fNavSystemColorsCheckbox->SetTarget(this);
         fNavWallpaperCheckbox->SetTarget(this);
         fDockWallpaperCheckbox->SetTarget(this);
+        fDrawerWallpaperCheckbox->SetTarget(this);
         fDockShelfField->Menu()->SetTargetForItems(this);
         fDrawerSystemColorsCheckbox->SetTarget(this);
         fDrawerTransparencySlider->SetTarget(this);
@@ -5093,6 +5159,8 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
             case MSG_SELECTOR_COLOR_UPDATED:
             case MSG_DRAWER_COLOR_UPDATED: {
+                fDrawerWallpaperCheckbox->SetValue(gDrawerFollowWallpaper ? B_CONTROL_ON : B_CONTROL_OFF);
+                fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors && !gDrawerFollowWallpaper);
                 Invalidate();   // repaint the swatches (the drawer's follows the Selector Color until it is chosen)
                 break;
             }
@@ -5155,9 +5223,25 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 break;
             }
 
+            case 'drwp': {   // the drawer's colour from the wallpaper (not Haiku's own colours then)
+                gDrawerFollowWallpaper = (fDrawerWallpaperCheckbox->Value() == B_CONTROL_ON);
+                if (gDrawerFollowWallpaper) {
+                    gDrawerUseSystemColors = false;
+                    fDrawerSystemColorsCheckbox->SetValue(B_CONTROL_OFF);
+                }
+                fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors && !gDrawerFollowWallpaper);
+                SaveConfiguration();
+                Invalidate();
+                break;
+            }
+
             case MSG_DRAWER_SYSTEM_COLORS_TOGGLED: {
                 gDrawerUseSystemColors = (fDrawerSystemColorsCheckbox->Value() == B_CONTROL_ON);
-                fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors);
+                if (gDrawerUseSystemColors) {
+                    gDrawerFollowWallpaper = false;
+                    fDrawerWallpaperCheckbox->SetValue(B_CONTROL_OFF);
+                }
+                fDrawerColorButton->SetEnabled(!gDrawerUseSystemColors && !gDrawerFollowWallpaper);
                 SaveConfiguration();
                 Invalidate();
                 break;
@@ -9975,7 +10059,7 @@ public:
 static int32 WallpaperColorThread(void*) {
     BString seen;
     for (;; snooze(500000)) {
-        const bool selector = gNavFollowWallpaper || TaskbarThemeHas(kThemeSelectorPlain);
+        const bool selector = gNavFollowWallpaper || gDrawerFollowWallpaper || TaskbarThemeHas(kThemeSelectorPlain);
         const bool panel = gDockFollowWallpaper || TaskbarThemeHas(kThemeBarPlain);
         if (!selector && !panel) {
             seen = "";
@@ -17689,6 +17773,7 @@ void SaveConfiguration() {
                     (static_cast<int32>(gWallpaperAccent.green) << 8) | static_cast<int32>(gWallpaperAccent.blue));
             settingsMsg.AddBool("drawer_use_system_colors", gDrawerUseSystemColors);
             settingsMsg.AddBool("drawer_color_auto", gDrawerColorAuto);
+            settingsMsg.AddBool("drawer_follow_wallpaper", gDrawerFollowWallpaper);
             settingsMsg.AddInt32("drawer_color", (static_cast<int32>(gDrawerColor.red) << 16) |
                 (static_cast<int32>(gDrawerColor.green) << 8) | static_cast<int32>(gDrawerColor.blue));
             settingsMsg.AddInt32("drawer_transparency", gDrawerTransparency);
@@ -17796,6 +17881,8 @@ void LoadConfiguration() {
                 }
                 if (settingsMsg.FindBool("drawer_use_system_colors", &valBool) == B_OK) gDrawerUseSystemColors = valBool;
                 if (settingsMsg.FindBool("drawer_color_auto", &valBool) == B_OK) gDrawerColorAuto = valBool;
+                if (settingsMsg.FindBool("drawer_follow_wallpaper", &valBool) == B_OK) gDrawerFollowWallpaper = valBool;
+                else gDrawerFollowWallpaper = gDrawerColorAuto && !gDrawerUseSystemColors;   // (settings from before: keep a colour chosen)
                 if (settingsMsg.FindInt32("drawer_color", &valInt32) == B_OK) {
                     gDrawerColor = rgb_color{static_cast<uint8>((valInt32 >> 16) & 0xFF),
                         static_cast<uint8>((valInt32 >> 8) & 0xFF), static_cast<uint8>(valInt32 & 0xFF), 255};
