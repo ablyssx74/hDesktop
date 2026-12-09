@@ -10952,7 +10952,9 @@ public:
         for (const auto& e : gApps->Entries()) {
             if (!e->show || seen.count(e->id)) continue;
             seen.insert(e->id);
-            fItems.push_back(Item{e->id, e->name, e->iconName});
+            // (the picture chosen for the program with "Choose Icon...", else its own)
+            const auto chosen = gSettings.customIcons.find(e->id);
+            fItems.push_back(Item{e->id, e->name, chosen != gSettings.customIcons.end() ? chosen->second : e->iconName});
         }
         std::sort(fItems.begin(), fItems.end(), [](const Item& a, const Item& b) {
             return g_utf8_collate(a.name.c_str(), b.name.c_str()) < 0;
