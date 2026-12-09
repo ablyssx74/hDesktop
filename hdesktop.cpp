@@ -6456,10 +6456,34 @@ public:
 	    item->icon = new BBitmap(BRect(0, 0, 47, 47), B_RGBA32);
 	    bool iconLoaded = false;
 
+	    // 0. The icon the user gave this app in the dock ("Edit Icon"), found by the program's signature or its path
+	    // (the keys the dock keeps it under)
+	    {
+	        std::vector<std::string> keys;
+	        BFile program(&entry, B_READ_ONLY);
+	        char signature[B_MIME_TYPE_LENGTH];
+	        if (program.InitCheck() == B_OK && BAppFileInfo(&program).GetSignature(signature) == B_OK && signature[0] != '\0')
+	            keys.push_back(std::string("sig:") + signature);
+	        BEntry resolved(&item->ref, true);
+	        BPath resolvedPath;
+	        if (resolved.InitCheck() == B_OK && resolved.GetPath(&resolvedPath) == B_OK)
+	            keys.push_back("path:" + StableAppPath(resolvedPath.Path()));
+	        for (const std::string& key : keys) {
+	            const std::vector<uint8> data = AppIconData(key);
+	            if (data.empty()) continue;
+	            BBitmap* chosen = BitmapFromIconData(data, 48);
+	            if (chosen == nullptr) continue;
+	            delete item->icon;
+	            item->icon = chosen;
+	            iconLoaded = true;
+	            break;
+	        }
+	    }
+
 	    // 1. Try to read the native icon from the executable binary itself
 	    BNodeInfo nodeInfo;
 	    BNode node(&entry);
-	    if (nodeInfo.SetTo(&node) == B_OK) {
+	    if (!iconLoaded && nodeInfo.SetTo(&node) == B_OK) {
 	        if (nodeInfo.GetIcon(item->icon, B_LARGE_ICON) == B_OK) {
 	            iconLoaded = true;
 	        }
