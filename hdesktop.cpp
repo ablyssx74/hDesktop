@@ -369,7 +369,8 @@ bool fEffectCloseTornadoEnabled = false;
 bool fEffectCloseBubblesEnabled = false;
 
 void SaveConfiguration();
-float fBaseIconSize = 60.0f;
+float fIconSizeSetting = 60.0f;   // Config > Icon Size
+float fBaseIconSize = 60.0f;      // the size in use: smaller than the setting while the dock would not fit the screen
 // Peak hover magnification of the dock icons/widgets (1.0 = no zoom). 1.8
 // was the fixed value before this became a Config slider.
 float fIconZoom = 2.42f;
@@ -392,6 +393,16 @@ static inline float DockZoomFalloff(float distance) {
         bell *= 1.0f - t * t * (3.0f - 2.0f * t);
     }
     return bell * gDockZoomEngage;
+}
+
+// Shrink to fit: the icon size at which a dock that is `restWidth` wide at rest (with icons of `size`) is inside the screen,
+// with the plate around it and the room the magnification takes when the pointer is on an end icon. Returns `size` when
+// it fits. Not all of the width shrinks with the icons (gaps, the clock), so the caller asks again until it stays.
+static const float kDockFitMinIconSize = 24.0f;
+static float DockFittedIconSize(float size, float restWidth, float screenWidth) {
+    const float need = restWidth + 100.0f + 2.5f * std::max(0.0f, fIconZoom - 1.0f) * size;
+    if (need <= screenWidth || size <= kDockFitMinIconSize) return size;
+    return std::max(kDockFitMinIconSize, size * screenWidth / need);
 }
 float maxDockHeight = 160.0f;
 float fDockAlpha = 0.93f;
@@ -4350,7 +4361,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             new BMessage(MSG_ICON_SIZE_CHANGED), 32, 72);
         fIconSizeSlider->SetHighColor(rgb_color{220, 225, 235, 255});
         fIconSizeSlider->SetLimitLabels("Small", "Large");
-        fIconSizeSlider->SetValue(static_cast<int32>(fBaseIconSize));
+        fIconSizeSlider->SetValue(static_cast<int32>(fIconSizeSetting));
         AddChild(fIconSizeSlider);
         fIconSizeSlider->Show();
 
@@ -5829,7 +5840,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             }
 
             case MSG_ICON_SIZE_CHANGED: {
-                fBaseIconSize = static_cast<float>(fIconSizeSlider->Value());
+                fBaseIconSize = fIconSizeSetting = static_cast<float>(fIconSizeSlider->Value());
                 SaveConfiguration();
                 Invalidate();
                 break;
@@ -10304,7 +10315,7 @@ static BRect FreeScreenArea() {
     } else if (IsXpTheme(gTheme) || IsElevenTheme(gTheme)) {
         area.bottom -= IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight;
     } else if (gKeepMaximizedClear && !autoHideEnabled) {
-        const float taken = std::ceil(15.0f + fBaseIconSize + 20.0f + 4.0f);
+        const float taken = std::ceil(15.0f + fIconSizeSetting + 20.0f + 4.0f);
         if (gDockLocation == kDockLocationTop) area.top += taken;
         else area.bottom -= taken;
     }
@@ -10354,7 +10365,7 @@ static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
     const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
     // the dock at rest, with its margin, and a little room; the QNX theme: its taskbar, and its shelf on the right
     const float taken = neutrino ? kQnxBarHeight + 2.0f
-        : bottomBar ? (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f : 15.0f + fBaseIconSize + 20.0f + 4.0f;
+        : bottomBar ? (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f : 15.0f + fIconSizeSetting + 20.0f + 4.0f;
     const float rightEdge = neutrino ? screen.right - kQnxShelfWidth - 1.0f : screen.right;
     const bool atTop = !neutrino && !bottomBar && gDockLocation == kDockLocationTop;
     const int32 workspace = current_workspace();
@@ -10761,7 +10772,7 @@ public:
     // only with the pointer in the strip of the screen the dock stands in (the popups above the icons are outside it, and a
     // window of this program, such as one of those, is never "another program").
     bool DockCoveredAtPointer() {
-        const float band = DockWindowHeightFor(fBaseIconSize) + 8.0f;
+        const float band = DockWindowHeightFor(fIconSizeSetting) + 8.0f;
         const bool inStrip = (gDockLocation == kDockLocationTop)
             ? (fMouseY <= band) : (fMouseY >= fHeight - band);
         if (!inStrip) {
@@ -12079,7 +12090,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         // =========================================================================
         // FIXED SIZING PIPELINE: Replaced the hardcoded '48.0f' float limits completely
         // with your live fBaseIconSize configuration setting variable!
-        float baseSize = fBaseIconSize;
+        float baseSize = fIconSizeSetting;
         float padding  = 12.0f;
 
         size_t baselineLaunchersCount = fDesktopItems.size() + 1;
@@ -12098,7 +12109,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         float separatorGapPadding = 16.0f;
 
         // FIXED SIZING: The trash bin launcher now scales uniformly alongside your application icons
-        float baseTrashSize       = fBaseIconSize;
+        float baseTrashSize       = fIconSizeSetting;
         float baseVolumeWidth     = 44.0f; // Slider horizontal layout width footprint allocation
 
         // Arrays to store real-time calculations for EVERY component
@@ -12119,6 +12130,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         // from the dock's center. Pass 0 lays everything out at rest (scale 1)
         // and records those centers; pass 1 applies the zoom they imply.
         std::vector<float> restCenters;
+        int fitSteps = 0;
         for (int convergencePass = 0; convergencePass < 2; ++convergencePass) {
             size_t zoomSlot = 0;
             auto ZoomCenterX = [&](float liveCenterX) -> float {
@@ -12382,6 +12394,19 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float leftEdge = (fWidth / 2.0f) - (totalCalculatedWidth / 2.0f);
             totalCalculatedWidth = progressiveX - leftEdge;
 
+            // Too wide for the screen: smaller icons, and measure again.
+            if (convergencePass == 0 && fitSteps < 8) {
+                const float fitted = DockFittedIconSize(baseSize, totalCalculatedWidth, static_cast<float>(fWidth));
+                if (baseSize - fitted > 0.25f) {
+                    ++fitSteps;
+                    baseSize = baseTrashSize = fitted;
+                    totalCalculatedWidth = 0.0f;
+                    restCenters.clear();
+                    convergencePass = -1;
+                    continue;
+                }
+            }
+
             // Pass 0 started at the screen center before the width was known;
             // shift its recorded centers onto the properly centered rest layout.
             if (convergencePass == 0) {
@@ -12390,6 +12415,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 }
             }
         }
+        fBaseIconSize = baseSize;
 
 
 		//@here
@@ -12413,7 +12439,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    // =========================================================================
 	    float layoutSizeRatio = baseSize / 48.0f;
 	    float leftPaddingbuffer = 1.0f;
-	    float internalSidePadding = fBaseIconSize * layoutSizeRatio;
+	    float internalSidePadding = std::max(20.0f, fBaseIconSize * layoutSizeRatio);
 
 	    float clippingCompensation = 0.0f;
 	    if (layoutSizeRatio > 1.0f) {
@@ -12517,7 +12543,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 		                    args->popupCenterY = iconCenterY;
 
 		                    // Match the baseline dynamic scaling formula used by the window sizing logic
-		                    args->currentDockH = static_cast<float>(std::ceil(fBaseIconSize * 3.5f));
+		                    args->currentDockH = static_cast<float>(std::ceil(fIconSizeSetting * 3.5f));
 
 		                    if (be_app && be_app->Lock()) {
 		                        BWindow* mainNativeWin = DockNativeWindowHandle();
@@ -12794,7 +12820,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 				        args->popupCenterY = iconCenterY;
 
 				        // SMART MATCH: Mirror the exact dynamic layout sizing math
-				        args->currentDockH = static_cast<float>(std::ceil(fBaseIconSize * 3.5f));
+				        args->currentDockH = static_cast<float>(std::ceil(fIconSizeSetting * 3.5f));
 
 				        // SMART NAVIGATION: Query native Haiku window coordinates like preferences popup
 				        if (be_app && be_app->Lock()) {
@@ -13089,7 +13115,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	            args->popupCenterY = (trashBounds.top + trashBounds.bottom) / 2.0f;
 
 	            // SMART MATCH: Pass the live unified dynamic scaling height parameter down
-	            args->currentDockH = static_cast<float>(std::ceil(fBaseIconSize * 3.5f));
+	            args->currentDockH = static_cast<float>(std::ceil(fIconSizeSetting * 3.5f));
 
 	            // SMART NAVIGATION: Lock native Haiku app frames rather than querying raw SDL views
 	            if (be_app && be_app->Lock()) {
@@ -13422,7 +13448,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                args->winY = 0;
 	                args->mouseX = static_cast<int32>(x);
 	                args->mouseY = static_cast<int32>(y);
-	                args->currentDockH = static_cast<float>(std::ceil(fBaseIconSize * 3.5f));
+	                args->currentDockH = static_cast<float>(std::ceil(fIconSizeSetting * 3.5f));
 
 	                if (be_app && be_app->Lock()) {
 	                    BWindow* mainNativeWin = DockNativeWindowHandle();
@@ -13722,9 +13748,9 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 
 		// Keep exploding shards from flying above the actual SDL window's visible bounds
-		float fExplosionWindowTopBoundary = fHeight - DockWindowHeightFor(fBaseIconSize);
+		float fExplosionWindowTopBoundary = fHeight - DockWindowHeightFor(fIconSizeSetting);
 		float fExplosionMinY = fExplosionWindowTopBoundary + 8.0f; // small safety margin (bottom-anchored dock)
-		float fExplosionWindowBottomBoundary = DockWindowHeightFor(fBaseIconSize);
+		float fExplosionWindowBottomBoundary = DockWindowHeightFor(fIconSizeSetting);
 		float fExplosionMaxY = fExplosionWindowBottomBoundary - 8.0f; // small safety margin (top-anchored dock)
 
         // =========================================================================
@@ -13755,7 +13781,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         // =========================================================================
         // FIXED SIZING PIPELINE: Replaced the hardcoded '48.0f' float limits completely
         // with your live fBaseIconSize configuration setting variable!
-        float baseSize = fBaseIconSize;
+        float baseSize = fIconSizeSetting;
         float padding  = 12.0f;
 
         size_t baselineLaunchersCount = fDesktopItems.size() + 1;
@@ -13774,7 +13800,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         float separatorGapPadding = 16.0f;
 
         // FIXED SIZING: The trash bin launcher now scales uniformly alongside your application icons
-        float baseTrashSize       = fBaseIconSize;
+        float baseTrashSize       = fIconSizeSetting;
         float baseVolumeWidth     = 44.0f; // Slider horizontal layout width footprint allocation
 
         // Arrays to store real-time calculations for EVERY component
@@ -13795,6 +13821,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         // from the dock's center. Pass 0 lays everything out at rest (scale 1)
         // and records those centers; pass 1 applies the zoom they imply.
         std::vector<float> restCenters;
+        int fitSteps = 0;
         for (int convergencePass = 0; convergencePass < 2; ++convergencePass) {
             size_t zoomSlot = 0;
             auto ZoomCenterX = [&](float liveCenterX) -> float {
@@ -14058,6 +14085,19 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
             float leftEdge = (fWidth / 2.0f) - (totalCalculatedWidth / 2.0f);
             totalCalculatedWidth = progressiveX - leftEdge;
 
+            // Too wide for the screen: smaller icons, and measure again.
+            if (convergencePass == 0 && fitSteps < 8) {
+                const float fitted = DockFittedIconSize(baseSize, totalCalculatedWidth, static_cast<float>(fWidth));
+                if (baseSize - fitted > 0.25f) {
+                    ++fitSteps;
+                    baseSize = baseTrashSize = fitted;
+                    totalCalculatedWidth = 0.0f;
+                    restCenters.clear();
+                    convergencePass = -1;
+                    continue;
+                }
+            }
+
             // Pass 0 started at the screen center before the width was known;
             // shift its recorded centers onto the properly centered rest layout.
             if (convergencePass == 0) {
@@ -14066,6 +14106,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 }
             }
         }
+        fBaseIconSize = baseSize;
 
 
 
@@ -14092,7 +14133,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         HaikuRect dockPlate;
         // ----------------------------------------------
         // SMART SIZING: Side padding changes dynamically with the icon size scale factor!
-        float internalSidePadding = fBaseIconSize * layoutSizeRatio;
+        float internalSidePadding = std::max(20.0f, fBaseIconSize * layoutSizeRatio);
 
         // SMART SCALED BUFFER: Calculates a safety buffer if layout drift occurs at high scales
         float clippingCompensation = 0.0f;
@@ -17655,7 +17696,7 @@ void SaveConfiguration() {
             settingsMsg.AddBool("eyeballs_over_deskbar", gEyeballsOverOther);
             settingsMsg.AddInt32("dock_location", gDockLocation);
 
-			settingsMsg.AddFloat(kSettingsIconSizeKey, fBaseIconSize);
+			settingsMsg.AddFloat(kSettingsIconSizeKey, fIconSizeSetting);
             settingsMsg.AddFloat(kSettingsIconZoomKey, fIconZoom);
             settingsMsg.AddInt32("tray_icon_percent", gTrayIconPercent);
             settingsMsg.AddFloat(kSettingsAlphaKey, fDockAlpha);
@@ -17776,7 +17817,7 @@ void LoadConfiguration() {
                     gDockLocation = (valInt32 == kDockLocationTop) ? kDockLocationTop : kDockLocationBottom;
                 }
 
-                if (settingsMsg.FindFloat(kSettingsIconSizeKey, &valFloat) == B_OK) fBaseIconSize = valFloat;
+                if (settingsMsg.FindFloat(kSettingsIconSizeKey, &valFloat) == B_OK) fBaseIconSize = fIconSizeSetting = valFloat;
                 if (settingsMsg.FindInt32("tray_icon_percent", &valInt32) == B_OK)
                     gTrayIconPercent = std::max(kTrayIconPercentMin, std::min(kTrayIconPercentMax, valInt32));
                 if (settingsMsg.FindFloat(kSettingsIconZoomKey, &valFloat) == B_OK) {
@@ -18656,7 +18697,7 @@ int main(int argc, char* argv[]) {
                 ? static_cast<float>(dockPanelH - localMouseY) - currentY + verticalTopPadding
                 : static_cast<float>(localMouseY) - currentY + verticalTopPadding;
             const float margin = std::min(90.0f, std::max(36.0f,
-                static_cast<float>(dockPanelH + verticalTopPadding) - (10.0f + fBaseIconSize * fIconZoom)));
+                static_cast<float>(dockPanelH + verticalTopPadding) - (10.0f + fIconSizeSetting * fIconZoom)));
             const float t = std::min(1.0f, std::max(0.0f, depth / margin));
             zoomWanted = t * t * (3.0f - 2.0f * t);
         }
@@ -18809,8 +18850,8 @@ int main(int argc, char* argv[]) {
             // =========================================================================
             // DYNAMIC HARDWARE WINDOW RESIZING ENGINE
             // =========================================================================
-            // FIX: Access the global fBaseIconSize variable directly
-            float liveIconSize = fBaseIconSize;
+            // (the window's size follows the chosen icon size, so it stays as it is while the icons are made to fit)
+            float liveIconSize = fIconSizeSetting;
             if (liveIconSize <= 0.0f) liveIconSize = 48.0f; // Fail-safe default
 
             // Apply your dynamic scaling height equation

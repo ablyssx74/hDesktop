@@ -8624,8 +8624,8 @@ private:
     // near; from this side the pointer is already close to the icons where the area begins, so the zoom follows it in.
     float ZoomDepth() const {
         const float fromEdge = (gSettings.dockLocation == kDockLocationTop) ? fLayoutMouseY : fHeight - fLayoutMouseY;
-        const float start = gSettings.baseIconSize + 45.0f;            // just inside the area of the resting dock
-        const float full = 25.0f + gSettings.baseIconSize / 2.0f;      // the middle of a resting icon
+        const float start = fIconSize + 45.0f;            // just inside the area of the resting dock
+        const float full = 25.0f + fIconSize / 2.0f;      // the middle of a resting icon
         const float t = std::min(1.0f, std::max(0.0f, (start - fromEdge) / (start - full)));
         return t * t * (3.0f - 2.0f * t);
     }
@@ -8655,15 +8655,36 @@ private:
         return (gSettings.dockLocation == kDockLocationTop) ? insetFromEdge : (fHeight - insetFromEdge);
     }
 
-    float TrayIconBase() const { return 18.0f * (gSettings.baseIconSize / 48.0f); }
+    // Shrink to fit. fIconSize is the size in use: the chosen one, or smaller while the dock would not fit the screen with
+    // the plate around it and the room the magnification takes when the pointer is on an end icon. Not all of the width
+    // shrinks with the icons (gaps, separators), so the size is worked out again until it stays.
+    static constexpr float kDockFitMinIconSize = 24.0f;
+    float fIconSize = 48.0f;
+    float fRestWidth = 0.0f;
+
+    DockLayout ComputeLayout() {
+        fIconSize = gSettings.baseIconSize;
+        DockLayout L = ComputeLayoutAtSize();
+        for (int step = 0; step < 8 && fIconSize > kDockFitMinIconSize; ++step) {
+            const float need = fRestWidth + 56.0f + 2.5f * std::max(0.0f, gSettings.iconZoom - 1.0f) * fIconSize;
+            if (need <= fWidth) break;
+            const float fitted = std::max(kDockFitMinIconSize, fIconSize * fWidth / need);
+            if (fIconSize - fitted <= 0.25f) break;
+            fIconSize = fitted;
+            L = ComputeLayoutAtSize();
+        }
+        return L;
+    }
+
+    float TrayIconBase() const { return 18.0f * (fIconSize / 48.0f); }
     float ClockBaseWidth() const {
-        return fClockTexture.id ? static_cast<float>(fClockTexture.logicalW) * 0.42f * (gSettings.baseIconSize / 48.0f) : 0.0f;
+        return fClockTexture.id ? static_cast<float>(fClockTexture.logicalW) * 0.42f * (fIconSize / 48.0f) : 0.0f;
     }
     bool ShowWorkspaces() const { return gSettings.workspaceSwitcher && gWorkspaces.Available(); }
 
-    DockLayout ComputeLayout() {
+    DockLayout ComputeLayoutAtSize() {
         DockLayout L;
-        const float baseSize = gSettings.baseIconSize;
+        const float baseSize = fIconSize;
         const float padding = 12.0f;
         const float clockSectionPadding = 24.0f;
         const float separatorGapPadding = 16.0f;
@@ -8770,6 +8791,7 @@ private:
             // Pass 0 started at the screen center before the width was known;
             // shift its recorded centers onto the properly centered rest layout.
             if (pass == 0) {
+                fRestWidth = total;
                 for (float& c : restCenters) c -= total / 2.0f;
             }
         }
@@ -8918,7 +8940,7 @@ private:
 
     bool HorizontalShelf() const { return gSettings.dockShelf == 1 && gSettings.dockLocation != kDockLocationTop; }
     // the shelf's far and near edges: the icons stand a little behind the near one
-    float ShelfBack(const HRect& plate) const { return plate.bottom - 10.0f - gSettings.baseIconSize * 0.26f; }
+    float ShelfBack(const HRect& plate) const { return plate.bottom - 10.0f - fIconSize * 0.26f; }
     float ShelfFront(const HRect& plate) const { return plate.bottom + 2.0f; }
 
     // Where a point of the dock is on the screen, as a place in the wallpaper's picture.
@@ -8966,7 +8988,7 @@ private:
         // round it came out a pixel higher in the corners than along the edge)
         auto onPixel = [](float v) { return std::floor(v) + 0.5f; };
         const float back = onPixel(ShelfBack(plate)), front = onPixel(ShelfFront(plate));
-        const float slant = gSettings.baseIconSize * 0.45f;
+        const float slant = fIconSize * 0.45f;
         const float frontLeft = onPixel(plate.left - slant * 0.35f), frontRight = onPixel(plate.right + slant * 0.35f);
         const float alpha = std::max(gSettings.dockAlpha, 0.30f);
         const bool pictured = DockWallpaper::Panel() && fBackdropTexture != 0;
@@ -9076,7 +9098,7 @@ private:
         }
         // The mirror images lie on the shelf only: they fade out towards its front edge, and stop at its slanted ends (a
         // zoomed icon, the Trash most of all, stands wider and lower there than the shelf reaches).
-        const float back = ShelfBack(plate), front = ShelfFront(plate), slant = gSettings.baseIconSize * 0.45f;
+        const float back = ShelfBack(plate), front = ShelfFront(plate), slant = fIconSize * 0.45f;
         const float frontLeft = plate.left - slant * 0.35f, frontRight = plate.right + slant * 0.35f;
         auto part = [](float v) { return std::max(0.0f, std::min(1.0f, v)); };
         for (int row = 0; row < outRows; ++row) {
@@ -9443,7 +9465,7 @@ private:
         fLayout = ComputeLayout();
         const DockLayout& L = fLayout;
         const bool top = gSettings.dockLocation == kDockLocationTop;
-        const float ratio = gSettings.baseIconSize / 48.0f;
+        const float ratio = fIconSize / 48.0f;
 
         glPushMatrix();
         glTranslatef(0.0f, DirectionalOffset(), 0.0f);
@@ -9619,7 +9641,7 @@ private:
 
     void DrawTray(const DockSlot& s, std::string* label, HRect* labelIcon) {
         auto items = gTray.VisibleItems();
-        float ratio = gSettings.baseIconSize / 48.0f;
+        float ratio = fIconSize / 48.0f;
         float icon = TrayIconBase() * s.scale;
         float spacing = 6.0f * ratio * s.scale;
         float x = s.bounds.left;
@@ -9653,7 +9675,7 @@ private:
             strftime(month, sizeof(month), "%b", ti);
             char date[64];
             snprintf(date, sizeof(date), "%s %d%s %d", month, day, suffix, ti->tm_year + 1900);
-            float ratio = gSettings.baseIconSize / 48.0f;
+            float ratio = fIconSize / 48.0f;
             float cx = (b.left + b.right) / 2.0f;
             if (top) DrawCapsule(date, cx, b.bottom + 16.0f * ratio, false);
             else DrawCapsule(date, cx, b.top - 16.0f * ratio, true);
@@ -10197,7 +10219,7 @@ private:
                         int cols, rows, count;
                         WorkspaceGrid(cols, rows, count);
                         for (int ws = 0; ws < count; ++ws) {
-                            if (WorkspaceTile(s.bounds, ws, gSettings.baseIconSize / 48.0f).Contains(lx, ly)) {
+                            if (WorkspaceTile(s.bounds, ws, fIconSize / 48.0f).Contains(lx, ly)) {
                                 gWorkspaces.Activate(ws);
                                 break;
                             }
