@@ -1921,7 +1921,19 @@ static std::vector<std::string> DeskbarAddonImages(team_id team) {
     while (get_next_image_info(team, &cookie, &info) == B_OK) {
         if (info.type != B_ADD_ON_IMAGE) continue;
         std::string path(info.name);
-        if (path.find("/add-ons/") == std::string::npos) images.push_back(path);
+        // (not the system's own kinds of add-on: the control look, the decorators and so on. A program's own add-on is in a folder
+        // of its name, like hrecord's /boot/system/add-ons/hrecord/hrecord_tray, which holds the icon its tray item draws.)
+        const size_t at = path.find("/add-ons/");
+        bool systemKind = false;
+        if (at != std::string::npos) {
+            const std::string kind = path.substr(at + 9, path.find('/', at + 9) == std::string::npos ? std::string::npos
+                : path.find('/', at + 9) - (at + 9));
+            for (const char* known : { "control_look", "decorators", "Translators", "media", "input_server", "kernel", "accelerants",
+                    "opengl", "Tracker", "Screen Savers", "Print", "mail_daemon", "disk_systems", "bluetooth", "x86", "locale",
+                    "bus_managers", "drivers", "network", "mail" })
+                if (kind == known) { systemKind = true; break; }
+        }
+        if (!systemKind) images.push_back(path);
     }
     return images;
 }
