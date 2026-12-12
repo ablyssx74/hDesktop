@@ -855,7 +855,7 @@ protected:
         }
         if (system_time() - gElevenStartClosed < 250000) return;
         CloseMenu();
-        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect screen = PrimaryFrame();
         const BRect bar = Window()->Frame();
         const float height = std::min(kElevenMenuHeight, bar.top - screen.top - 20);
         const float left = std::floor((screen.left + screen.right - kElevenMenuWidth) / 2);

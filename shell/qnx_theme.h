@@ -1137,7 +1137,7 @@ private:
             && ShellWidgets::Host(this, fWorldView, NativeWorldView() ? fWorldPlace : BRect(), true)) fPatched = 0;
         if (fWorldView != nullptr && system_time() - fPatched > 200000) {
             fPatched = system_time();
-            const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+            const BRect screen = PrimaryFrame();
             const BRect bar(screen.left, screen.bottom - kBarHeight + 1, screen.right, screen.bottom);
             ReadWorkspaceContents(Window()->Frame(), bar);
             ApplyWorkspacePatches(fWorldView, fWorldView->Bounds());
@@ -1340,7 +1340,7 @@ public:
         BRect parent = level == 0 ? Window()->Frame() : fSubs[level - 1].window->Frame();
         float top = parent.top + 0.0f;
         if (panel->LockLooper()) { top += panel->TopOf(entry) - 3.0f; panel->UnlockLooper(); }
-        const BRect screenFrame = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect screenFrame = PrimaryFrame();
         const float width = WidthOf(entries);
         const float height = std::min(HeightOf(entries), screenFrame.Height() - kBarHeight - 8);
         float left = parent.right - 2;
@@ -1464,7 +1464,7 @@ static void CloseMenu() {
 static void OpenMenu(const std::vector<MenuEntry>& entries, float x, float bottom, const BMessenger& target, IconStore* icons,
     float most = 100000.0f) {
     CloseMenu();
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const float width = MenuPanel::WidthOf(entries), height = std::min(MenuPanel::HeightOf(entries), most);
     x = std::max(screen.left, std::min(x, screen.right - width));
     const BRect frame(x, bottom - height, x + width - 1, bottom - 1);
@@ -1905,7 +1905,7 @@ protected:
         float wide = 150.0f;
         for (const TitleRow& row : rows) wide = std::max(wide, std::ceil(font.StringWidth(row.title.c_str())) + 46);
         wide = std::min(wide, 360.0f);
-        const BRect display = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect display = PrimaryFrame();
         const BRect bar = Window()->Frame();
         const float high = std::min(rows.size() * kTitleRow + 6, bar.top - display.top - 8);
         float left = std::floor(ConvertToScreen(BPoint((button.left + button.right) / 2, 0)).x - wide / 2);
@@ -2055,7 +2055,7 @@ static bool gEdgeWindowsMayQuit = false;
 // the Desktop (a feel of 1024 and up) do not count, nor does anything of this program or of the Deskbar (its window is an
 // ordinary one and may lie in front, hidden in its corner or not).
 static bool FullScreenWindowInFront() {
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const int32 workspace = current_workspace();
     int32* tokens = nullptr;
     int32 count = 0;
@@ -2202,7 +2202,7 @@ static void QnxThemeStart() {
         qnx::kSelect = { 148, 212, 236, 255 };
     }
     qnx::kBarHeight = xp ? kXpBarHeight : eleven ? kElevenBarHeight : ocean ? kOceanBarHeight : kQnxBarHeight;
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const BRect bar(screen.left, screen.bottom - qnx::kBarHeight + 1, screen.right, screen.bottom);
     if (IsQnxTheme(gTheme)) {
         const BRect shelf(screen.right - qnx::kShelfWidth + 1, screen.top, screen.right, screen.bottom - qnx::kBarHeight);

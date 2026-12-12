@@ -646,6 +646,7 @@ struct BackdropSample {
     bigtime_t asked = 0;      // the last time the answer was asked for: a gap means the dock was hidden or idle
 };
 
+#include "shell/primary_monitor.h"
 #include "shell/shell_wallpaper.h"
 
 struct BrowserFileItem {
@@ -1428,7 +1429,7 @@ public:
 
         // where is the top left corner, kept on the screen
         BScreen screen(B_MAIN_SCREEN_ID);
-        BRect sf = screen.Frame();
+        BRect sf = PrimaryFrame();
         float x = std::min(where.x, sf.right - w - 4.0f);
         float top = std::min(upward ? where.y - h : where.y, sf.bottom - h - 4.0f);   // upward: where.y is the bottom edge
         MoveTo(std::max(x, sf.left + 4.0f), std::max(top, sf.top + 4.0f));
@@ -2298,7 +2299,7 @@ static void ShowTrayTip(const std::string& text, BRect item) {
     const float width = ceilf(widest + 2.0f * TrayTipView::kPadX);
     const float height = ceilf(lines.size() * lineHeight + 2.0f * TrayTipView::kPadY);
 
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     float x = floorf((item.left + item.right) / 2.0f - width / 2.0f);
     x = std::max(screen.left + 4.0f, std::min(x, screen.right - width - 4.0f));
     float y = gDockLocation == kDockLocationTop ? item.bottom + 8.0f : item.top - height - 8.0f;
@@ -3074,7 +3075,7 @@ private:
 // One such window at a time.
 static void ShowEditIconWindow(const EditIconApp& app) {
     if (gEditIconWindow.IsValid()) gEditIconWindow.SendMessage(B_QUIT_REQUESTED);
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const float width = 320.0f, height = 160.0f;
     const float left = std::floor(screen.left + (screen.Width() - width) / 2.0f);
     const float top = std::floor(screen.top + (screen.Height() - height) / 2.0f);
@@ -3601,24 +3602,7 @@ private:
         return new BAlert("hDesktop", text, first, second, nullptr, B_WIDTH_AS_USUAL, B_INFO_ALERT);
     }
 
-    // Starts hDesktop anew: the new one waits for this one to be gone.
-    bool RestartHDesktop() {
-        image_info info;
-        int32 cookie = 0;
-        while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
-            if (info.type != B_APP_IMAGE) continue;
-            thread_info self;
-            if (get_thread_info(find_thread(nullptr), &self) != B_OK) return false;
-            char team[16];
-            snprintf(team, sizeof(team), "%d", static_cast<int>(self.team));
-            const char* arguments[] = { info.name, "--after", team, gDebugEnabled ? "--debug" : nullptr, nullptr };
-            const thread_id next = load_image(gDebugEnabled ? 4 : 3, arguments, const_cast<const char**>(environ));
-            if (next < 0 || resume_thread(next) != B_OK) return false;
-            be_app->PostMessage(B_QUIT_REQUESTED);
-            return true;
-        }
-        return false;
-    }
+    bool RestartHDesktop() { return RestartHDesktopProgram(); }
     BMenuField* fMediaField = nullptr;
     BMenuField* fThemeStyleField[2] = { nullptr, nullptr };   // the theme's CPU indicator and workspace switcher: whose
     BMenuField* fWorldViewField = nullptr;                     // the QNX themes' World View: whose
@@ -7250,7 +7234,7 @@ public:
           fLeftTime(0) {
 
         BScreen activeScreen(this);
-        BRect screenFrame = activeScreen.Frame();
+        BRect screenFrame = PrimaryFrame();
 
         float horizontalMarginGap = 40.0f;
         float targetPanelWidth = screenFrame.Width() - (horizontalMarginGap * 2.0f);
@@ -7259,7 +7243,7 @@ public:
         // Leave room for the dock on whichever edge it's pinned to: a small
         // 30px gap on the free edge, a larger 170px gap on the dock's edge.
         float topY = (gDockLocation == kDockLocationTop) ? 170.0f : 30.0f;
-        MoveTo(horizontalMarginGap, topY);
+        MoveTo(screenFrame.left + horizontalMarginGap, topY);
         ResizeTo(targetPanelWidth, targetPanelHeight);
 
         if (NavUI::SnakeLookPreference()) {
@@ -8039,9 +8023,10 @@ public:
         BScreen screen(this);
         BRect screenFrame = screen.Frame();
 
+        const BRect place = PrimaryFrame();
         float targetX = anchorScreenPoint.x - (panelW / 2.0f);
-        if (targetX < 10.0f) targetX = 10.0f;
-        if (targetX + panelW > screenFrame.right - 10.0f) targetX = screenFrame.right - 10.0f - panelW;
+        if (targetX < place.left + 10.0f) targetX = place.left + 10.0f;
+        if (targetX + panelW > place.right - 10.0f) targetX = place.right - 10.0f - panelW;
 
         // Bottom dock: open upward above the icon. Top dock: open downward below it.
         float targetY;
@@ -8051,7 +8036,7 @@ public:
             targetY = anchorIconRect.top - panelH - 20.0f;
         }
         if (targetY < 10.0f) targetY = 10.0f;
-        if (targetY + panelH > screenFrame.bottom - 10.0f) targetY = screenFrame.bottom - 10.0f - panelH;
+        if (targetY + panelH > place.bottom - 10.0f) targetY = place.bottom - 10.0f - panelH;
 
         MoveTo(targetX, targetY);
         ResizeTo(panelW, panelH);
@@ -8663,9 +8648,10 @@ public:
         BScreen screen(this);
         BRect screenFrame = screen.Frame();
 
+        const BRect place = PrimaryFrame();
         float targetX = fAnchorScreenPoint.x - (panelW / 2.0f);
-        if (targetX < 10.0f) targetX = 10.0f;
-        if (targetX + panelW > screenFrame.right - 10.0f) targetX = screenFrame.right - 10.0f - panelW;
+        if (targetX < place.left + 10.0f) targetX = place.left + 10.0f;
+        if (targetX + panelW > place.right - 10.0f) targetX = place.right - 10.0f - panelW;
 
         // Bottom dock: open upward above the icon. Top dock: open downward below it.
         // Clear of the icon at its full hover size: it may still be growing now, and this popup's corners show the
@@ -8679,7 +8665,7 @@ public:
             targetY = std::min(fAnchorIconRect.top, iconCenter - peakHalf) - panelH - 12.0f - fStackOffset;
         }
         if (targetY < 10.0f) targetY = 10.0f;
-        if (targetY + panelH > screenFrame.bottom - 10.0f) targetY = screenFrame.bottom - 10.0f - panelH;
+        if (targetY + panelH > place.bottom - 10.0f) targetY = place.bottom - 10.0f - panelH;
 
         // (not when it is already there: a move or a resize makes app_server draw the window again)
         const BRect now = Frame();
@@ -10006,9 +9992,10 @@ public:
         float panelWidth  = gridCols * cellW + gap * (gridCols + 1);
         float panelHeight = gridRows * cellH + gap * (gridRows + 1);
 
+        const BRect place = PrimaryFrame();
         float targetX = anchorScreenPoint.x - (panelWidth / 2.0f);
-        if (targetX < 10.0f) targetX = 10.0f;
-        if (targetX + panelWidth > screenFrame.right - 10.0f) targetX = screenFrame.right - 10.0f - panelWidth;
+        if (targetX < place.left + 10.0f) targetX = place.left + 10.0f;
+        if (targetX + panelWidth > place.right - 10.0f) targetX = place.right - 10.0f - panelWidth;
 
         // Bottom dock: open upward above the widget. Top dock: open downward below it.
         float targetY;
@@ -10018,7 +10005,7 @@ public:
             targetY = anchorScreenPoint.y - panelHeight - 20.0f;
         }
         if (targetY < 10.0f) targetY = 10.0f;
-        if (targetY + panelHeight > screenFrame.bottom - 10.0f) targetY = screenFrame.bottom - 10.0f - panelHeight;
+        if (targetY + panelHeight > place.bottom - 10.0f) targetY = place.bottom - 10.0f - panelHeight;
 
         MoveTo(targetX, targetY);
         ResizeTo(panelWidth, panelHeight);
@@ -10425,7 +10412,7 @@ static int32 ClearWindowThread(void* data) {
 // The part of the screen hDesktop's own bars leave free for a maximized window: all of it, but for a theme's taskbar (and
 // the QNX themes' shelf), or the dock while maximized windows are to stop at it.
 static BRect FreeScreenArea() {
-    BRect area = BScreen(B_MAIN_SCREEN_ID).Frame();
+    BRect area = PrimaryFrame();
     if (IsQnxTheme(gTheme)) {
         area.bottom -= kQnxBarHeight;
         area.right -= kQnxShelfWidth;
@@ -10483,7 +10470,7 @@ static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
     // the dock at rest, with its margin, and a little room; the QNX theme: its taskbar, and its shelf on the right
     const float taken = neutrino ? kQnxBarHeight + 2.0f
         : bottomBar ? (IsXpTheme(gTheme) ? kXpBarHeight : kElevenBarHeight) + 2.0f : 15.0f + fIconSizeSetting + 20.0f + 4.0f;
-    const float rightEdge = neutrino ? screen.right - kQnxShelfWidth - 1.0f : screen.right;
+    const float rightEdge = neutrino ? PrimaryFrame().right - kQnxShelfWidth - 1.0f : screen.right;
     const bool atTop = !neutrino && !bottomBar && gDockLocation == kDockLocationTop;
     const int32 workspace = current_workspace();
     int32* tokens = nullptr;
@@ -10494,7 +10481,8 @@ static void KeepMaximizedWindowsClear(uint32 mouseButtons) {
         client_window_info* info = get_window_info(tokens[i]);
         if (info == nullptr) continue;
         if (info->team != own && info->feel == B_NORMAL_WINDOW_FEEL && !info->is_mini && info->show_hide_level <= 0
-            && (info->flags & (B_NOT_RESIZABLE | B_NOT_V_RESIZABLE)) == 0) {
+            && (info->flags & (B_NOT_RESIZABLE | B_NOT_V_RESIZABLE)) == 0
+            && info->window_right >= PrimaryFrame().left && info->window_left <= PrimaryFrame().right) {
             const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
             ClearedWindow& window = known[tokens[i]];
             const bool moved = frame != window.seen;
@@ -10710,7 +10698,7 @@ static void OpenSettingsWindow() {
         open->Unlock();
         return;
     }
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const float width = 560.0f, height = ConfigWindowHeight();
     const float left = screen.left + (screen.Width() - width) / 2.0f, top = screen.top + (screen.Height() - height) / 2.0f;
     BWindow* window = new BWindow(BRect(left, top, left + width, top + height), "hDesktop settings", B_TITLED_WINDOW,
@@ -10900,7 +10888,7 @@ public:
         if (now - fDockCoverCheckUs < 100000)
             return fDockCovered;
         fDockCoverCheckUs = now;
-        fDockCovered = OtherProgramWindowInFrontAt(BPoint((float)fMouseX, (float)fMouseY));
+        fDockCovered = OtherProgramWindowInFrontAt(BPoint((float)fMouseX + PrimaryLeft(), (float)fMouseY));
         return fDockCovered;
     }
 
@@ -10909,7 +10897,8 @@ public:
     // the wipe is a tenth of the width and that of the circle 6%.
     void DrawWallpaperTransition(float linear) {
         const float eased = linear * linear * (3.0f - 2.0f * linear);
-        const float W = static_cast<float>(fWidth), H = static_cast<float>(fHeight);
+        const float W = WholeScreenWidth(), H = static_cast<float>(fHeight);
+        const GLint dockLeft = static_cast<GLint>(PrimaryLeft());
         int32 effect = fWallpaperEffect;
         if (effect == 3 && !fHasStencil)
             effect = 0;   // (no stencil buffer: a fade instead of the circle)
@@ -10920,7 +10909,7 @@ public:
             const float edge = eased * (W + feather);
             glEnable(GL_SCISSOR_TEST);
             if (edge - feather > 0.0f) {
-                glScissor(0, 0, static_cast<GLsizei>(edge - feather), 4096);
+                glScissor(-dockLeft, 0, static_cast<GLsizei>(edge - feather), 4096);
                 DrawWallpaperLayer(fWallpaperTexture, fWallpaperMode, fWallpaperOffset, 1.0f);
             }
             const int bands = 24;
@@ -10930,7 +10919,7 @@ public:
                 if (x0 + bandWidth <= 0.0f || x0 >= W)
                     continue;
                 const float left = x0 < 0.0f ? 0.0f : x0;
-                glScissor(static_cast<GLint>(left), 0, static_cast<GLsizei>(x0 + bandWidth - left) + 1, 4096);
+                glScissor(static_cast<GLint>(left) - dockLeft, 0, static_cast<GLsizei>(x0 + bandWidth - left) + 1, 4096);
                 DrawWallpaperLayer(fWallpaperTexture, fWallpaperMode, fWallpaperOffset, 1.0f - (k + 0.5f) / bands);
             }
             glDisable(GL_SCISSOR_TEST);
@@ -10989,7 +10978,7 @@ public:
     if (tex.id != 0) {
         float texW    = static_cast<float>(tex.width);
         float texH    = static_cast<float>(tex.height);
-        float screenW = static_cast<float>(fWidth);
+        float screenW = WholeScreenWidth();
         float screenH = static_cast<float>(fHeight);
 
         // Centered / Manual placement don't necessarily cover the whole screen --
@@ -11116,8 +11105,8 @@ public:
         glColor4f(noImageColor.red / 255.0f, noImageColor.green / 255.0f, noImageColor.blue / 255.0f, alpha);
         glBegin(GL_QUADS);
             glVertex2f(0.0f, 0.0f);
-            glVertex2f(static_cast<float>(fWidth), 0.0f);
-            glVertex2f(static_cast<float>(fWidth), static_cast<float>(fHeight));
+            glVertex2f(WholeScreenWidth(), 0.0f);
+            glVertex2f(WholeScreenWidth(), static_cast<float>(fHeight));
             glVertex2f(0.0f, static_cast<float>(fHeight));
         glEnd();
         glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
@@ -11915,7 +11904,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	    DebugLog("[tracker menu] BNavMenu filled in %lld ms\n", (long long)((system_time() - tMenu0) / 1000));
 	    float anchoredMenuX = static_cast<float>(args->winX + args->mouseX) - 45.0f;
-	    if (anchoredMenuX < 0.0f) anchoredMenuX = 5.0f;
+	    if (anchoredMenuX < PrimaryLeft()) anchoredMenuX = PrimaryLeft() + 5.0f;
 
 	    // Open the popup centered right over the icon's own vertical midpoint,
 	    // regardless of whether the dock is pinned to the top or bottom of the screen.
@@ -12768,7 +12757,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 		                        leafMenu->AddItem(new BMenuItem("Preferences…", new BMessage('lCFG')));
 
 		                        float anchoredMenuX = static_cast<float>(threadArgs->winX + threadArgs->mouseX) - 15.0f;
-		                        if (anchoredMenuX < 0.0f) anchoredMenuX = 5.0f;
+		                        if (anchoredMenuX < PrimaryLeft()) anchoredMenuX = PrimaryLeft() + 5.0f;
 
 		                        // Open the popup centered right over the icon's own vertical
 		                        // midpoint, regardless of whether the dock is pinned to the top
@@ -13351,7 +13340,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	                // EXACT TRACKER POSITION MATCHING
 	                float anchoredMenuX = static_cast<float>(threadArgs->winX + threadArgs->mouseX) - 45.0f;
-	                if (anchoredMenuX < 0.0f) anchoredMenuX = 5.0f;
+	                if (anchoredMenuX < PrimaryLeft()) anchoredMenuX = PrimaryLeft() + 5.0f;
 
 	                // Open the popup centered right over the trash icon itself.
 	                float anchoredMenuY = threadArgs->popupCenterY;
@@ -13725,7 +13714,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                        gActiveWorkspacePreview->Quit();
 	                    }
 	                } else if (!MenuPopupOpen()) {
-	                    BPoint anchorPoint((workspaceBounds.left + workspaceBounds.right) / 2.0f,
+	                    BPoint anchorPoint(PrimaryLeft() + (workspaceBounds.left + workspaceBounds.right) / 2.0f,
 	                                        (workspaceBounds.top + workspaceBounds.bottom) / 2.0f);
 	                    gActiveWorkspacePreview = new WorkspacePreviewWindow(anchorPoint);
 	                    gActiveWorkspacePreview->Show();
@@ -13962,11 +13951,14 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         // Changing from the old wallpaper to the new one, over the time SnakeTracker takes for its own (the progress is 1
         // when nothing changes).
         if (!gCompositor) {
+            glPushMatrix();
+            glTranslatef(-PrimaryLeft(), 0.0f, 0.0f);
             const float progress = WallpaperFadeProgress();
             if (progress < 1.0f)
                 DrawWallpaperTransition(progress);
             else
                 DrawWallpaperLayer(fWallpaperTexture, fWallpaperMode, fWallpaperOffset, 1.0f);
+            glPopMatrix();
         }
 
         // =========================================================================
@@ -15159,7 +15151,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			            }
 
 			            BPoint anchorScreenPoint(
-			                (iconBounds.left + iconBounds.right) / 2.0f,
+			                PrimaryLeft() + (iconBounds.left + iconBounds.right) / 2.0f,
 			                (iconBounds.top + iconBounds.bottom) / 2.0f);
 			            gActiveThumbnailPreview = new ThumbnailPreviewWindow(anchorScreenPoint, iconBounds,
 			                activeTaskWin.teamId, activeTaskWinThumbnailFrame, activeTaskWinThumbnailOccluded,
@@ -15211,7 +15203,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			                gActiveTitleListPreview = nullptr;
 			            }
 
-			            BPoint anchorScreenPoint(listBaseX, listBaseY);
+			            BPoint anchorScreenPoint(PrimaryLeft() + listBaseX, listBaseY);
 			            gActiveTitleListPreview = new TitleListPreviewWindow(anchorScreenPoint, iconBounds,
 			                activeTaskWin.teamId, popupEntries, titleStackOffset);
 			            gActiveTitleListPreview->Show();
@@ -16061,7 +16053,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 // 'tltk' tick (see TitleListPreviewWindow::MessageReceived)
                 // already does the equivalent check independently, so this
                 // is redundant, not a substitute -- both just need to agree.
-                BPoint mousePt((float)fMouseX, (float)fMouseY);
+                BPoint mousePt((float)fMouseX + PrimaryLeft(), (float)fMouseY);
                 if (gActiveTitleListPreview->Lock()) {
                     if (!gActiveTitleListPreview->Frame().Contains(mousePt)) {
                         gActiveTitleListPreview->Quit(); // Quit() unlocks internally
@@ -16300,7 +16292,7 @@ private:
             for (float angle = corner[2]; angle <= corner[2] + 90.0f; angle += 10.0f) {
                 const float rad = angle * 3.14159265f / 180.0f;
                 const float x = corner[0] + radius * std::cos(rad), y = corner[1] + radius * std::sin(rad);
-                glTexCoord2f(x / screenW, y / screenH);
+                glTexCoord2f((x + PrimaryLeft()) / screenW, y / screenH);
                 glVertex2f(x, y);
             }
         }
@@ -16577,7 +16569,7 @@ private:
             glBegin(GL_POLYGON);
             for (const auto& point : outline) {
                 colour(point.first, point.second);
-                if (textured) glTexCoord2f(point.first / (screen.Width() + 1.0f), point.second / (screen.Height() + 1.0f));
+                if (textured) glTexCoord2f((point.first + PrimaryLeft()) / (screen.Width() + 1.0f), point.second / (screen.Height() + 1.0f));
                 glVertex2f(point.first, point.second);
             }
             glEnd();
@@ -16699,7 +16691,7 @@ private:
                 const int row = static_cast<int>(hosted->frame.top - top) + y;
                 if (row < 0 || row >= rows) continue;
                 for (int column = 0; column <= hosted->frame.IntegerWidth(); ++column) {
-                    const int at = static_cast<int>(hosted->frame.left - left) + column;
+                    const int at = static_cast<int>(hosted->frame.left - PrimaryLeft() - left) + column;
                     if (at < 0 || at >= width) continue;
                     const uint8* from = bits + y * hosted->picture->BytesPerRow() + column * 4;
                     uint8* to = &above.pixels[(static_cast<size_t>(row) * width + at) * 4];
@@ -18366,7 +18358,8 @@ int main(int argc, char* argv[]) {
     // =========================================================================
     // RESOLVE MONITOR RESOLUTION BOUNDS DYNAMICALLY
     // =========================================================================
-    int screenWidth  = currentDisplayMode.w;
+    int screenWidth  = static_cast<int>(PrimaryFrame().Width()) + 1;
+    const int dockLeft = static_cast<int>(PrimaryLeft());
     int screenHeight = currentDisplayMode.h;
 
     // Choose a safe, sensible base height for the window to open with initially
@@ -18414,7 +18407,7 @@ int main(int argc, char* argv[]) {
     // FIX: Force the initial window creation to the dock's anchored screen edge using yExpanded!
     SDL_Window* window = SDL_CreateWindow(
         "Haiku Desktop Taskbar Overlay Component",
-        0, yExpanded,
+        dockLeft, yExpanded,
         dockPanelW, dockPanelH,
         SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | (gCompositor ? SDL_WINDOW_HIDDEN : 0)
         //SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN | SDL_WINDOW_ALWAYS_ON_TOP
@@ -18432,7 +18425,7 @@ int main(int argc, char* argv[]) {
         SDL_SetWindowSize(window, 1, 1);
         SDL_SetWindowPosition(window, -4000, -4000);
         SDL_HideWindow(window);
-        gDockNativeWindow = new DockNativeWindow(BRect(0, yExpanded, dockPanelW - 1, yExpanded + dockPanelH - 1));
+        gDockNativeWindow = new DockNativeWindow(BRect(dockLeft, yExpanded, dockLeft + dockPanelW - 1, yExpanded + dockPanelH - 1));
         gDockNativeWindow->Show();
         if (be_app != nullptr && be_app->Lock()) {
             for (int32 i = 0; i < be_app->CountWindows(); ++i) {
@@ -19037,9 +19030,10 @@ int main(int argc, char* argv[]) {
             if (dockState == STATE_VISIBLE && !cursorIsInsideDock && !desktopEngine.MenuPopupOpen()
                     && !IsShellTheme(gTheme) && !ThemeTaskbarThere() && lastSetH > 0)
                 desktopEngine.IconPlaces(places);
+            for (auto& place : places) place.second.OffsetBy(dockLeft, 0.0f);
             BAutolock lock(gBirdLock);
             gBirdIcons.swap(places);
-            gBirdDockWindow.Set(0, lastSetY, screenWidth - 1, lastSetY + lastSetH - 1);
+            gBirdDockWindow.Set(dockLeft, lastSetY, dockLeft + screenWidth - 1, lastSetY + lastSetH - 1);
         }
 
         // the eyes look after the pointer wherever it goes, while the dock is on the screen
@@ -19084,12 +19078,12 @@ int main(int argc, char* argv[]) {
                 if (gCompositor && gDockNativeWindow != nullptr) {
                     if (gDockNativeWindow->Lock()) {
                         gDockNativeWindow->ResizeTo(targetWindowWidth - 1, targetWindowHeight - 1);
-                        gDockNativeWindow->MoveTo(0, targetWindowY);
+                        gDockNativeWindow->MoveTo(dockLeft, targetWindowY);
                         gDockNativeWindow->Unlock();
                     }
                 } else {
                     SDL_SetWindowSize(window, targetWindowWidth, targetWindowHeight);
-                    SDL_SetWindowPosition(window, 0, targetWindowY);
+                    SDL_SetWindowPosition(window, dockLeft, targetWindowY);
                 }
 
                 glViewport(0, 0, targetWindowWidth, targetWindowHeight);
@@ -19148,9 +19142,12 @@ int main(int argc, char* argv[]) {
                         std::floor(item.currentRenderTop + item.currentRenderHeight + 0.5f) - 1.0f);
                 }
             }
+            if (workspaces.IsValid()) workspaces.OffsetBy(PrimaryLeft(), 0.0f);
+            if (processController.IsValid()) processController.OffsetBy(PrimaryLeft(), 0.0f);
             PlaceHostedTrayWindows(workspaces, processController, DockNativeWindowHandle());
         }
         UpdateWorkspacesPatches(DockNativeWindowHandle());
+        WatchPrimaryMonitor();
 
         // The theme chosen in the settings: the dock goes and the QNX shelf and taskbar come, or the other way round.
         {

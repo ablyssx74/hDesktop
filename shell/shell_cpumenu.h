@@ -1146,7 +1146,7 @@ inline void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
     // POSITION CALCULATIONS AND SYNCHRONOUS RUNNER INVOKATION
     // =========================================================================
     float anchoredMenuX = static_cast<float>(fArgs->winX + fArgs->mouseX) - 45.0f;
-    if (anchoredMenuX < 0.0f) anchoredMenuX = 5.0f;
+    if (anchoredMenuX < PrimaryLeft()) anchoredMenuX = PrimaryLeft() + 5.0f;
 
     // SMART ADJUSTMENT: Calculate layout normalization metrics boundary limit tracker
     float maxExpectedHeight = 164.0f;

@@ -293,7 +293,7 @@ static void BringClockCalendar(float x, float y, bigtime_t wait) {
     static int32 sLatest = 0;
     const int32 mine = atomic_add(&sLatest, 1) + 1;
     BMessenger deskbar("application/x-vnd.be-tskb");
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = PrimaryFrame();
     const bigtime_t until = system_time() + wait;
     while (system_time() < until && atomic_get(&sLatest) == mine) {
         snooze(100000);

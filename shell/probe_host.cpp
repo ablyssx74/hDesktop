@@ -89,6 +89,7 @@
 #include "shell/shell_icons.h"
 #include "shell/shell_media.h"
 #include "shell/shell_widgets.h"
+#include "shell/primary_monitor.h"
 #include "shell/qnx_theme.h"
 #include "shell/xp_theme.h"
 #include "shell/eleven_theme.h"

@@ -101,7 +101,7 @@ public:
             uint8* bar = static_cast<uint8*>(fBar->Bits()) + y * fBar->BytesPerRow();
             uint8* tray = static_cast<uint8*>(fTray->Bits()) + y * fTray->BytesPerRow();
             for (int x = 0; x < width; ++x, bar += 4, tray += 4) {
-                const float u = std::max(0.0f, std::min(pw - 1.0f, (x + 0.5f) * pw / screenW - 0.5f));
+                const float u = std::max(0.0f, std::min(pw - 1.0f, (PrimaryLeft() + x + 0.5f) * pw / screenW - 0.5f));
                 const int u0 = static_cast<int>(u), u1 = std::min(pw - 1, u0 + 1);
                 float bgr[3];
                 for (int i = 0; i < 3; ++i) {
@@ -730,7 +730,7 @@ protected:
         CloseMenu();
         const BRect bar = Window()->Frame();
         const float height = kXpHeader + kXpFoot + 8 * kXpBigRow + 44;
-        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect screen = PrimaryFrame();
         const float top = std::max(screen.top, bar.top - height);
         const BRect frame(bar.left, top, bar.left + kXpMenuWidth - 1, bar.top - 1);
         BWindow* window = MenuRoot::NewWindow(frame);
