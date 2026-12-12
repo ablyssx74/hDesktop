@@ -11741,11 +11741,33 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    static int32 CacheThread(void* delayMs) {
 	        snooze(static_cast<bigtime_t>(reinterpret_cast<intptr_t>(delayMs)) * 1000);
 	        BScreen screen(B_MAIN_SCREEN_ID);
-	        BBitmap* bm = nullptr;
-	        if (screen.IsValid() && screen.GetBitmap(&bm, false, nullptr) == B_OK && bm != nullptr) {
+	        BBitmap* whole = nullptr;
+	        if (screen.IsValid()) {
+	            // In strips, with a pause between: one read of the whole screen keeps app_server busy for seconds, in which nothing
+	            // else it is asked (the next menu's window, say) is answered.
+	            const BRect frame = screen.Frame();
+	            const int32 kRows = 24;
+	            for (int32 top = static_cast<int32>(frame.top); top <= static_cast<int32>(frame.bottom); top += kRows) {
+	                BRect strip(frame.left, top, frame.right, std::min<float>(top + kRows - 1, frame.bottom));
+	                BBitmap* part = nullptr;
+	                if (screen.GetBitmap(&part, false, &strip) != B_OK || part == nullptr) { delete whole; whole = nullptr; break; }
+	                if (whole == nullptr) {
+	                    whole = new BBitmap(frame, part->ColorSpace());
+	                    if (whole->InitCheck() != B_OK) { delete whole; delete part; whole = nullptr; break; }
+	                }
+	                const int32 rows = static_cast<int32>(part->Bounds().Height()) + 1;
+	                const int32 bytes = std::min(part->BytesPerRow(), whole->BytesPerRow());
+	                for (int32 row = 0; row < rows; row++)
+	                    memcpy(static_cast<uint8*>(whole->Bits()) + (top - static_cast<int32>(frame.top) + row) * whole->BytesPerRow(),
+	                        static_cast<uint8*>(part->Bits()) + row * part->BytesPerRow(), bytes);
+	                delete part;
+	                snooze(60000);
+	            }
+	        }
+	        if (whole != nullptr) {
 	            sCacheLock.Lock();
 	            delete sCache;
-	            sCache = bm;
+	            sCache = whole;
 	            sCacheLock.Unlock();
 	        }
 	        atomic_set(&sCaching, 0);
