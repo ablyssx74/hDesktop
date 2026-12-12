@@ -42,6 +42,42 @@ static float ProcessControllerBaseWidth() {
     return std::max(16.0f, std::min(72.0f, width + 8.0f));
 }
 
+// Haiku's own ProcessController and Workspaces programs, loaded as add-ons (instantiate_deskbar_item), as the Deskbar loads
+// them. On a 32-bit Haiku hDesktop is built with gcc 13 (the secondary architecture) while those two are gcc 2 programs: their
+// type information (__ti7BWindow) and libstdc++.r4.so are not there for hDesktop, which cannot load them ("Troubles relocating",
+// "Missing library"). The 32-bit package therefore carries builds of their own source with gcc 13 in hDesktop's data folder
+// (hDesktopProcessController, hDesktopWorkspaces); those are tried first, then the system's.
+static bool LoadTrayAddOn(const char* path, BView* (**instantiate)(float, float), bool** inDeskbar) {
+    BEntry entry(path, true);
+    if (!entry.Exists() || !entry.IsFile()) return false;
+    const image_id image = load_add_on(path);
+    if (image < 0) return false;
+    if (get_image_symbol(image, "instantiate_deskbar_item", B_SYMBOL_TYPE_TEXT, reinterpret_cast<void**>(instantiate)) != B_OK) {
+        *instantiate = nullptr;
+        unload_add_on(image);
+        return false;
+    }
+    if (inDeskbar != nullptr
+        && get_image_symbol(image, "gInDeskbar", B_SYMBOL_TYPE_DATA, reinterpret_cast<void**>(inDeskbar)) != B_OK)
+        *inDeskbar = nullptr;
+    return true;
+}
+
+// hDesktop's own build first (in its data folders), then the system's app of that name.
+static bool LoadTrayAddOnNamed(const char* ownName, const char* systemApp, BView* (**instantiate)(float, float),
+        bool** inDeskbar) {
+    for (directory_which which : { B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY,
+            B_SYSTEM_NONPACKAGED_DATA_DIRECTORY, B_SYSTEM_DATA_DIRECTORY }) {
+        BPath path;
+        if (find_directory(which, &path) == B_OK && path.Append("hdesktop") == B_OK && path.Append(ownName) == B_OK
+            && LoadTrayAddOn(path.Path(), instantiate, inDeskbar))
+            return true;
+    }
+    BPath path;
+    return find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK && path.Append(systemApp) == B_OK
+        && LoadTrayAddOn(path.Path(), instantiate, inDeskbar);
+}
+
 // The window that holds the system's workspace switcher over its place in the dock's tray. The view in it is the very one the
 // Deskbar's item is, made by the Workspaces app's own code (loaded as an add-on, as the Deskbar loads it): app_server draws
 // the workspaces into it and switches them and moves windows on clicks and drags, and the view itself has the right-click
@@ -51,16 +87,11 @@ static const uint32 kSystemWorkspacesViewFlag = 0x40000000UL;
 
 static BView* MakeSystemWorkspacesView(BRect bounds) {
     static BView* (*instantiate)(float, float) = nullptr;
-    static bool looked = false;
-    if (!looked) {
-        looked = true;
-        BPath path;
-        if (find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK && path.Append("Workspaces") == B_OK) {
-            const image_id image = load_add_on(path.Path());
-            if (image >= 0 && get_image_symbol(image, "instantiate_deskbar_item", B_SYMBOL_TYPE_TEXT,
-                    reinterpret_cast<void**>(&instantiate)) != B_OK)
-                instantiate = nullptr;
-        }
+    static bigtime_t lastTry = 0;
+    // (a failed load is tried again now and then, not on every call: each failure is a line in the system log)
+    if (instantiate == nullptr && (lastTry == 0 || system_time() - lastTry > 30000000)) {
+        lastTry = system_time();
+        LoadTrayAddOnNamed("hDesktopWorkspaces", "Workspaces", &instantiate, nullptr);
     }
     BView* view = instantiate != nullptr ? instantiate(bounds.Width() + 1.0f, bounds.Height() + 1.0f) : nullptr;
     if (view == nullptr) {
@@ -126,20 +157,10 @@ private:
 static BView* MakeProcessControllerView(BRect bounds) {
     static BView* (*instantiate)(float, float) = nullptr;
     static bool* inDeskbar = nullptr;
-    static bool looked = false;
-    if (!looked) {
-        looked = true;
-        BPath path;
-        if (find_directory(B_SYSTEM_APPS_DIRECTORY, &path) == B_OK && path.Append("ProcessController") == B_OK) {
-            const image_id image = load_add_on(path.Path());
-            if (image >= 0) {
-                if (get_image_symbol(image, "instantiate_deskbar_item", B_SYMBOL_TYPE_TEXT,
-                        reinterpret_cast<void**>(&instantiate)) != B_OK)
-                    instantiate = nullptr;
-                if (get_image_symbol(image, "gInDeskbar", B_SYMBOL_TYPE_DATA, reinterpret_cast<void**>(&inDeskbar)) != B_OK)
-                    inDeskbar = nullptr;
-            }
-        }
+    static bigtime_t lastTry = 0;
+    if (instantiate == nullptr && (lastTry == 0 || system_time() - lastTry > 30000000)) {
+        lastTry = system_time();
+        LoadTrayAddOnNamed("hDesktopProcessController", "ProcessController", &instantiate, &inDeskbar);
     }
     BView* view = instantiate != nullptr ? instantiate(bounds.Width() + 1.0f, bounds.Height() + 1.0f) : nullptr;
     if (view == nullptr) return nullptr;

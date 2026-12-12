@@ -1,0 +1,1 @@
+Haiku's Workspaces (src/apps/workspaces of the Haiku tree, MIT licence, copyright Be Inc. and Haiku, Inc.), unchanged. Built on 32-bit Haiku with gcc 13 for hDesktop: see compat/processcontroller/README.md.

@@ -11730,6 +11730,39 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    static inline void (*sAddTile)(BBitmap*, BRect) = nullptr;
 	    static inline bool (*sWantsTile)(BMenu*) = nullptr;
 	    static bool AnyMenu(BMenu*) { return true; }
+#ifdef IS_HAIKU_32BIT
+	    // Reading the whole screen back takes seconds on a 32-bit machine's framebuffer (3.4 s on an Atom with VESA), too long to wait
+	    // for as a menu opens. So it is read in a thread after a menu has closed (nothing of it is on the screen then), and that
+	    // picture is what the next menu is given (a copy: the look keeps and frees what it is given). It can be a little old: it is
+	    // only what shows at the rounded corners.
+	    static inline BLocker sCacheLock;
+	    static inline BBitmap* sCache = nullptr;
+	    static inline int32 sCaching = 0;
+	    static int32 CacheThread(void* delayMs) {
+	        snooze(static_cast<bigtime_t>(reinterpret_cast<intptr_t>(delayMs)) * 1000);
+	        BScreen screen(B_MAIN_SCREEN_ID);
+	        BBitmap* bm = nullptr;
+	        if (screen.IsValid() && screen.GetBitmap(&bm, false, nullptr) == B_OK && bm != nullptr) {
+	            sCacheLock.Lock();
+	            delete sCache;
+	            sCache = bm;
+	            sCacheLock.Unlock();
+	        }
+	        atomic_set(&sCaching, 0);
+	        return B_OK;
+	    }
+	    static void RefreshCache(int32 delayMs) {
+	        if (atomic_test_and_set(&sCaching, 1, 0) != 0) return;
+	        const thread_id thread = spawn_thread(CacheThread, "menu screen picture", B_LOW_PRIORITY,
+	            reinterpret_cast<void*>(static_cast<intptr_t>(delayMs)));
+	        if (thread < 0) { atomic_set(&sCaching, 0); return; }
+	        resume_thread(thread);
+	    }
+	    static BBitmap* CopyOfCache() {
+	        BAutolock lock(sCacheLock);
+	        return sCache != nullptr ? new BBitmap(sCache) : nullptr;
+	    }
+#endif
 	    static bool UsingSnakeLibtracker() {
 	        image_info info; int32 cookie = 0;
 	        while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
@@ -11764,6 +11797,12 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        if (sBeginChain == nullptr || sAddTile == nullptr || sWantsTile == nullptr) return;
 	        sBeginChain(AnyMenu);
 	        if (!sWantsTile(menu)) return;
+#ifdef IS_HAIKU_32BIT
+	        if (BBitmap* whole = CopyOfCache()) {
+	            sAddTile(whole, BScreen(B_MAIN_SCREEN_ID).Frame());
+	            return;
+	        }
+#endif
 	        Tile(BScreen(B_MAIN_SCREEN_ID).Frame());
 	    }
 	    // menu is about to open with its top left at where: begin a chain, take the screen behind it and a strip to its right (submenus)
@@ -11783,7 +11822,23 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	            float top = std::max(std::min(where.y, f.bottom + 1 - height), f.top);
 	            Tile(BRect(left - 8, top - 8, left + width + 48, top + height + 48));
 	        } else {
+#ifdef IS_HAIKU_32BIT
+	            // The whole screen as it was read after the last menu closed, when there is one (see CacheThread); otherwise, the first
+	            // time, the menu's place and room for its first submenu to the right and below only (the rest is read for the next).
+	            BBitmap* whole = CopyOfCache();
+	            if (whole != nullptr) {
+	                sAddTile(whole, BScreen(B_MAIN_SCREEN_ID).Frame());
+	                return;
+	            }
+	            float width = 250, height = 300;
+	            menu->GetPreferredSize(&width, &height);
+	            const BRect f = BScreen(B_MAIN_SCREEN_ID).Frame();
+	            float left = std::max(std::min(where.x, f.right + 1 - width), f.left);
+	            float top = std::max(std::min(where.y, f.bottom + 1 - height), f.top);
+	            Tile(BRect(left - 8, top - 8, left + width + 300, top + height + 300));
+#else
 	            Tile(BScreen(B_MAIN_SCREEN_ID).Frame());
+#endif
 	        }
 	    }
 	};
@@ -11805,6 +11860,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    BPopUpMenu* navMenuWrapper = new BPopUpMenu("", false, false);
 	    navMenuWrapper->SetRadioMode(false);
 
+	    const bigtime_t tMenu0 = system_time();
 	    BPrivate::BNavMenu* asyncNavMenu = new BPrivate::BNavMenu("TempNav", B_REFS_RECEIVED, trackerMessenger);
 	    asyncNavMenu->SetNavDir(&rootRef);
 
@@ -11823,6 +11879,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        navMenuWrapper->AddItem(new BMenuItem("Open Tracker /boot/", new BMessage(B_REFS_RECEIVED)));
 	    }
 
+	    DebugLog("[tracker menu] BNavMenu filled in %lld ms\n", (long long)((system_time() - tMenu0) / 1000));
 	    float anchoredMenuX = static_cast<float>(args->winX + args->mouseX) - 45.0f;
 	    if (anchoredMenuX < 0.0f) anchoredMenuX = 5.0f;
 
@@ -11832,11 +11889,16 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    BPoint screenClickPoint(anchoredMenuX, anchoredMenuY);
 
 	    // BLOCKING CALL (Inside background thread only): Freezes safely until user chooses or clicks away
+		const bigtime_t tTile0 = system_time();
 		SnakeMenuTiles::Begin(navMenuWrapper, screenClickPoint);
+		DebugLog("[tracker menu] screen tile taken in %lld ms\n", (long long)((system_time() - tTile0) / 1000));
 		BMenuItem* chosenAction = navMenuWrapper->Go(screenClickPoint, false, false);
 
 		args->engine->fLastTrackerMenuCloseTime = SDL_GetTicks();
 		args->engine->fTrackerMenuIsActive = false;
+#ifdef IS_HAIKU_32BIT
+		SnakeMenuTiles::RefreshCache(600);   // (after the menu's windows are gone from the screen)
+#endif
 
 		if (chosenAction != nullptr) {
             BMessage* actionMsg = chosenAction->Message();
@@ -18140,8 +18202,10 @@ static void InstallSnakeControlLook()
     image_info info;
     int32 cookie = 0;
     while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK) {
-        if (strstr(info.name, "SnakeControlLook") != nullptr)
+        if (strstr(info.name, "SnakeControlLook") != nullptr) {
+            DebugLog("[control look] %s is loaded already\n", info.name);
             return;
+        }
     }
     BPath settingsPath;
     if (find_directory(B_USER_SETTINGS_DIRECTORY, &settingsPath) == B_OK && settingsPath.Append("Tracker/SnakeSettings") == B_OK) {
@@ -18152,6 +18216,7 @@ static void InstallSnakeControlLook()
                 if (strncmp(line, "SnakeLook ", 10) == 0
                         && (strncmp(line + 10, "off", 3) == 0 || strncmp(line + 10, "0", 1) == 0 || strncmp(line + 10, "false", 5) == 0)) {
                     fclose(file);
+                    DebugLog("[control look] Snake look is off in SnakeTracker's settings\n");
                     return;
                 }
             }
@@ -18160,18 +18225,24 @@ static void InstallSnakeControlLook()
     }
     static const directory_which kDirectories[] = { B_USER_NONPACKAGED_ADDONS_DIRECTORY, B_USER_ADDONS_DIRECTORY,
         B_SYSTEM_NONPACKAGED_ADDONS_DIRECTORY, B_SYSTEM_ADDONS_DIRECTORY };
+    // (on a 32-bit Haiku hDesktop is a gcc 13 program, for which find_directory gives the secondary architecture's add-ons folders:
+    // add-ons/x86/control_look/ is looked in, where SnakeTracker's package has a gcc 13 build; the gcc 2 one of control_look/ cannot
+    // be loaded into it)
+    static const char* const kLookPath = "control_look/SnakeControlLook";
     for (size_t i = 0; i < sizeof(kDirectories) / sizeof(kDirectories[0]); i++) {
         BPath path;
-        if (find_directory(kDirectories[i], &path) != B_OK || path.Append("control_look/SnakeControlLook") != B_OK
+        if (find_directory(kDirectories[i], &path) != B_OK || path.Append(kLookPath) != B_OK
                 || !BEntry(path.Path()).Exists())
             continue;
         image_id image = load_add_on(path.Path());
+        DebugLog("[control look] load_add_on(%s) -> %ld\n", path.Path(), (long)image);
         if (image < 0)
             continue;
         BControlLook* (*instantiate)(image_id) = nullptr;
         if (get_image_symbol(image, "instantiate_control_look", B_SYMBOL_TYPE_TEXT, (void**)&instantiate) == B_OK
                 && instantiate != nullptr) {
             BControlLook* look = instantiate(image);
+            DebugLog("[control look] instantiate_control_look -> %p\n", (void*)look);
             if (look != nullptr) {
                 be_control_look = look;
                 return;
@@ -18240,6 +18311,9 @@ int main(int argc, char* argv[]) {
         DebugLog("[hdesktop] composited desktop: %s\n", gCompositor ? "yes (real transparency)" : "no (transparency is faked)");
     }
     InstallSnakeControlLook();
+#ifdef IS_HAIKU_32BIT
+    HaikuGlDesktopEngine::SnakeMenuTiles::RefreshCache(15000);   // the screen behind the first menu, read once the desktop is up
+#endif
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);

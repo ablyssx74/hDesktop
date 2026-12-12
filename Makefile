@@ -21,6 +21,8 @@ ifeq ($(UNAME_M), BePC)
     INCLUDE = -L/boot/system/lib/x86 
     is32bit = _x86
     DEFINES += -DIS_HAIKU_32BIT
+    PC_TARGET = hDesktopProcessController
+    WS_TARGET = hDesktopWorkspaces
 else
     CXX = g++
     ARCH = x86_64
@@ -68,7 +70,7 @@ LIBS = -L./lib -lbe -lgame -ltracker -ltranslation -lmedia -lSDL2 -lGL -lGLU -ll
 LDFLAGS = $(INCLUDE) -Wl,--gc-sections -s $(SNAKE_RPATH)
 
 # Master target execution rule
-all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET)
+all: $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET) $(PC_TARGET) $(WS_TARGET)
 
 $(HELPER_TARGET): tray_helper.cpp shell/tray_helper.h tray_helper.rdef
 	$(HELPER_CXX) -O2 -Wall -I/boot/system/develop/headers/private/interface -o $(HELPER_TARGET) tray_helper.cpp -lbe
@@ -91,6 +93,30 @@ $(UPDATE_TARGET): update_helper.cpp update_helper.h update_helper.rdef
 $(RESTORE_TARGET): icon_restore.cpp icon_theme.h
 	$(CXX) -O2 -Wall -Wno-multichar $(INCLUDE) -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -o $(RESTORE_TARGET) icon_restore.cpp -lbe -ltranslation -lshared
 	mimeset -f $(RESTORE_TARGET)
+
+# ProcessController, built from Haiku's own source (compat/processcontroller, MIT) with the compiler hDesktop is built with.
+# 32-bit only: the system's ProcessController is a gcc 2 program there, and a gcc 13 program such as hDesktop cannot load it
+# ("Could not resolve symbol '__ti7BWindow'"); on 64-bit there is one ABI and the system's is loaded. It is loaded as an add-on
+# (instantiate_deskbar_item), as the system's is, from hDesktop's data folder.
+PC_DIR = compat/processcontroller
+PC_SRCS = $(wildcard $(PC_DIR)/*.cpp)
+ifdef PC_TARGET
+$(PC_TARGET): $(PC_SRCS) $(wildcard $(PC_DIR)/*.h) $(PC_DIR)/ProcessController.rdef
+	$(CXX) -O2 -fPIC -Wno-multichar -I/boot/system/develop/headers/private/app -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -I/boot/system/develop/headers/private/system -I/boot/system/develop/headers/private/system/arch/x86 -I/boot/system/develop/headers/private $(INCLUDE) -o $(PC_TARGET) $(PC_SRCS) -lbe -lshared -llocalestub
+	rc -o $(PC_TARGET).rsrc $(PC_DIR)/ProcessController.rdef
+	xres -o $(PC_TARGET) $(PC_TARGET).rsrc
+	mimeset -f $(PC_TARGET)
+endif
+
+# Workspaces, the same way (compat/workspaces: one source file; "Missing library libstdc++.r4.so" when the system's is loaded).
+WS_DIR = compat/workspaces
+ifdef WS_TARGET
+$(WS_TARGET): $(WS_DIR)/Workspaces.cpp $(WS_DIR)/Workspaces.rdef
+	$(CXX) -O2 -fPIC -Wno-multichar -I/boot/system/develop/headers/private/app -I/boot/system/develop/headers/private/interface -I/boot/system/develop/headers/private/shared -I/boot/system/develop/headers/private/system -I/boot/system/develop/headers/private $(INCLUDE) -o $(WS_TARGET) $(WS_DIR)/Workspaces.cpp -lbe -lshared -llocalestub
+	rc -o $(WS_TARGET).rsrc $(WS_DIR)/Workspaces.rdef
+	xres -o $(WS_TARGET) $(WS_TARGET).rsrc
+	mimeset -f $(WS_TARGET)
+endif
 
 hdesktop.o: shell/tray_helper.h shell/qnx_theme.h shell/shell_widgets.h shell/xp_theme.h shell/eleven_theme.h shell/ocean_theme.h shell/qnx_decor.h shell/wallpaper_color.h update_helper.h settings_backup.h icon_theme.h
 
@@ -116,7 +142,7 @@ $(GUI_OBJS): VERSION
 
 # Deep system cleaning target
 clean:
-	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET)
+	rm -f *.o *.rsrc *.version.rdef $(GUI_TARGET) $(HELPER_TARGET) $(DECOR_TARGET) $(UPDATE_TARGET) $(RESTORE_TARGET) hDesktopProcessController hDesktopWorkspaces
 	rm -f $(NAME) *.hpkg
 	rm -rf build
 
@@ -139,6 +165,8 @@ release: all
 	cp -a $(DECOR_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(DECOR_TARGET)
 	cp -a $(UPDATE_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(UPDATE_TARGET)
 	cp -a $(RESTORE_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(RESTORE_TARGET)
+	[ -z "$(PC_TARGET)" ] || cp -a $(PC_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(PC_TARGET)
+	[ -z "$(WS_TARGET)" ] || cp -a $(WS_TARGET) $(PACKAGE_DIR)/data/$(GUI_TARGET)/$(WS_TARGET)
 	mkdir -p $(PACKAGE_DIR)/boot/pre-uninstall
 	cp icon_restore.sh $(PACKAGE_DIR)/boot/pre-uninstall/$(GUI_TARGET)-icons.sh
 	chmod 755 $(PACKAGE_DIR)/boot/pre-uninstall/$(GUI_TARGET)-icons.sh

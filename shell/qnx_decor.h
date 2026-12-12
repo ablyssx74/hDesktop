@@ -25,7 +25,15 @@ static std::string FindDecorator(const char* name, const char* near = nullptr) {
     for (directory_which which : { B_USER_NONPACKAGED_ADDONS_DIRECTORY, B_SYSTEM_NONPACKAGED_ADDONS_DIRECTORY,
             B_SYSTEM_ADDONS_DIRECTORY }) {
         BPath path;
-        if (find_directory(which, &path) == B_OK && path.Append("decorators") == B_OK) folders.push_back(path.Path());
+        if (find_directory(which, &path) != B_OK) continue;
+        // (a program of a 32-bit Haiku's secondary architecture, hDesktop with gcc 13, is given the add-ons folder of that one,
+        // ".../add-ons/x86": app_server, and the package that holds the decorators, use the primary's, ".../add-ons")
+        std::string base = path.Path();
+        if (base.size() > 4 && base.compare(base.size() - 4, 4, "/x86") == 0) {
+            const std::string primary = base.substr(0, base.size() - 4);
+            folders.push_back(primary + "/decorators");
+        }
+        folders.push_back(base + "/decorators");
     }
     for (const std::string& folder : folders) {
         const std::string path = folder + "/" + name;
