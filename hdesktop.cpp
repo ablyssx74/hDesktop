@@ -1615,7 +1615,8 @@ static void PillDockAnchor(PillPopupMenu* menu, float iconCenterY, BPoint* where
 
 
 
-static void ShellCpuMenuBegin(BMenu* menu);
+static void ShellCpuMenuBegin(BMenu* menu, BPoint where);
+static void ShellCpuMenuLevel(BMenu* menu);
 static void ShellCpuMenuDone(void* engine);
 #include "shell/shell_cpumenu.h"
 
@@ -11739,6 +11740,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    static inline BLocker sCacheLock;
 	    static inline BBitmap* sCache = nullptr;
 	    static inline int32 sCaching = 0;
+	    static inline bool sWholeGiven = false;   // this chain has the whole screen already
 	    static int32 CacheThread(void* delayMs) {
 	        snooze(static_cast<bigtime_t>(reinterpret_cast<intptr_t>(delayMs)) * 1000);
 	        BScreen screen(B_MAIN_SCREEN_ID);
@@ -11813,20 +11815,52 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        if (screen.GetBitmap(&bm, false, &r) != B_OK || bm == nullptr) return;
 	        sAddTile(bm, r);   // takes the picture
 	    }
-	    // A menu whose submenus are made by the program itself (the CPU graph's menu: they cannot take their own pictures as they open):
-	    // begin a chain and take the whole screen, so that the picture behind each level, wherever it opens, is there.
-	    static void BeginAll(BMenu* menu) {
+	    // Reading the screen back is slow (about 0.9 s for two monitors on NVIDIA), so a menu whose submenus are the program's
+	    // own (the CPU graph's) takes only each level's own place: the root here, a submenu as it opens (Level).
+	    static void BeginAt(BMenu* menu, BPoint where) {
 	        Find();
 	        if (sBeginChain == nullptr || sAddTile == nullptr || sWantsTile == nullptr) return;
 	        sBeginChain(AnyMenu);
 	        if (!sWantsTile(menu)) return;
 #ifdef IS_HAIKU_32BIT
+	        // (the screen as it was read after the last menu closed covers every level: nothing more is read for this chain)
+	        sWholeGiven = false;
 	        if (BBitmap* whole = CopyOfCache()) {
 	            sAddTile(whole, BScreen(B_MAIN_SCREEN_ID).Frame());
+	            sWholeGiven = true;
 	            return;
 	        }
 #endif
-	        Tile(BScreen(B_MAIN_SCREEN_ID).Frame());
+	        TileRoot(menu, where);
+	    }
+	    static void TileRoot(BMenu* menu, BPoint where) {
+	        float width = 250, height = 300;
+	        menu->GetPreferredSize(&width, &height);
+	        const BRect f = BScreen(B_MAIN_SCREEN_ID).Frame();
+	        float left = std::max(std::min(where.x, f.right + 1 - width), f.left);
+	        float top = std::max(std::min(where.y, f.bottom + 1 - height), f.top);
+	        Tile(BRect(left - 8, top - 8, left + width + 48, top + height + 48));
+	    }
+	    // A submenu that is in its window but not on the screen yet: it opens beside its parent's item (to the left when there
+	    // is no room on the right), moved up when it would pass the bottom of the screen.
+	    static void Level(BMenu* menu) {
+#ifdef IS_HAIKU_32BIT
+	        if (sWholeGiven) return;
+#endif
+	        if (sBeginChain == nullptr || sAddTile == nullptr || sWantsTile == nullptr || !sWantsTile(menu)) return;
+	        BMenu* parent = menu->Supermenu();
+	        BMenuItem* item = menu->Superitem();
+	        if (parent == nullptr || item == nullptr || !parent->LockLooper()) return;
+	        const BRect beside = parent->Window()->Frame();
+	        const BPoint row = parent->ConvertToScreen(item->Frame().LeftTop());
+	        parent->UnlockLooper();
+	        float width = 0, height = 0;
+	        menu->GetPreferredSize(&width, &height);
+	        const BRect f = BScreen(B_MAIN_SCREEN_ID).Frame();
+	        float left = beside.right;
+	        if (left + width > f.right) left = std::max(beside.left - width, f.left);
+	        const float top = std::max(std::min(row.y, f.bottom - height), f.top);
+	        Tile(BRect(left - 16, top - 16, left + width + 16, top + height + 16));
 	    }
 	    // menu is about to open with its top left at where: begin a chain, take the screen behind it and a strip to its right (submenus)
 	    static void Begin(BMenu* menu, BPoint where) {
@@ -11838,12 +11872,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        // level opens wherever, the picture behind it is there.
 	        // With SnakeTracker's libtracker the submenus take their own pictures as they open, and the root's is just its place.
 	        if (UsingSnakeLibtracker()) {
-	            float width = 250, height = 300;
-	            menu->GetPreferredSize(&width, &height);
-	            const BRect f = BScreen(B_MAIN_SCREEN_ID).Frame();
-	            float left = std::max(std::min(where.x, f.right + 1 - width), f.left);
-	            float top = std::max(std::min(where.y, f.bottom + 1 - height), f.top);
-	            Tile(BRect(left - 8, top - 8, left + width + 48, top + height + 48));
+	            TileRoot(menu, where);
 	        } else {
 #ifdef IS_HAIKU_32BIT
 	            // The whole screen as it was read after the last menu closed, when there is one (see CacheThread); otherwise, the first
@@ -18055,7 +18084,8 @@ void LoadConfiguration() {
 // =========================================================================
 // ASYNC CPU MENU RUNNER
 // =========================================================================
-static void ShellCpuMenuBegin(BMenu* menu) { HaikuGlDesktopEngine::SnakeMenuTiles::BeginAll(menu); }
+static void ShellCpuMenuBegin(BMenu* menu, BPoint where) { HaikuGlDesktopEngine::SnakeMenuTiles::BeginAt(menu, where); }
+static void ShellCpuMenuLevel(BMenu* menu) { HaikuGlDesktopEngine::SnakeMenuTiles::Level(menu); }
 static void ShellCpuMenuDone(void* engine) { if (engine != nullptr) static_cast<HaikuGlDesktopEngine*>(engine)->fCpuMenuIsActive = false; }
 
 

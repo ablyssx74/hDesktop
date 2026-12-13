@@ -2,8 +2,8 @@
 // in use (live), the threads and the CPU use of each program (live; a program's threads can be given another priority or be
 // killed), and "Power saving". Shared by hDesktop (its dock and its theme taskbars) and SnakeTracker's Deskbar.
 //
-// Needs of its host, declared before this file: ShellCpuMenuBegin(BMenu*) (lets the look of its menus take it over; before the
-// menu is shown) and ShellCpuMenuDone(void* engine) (the menu has closed; `engine` is what the host put in CpuMenuArgs).
+// Needs of its host, declared before this file: ShellCpuMenuBegin(BMenu*, BPoint) (lets the look of its menus take it over;
+// before the menu is shown at that point), ShellCpuMenuLevel(BMenu*) (a submenu is about to show) and ShellCpuMenuDone(void* engine) (the menu has closed; `engine` is what the host put in CpuMenuArgs).
 #ifndef SHELL_CPUMENU_H
 #define SHELL_CPUMENU_H
 
@@ -462,6 +462,7 @@ public:
         BMenu::AttachedToWindow();
         Window()->SetPulseRate(500000);   // the numbers move twice a second
         Refresh(false);   // (the menu is drawn as it opens)
+        ShellCpuMenuLevel(this);
     }
 
     virtual void Pulse() override {
@@ -540,6 +541,7 @@ public:
     virtual void AttachedToWindow() override {
         _Build(); // the priority may have changed since the menu was built
         BMenu::AttachedToWindow();
+        ShellCpuMenuLevel(this);
     }
 
 private:
@@ -648,6 +650,7 @@ public:
     virtual void AttachedToWindow() override {
         BMenu::AttachedToWindow();
         Window()->SetPulseRate(500000); // Pulse every half second
+        ShellCpuMenuLevel(this);
     }
 
     virtual void Pulse() override {
@@ -804,6 +807,7 @@ public:
     virtual void AttachedToWindow() override {
         BMenu::AttachedToWindow();
         Window()->SetPulseRate(200000); // Pulse every 200ms
+        ShellCpuMenuLevel(this);
     }
 
     virtual void Pulse() override;
@@ -1018,6 +1022,18 @@ private:
 
 
 // Streamlined structural definition block
+// A plain submenu that takes its own picture of the screen as it opens ("Quit an application").
+class BCpuSubMenu : public BMenu {
+public:
+    // Own SetFont, so the vtable asks for nothing of BMenu's: a newer BMenu names its own SetFont, which an older libbe (RenkuOS) does not have.
+    void SetFont(const BFont* font, uint32 mask = B_FONT_ALL) override { BView::SetFont(font, mask); }
+    explicit BCpuSubMenu(const char* title) : BMenu(title) {}
+    virtual void AttachedToWindow() override {
+        BMenu::AttachedToWindow();
+        ShellCpuMenuLevel(this);
+    }
+};
+
 class AsyncCpuMenuRunner : public BWindow {
 public:
     AsyncCpuMenuRunner(CpuMenuArgs* args)
@@ -1058,7 +1074,7 @@ inline void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
     // =========================================================================
     // DYNAMIC SUBMENU 1: QUIT AN APPLICATION (RESTORED WITH ROBUST ICON TRACKING)
     // =========================================================================
-    BMenu* quitAppMenu = new BMenu("Quit an application");
+    BMenu* quitAppMenu = new BCpuSubMenu("Quit an application");
 
     team_info teamInfo;
     int32 cookie = 0;
@@ -1162,7 +1178,7 @@ inline void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
     // blocking synchronously here is completely safe and won't lock your main SDL loop.
     // With SnakeTracker's look in all programs, the menu is drawn in the pill look (the raised lit row, the rounded corners) only when
     // the control look has the screen behind it; the Tracker icon's menu hands it over, and so does this one now.
-    ShellCpuMenuBegin(pcMenu);
+    ShellCpuMenuBegin(pcMenu, screenClickPoint);
     BMenuItem* chosenAction = pcMenu->Go(screenClickPoint, false, false);
 
     // FIX: Release the safety shield flag instantly when the menu collapses or a selection finishes
