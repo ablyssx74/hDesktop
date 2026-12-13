@@ -357,10 +357,67 @@ struct DockRequest {
     std::vector<uint8> icon; // ... to this picture; empty: back to its own
 };
 
-// The programs the app drawer shows, one by one: those of the system's apps, demos and preferences folders (a program in
-// a folder of its own stands for that folder): the entry, a name to use instead of its own (or none), and its folder.
+// The programs the app drawer shows, one by one: what the user put in their Deskbar menu, then those of the system's apps,
+// demos and preferences folders (a program in a folder of its own stands for that folder): the entry, a name to use instead
+// of its own (or none), and its folder. An item of the user's stands in for a system one of the same name, or for the same
+// file. An entry that is a folder is shown as one.
+
+// One of the user's Deskbar menu folders (deskbar/menu). Its sorting folders (Applications, Preferences...) are looked into;
+// anything else in it, a program, a folder or a link to one, is an item of its own, under the name it has there.
+template<typename Add>
+static void ForEachUserMenuEntry(const BDirectory& from, bool top, Add add) {
+    BDirectory dir(from);
+    dir.Rewind();
+    BEntry entry;
+    while (dir.GetNextEntry(&entry) == B_OK) {
+        char name[B_FILE_NAME_LENGTH];
+        if (entry.GetName(name) != B_OK || name[0] == '.') continue;
+        if (top && entry.IsDirectory() && (strcmp(name, "Applications") == 0 || strcmp(name, "Preferences") == 0
+                || strcmp(name, "Demos") == 0 || strcmp(name, "Desktop applets") == 0)) {
+            ForEachUserMenuEntry(BDirectory(&entry), false, add);
+            continue;
+        }
+        entry_ref ref;
+        if (entry.GetRef(&ref) != B_OK) continue;
+        BEntry target(&ref, true);      // (a link: what it leads to; one that leads nowhere is left out)
+        if (target.InitCheck() != B_OK || !target.Exists()) continue;
+        add(target, static_cast<const char*>(name));
+    }
+}
+
 template<typename Add>
 static void ForEachProgram(Add add) {
+    std::set<std::string> names, files;     // what the user's menu already has
+    const auto lower = [](std::string text) {
+        for (char& c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return text;
+    };
+
+    // The Deskbar menus of the user's: what they added themselves (settings: the one of these that can be written to by hand
+    // on a packaged system), then what their unpackaged and packaged programs put there.
+    const directory_which menus[] = { B_USER_SETTINGS_DIRECTORY, B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY };
+    for (const directory_which which : menus) {
+        BPath menu;
+        if (find_directory(which, &menu) != B_OK || menu.Append("deskbar/menu") != B_OK) continue;
+        ForEachUserMenuEntry(BDirectory(menu.Path()), true, [&](BEntry& entry, const char* name) {
+            BPath at;
+            if (entry.GetPath(&at) != B_OK) return;
+            // (both lists must be kept up: the same name or the same file only once)
+            const bool newName = names.insert(lower(name)).second;
+            if (!files.insert(at.Path()).second || !newName) return;
+            add(entry, name, static_cast<BEntry*>(nullptr));
+        });
+    }
+
+    const auto addSystem = [&](BEntry& entry, const char* name, BEntry* parent) {
+        char own[B_FILE_NAME_LENGTH] = {0};
+        if (name == nullptr && entry.GetName(own) != B_OK) return;
+        BPath at;
+        if (entry.GetPath(&at) != B_OK) return;
+        if (names.count(lower(name != nullptr ? name : own)) != 0 || files.count(at.Path()) != 0) return;
+        add(entry, name, parent);
+    };
+
 	    const char* paths[] = { "/boot/system/apps", "/boot/system/demos", "/boot/system/preferences" };
 
 	    for (int p = 0; p < 3; p++) {
@@ -411,10 +468,10 @@ static void ForEachProgram(Add add) {
 
 	                    // If we found a valid launcher target inside the folder, register it!
 	                    if (bestAppName[0] != '\0') {
-	                        add(bestAppEntry, static_cast<const char*>(bestAppName), &entry);
+	                        addSystem(bestAppEntry, static_cast<const char*>(bestAppName), &entry);
 	                    } else {
 	                        // Fallback: Show the parent folder itself if completely empty of executables
-	                        add(entry, static_cast<const char*>(folderName), static_cast<BEntry*>(nullptr));
+	                        addSystem(entry, static_cast<const char*>(folderName), static_cast<BEntry*>(nullptr));
 	                    }
 	                }
 	            }
@@ -422,7 +479,7 @@ static void ForEachProgram(Add add) {
 	                // Top level system preferences and apps (but one that another stands in for)
 	                BPath at;
 	                if (entry.GetPath(&at) == B_OK && IsReplacedProgram(at.Path())) continue;
-	                add(entry, static_cast<const char*>(nullptr), static_cast<BEntry*>(nullptr));
+	                addSystem(entry, static_cast<const char*>(nullptr), static_cast<BEntry*>(nullptr));
 	            }
 	        }
 	    }

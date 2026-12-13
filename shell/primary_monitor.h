@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <Application.h>
+#include <Messenger.h>
 #include <OS.h>
 #include <Screen.h>
 #include <image.h>
@@ -89,5 +90,9 @@ static void WatchPrimaryMonitor() {
         seen = 0;
         return;
     }
-    if (++seen >= 2) restarting = RestartHDesktopProgram();
+    if (++seen < 2) return;
+    // Tracker stretches the desktop's picture when the screen changes size (it only places a centred one anew), so it no
+    // longer matches what is drawn here: asked to read its backgrounds again, it draws the picture for the new size.
+    if (whole != gWholeScreen) BMessenger("application/x-vnd.Be-TRAK").SendMessage('Tbgr');
+    restarting = RestartHDesktopProgram();
 }

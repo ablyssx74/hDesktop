@@ -6199,15 +6199,25 @@ static const BBitmap* DesktopWallpaperRegion(BRect region) {
     return out;
 }
 
+// The menu of a folder in the drawer (defined with the Tracker icon's menu, further down). While it is up the drawer stays.
+static void OpenDrawerFolderMenu(const entry_ref& folder, BPoint where, const BMessenger& drawer);
+static int32 gDrawerFolderMenuOpen = 0;
+static bool CloseDrawerFolderMenuUnlessAt(BPoint screen);     // false: the pointer is in that menu, or there is none
+
 class DrawerView : public BView {
 public:
     struct DrawerItem {
         BString    name;
         entry_ref  ref;
         BBitmap*   icon;
+        bool       folder;      // resting the pointer on it opens a menu of what is in it
     };
 
     BList fItemsList;
+    const DrawerItem* fRestsOn = nullptr;   // the folder the pointer is on (its menu opens once, after a moment)
+    BMessageRunner* fRestTimer = nullptr;
+    const DrawerItem* fMenuOf = nullptr;    // the folder whose menu was last opened
+    int32 fAwayTicks = 0;
 
     // The Snake look (Snake Tracker's pill look, when its preference is on): a lavender panel in the Selector Color's light
     // tint, with raised pills for the buttons, the title, the section tabs and the hovered app.
@@ -6475,6 +6485,7 @@ public:
     }
 
     ~DrawerView() {
+        delete fRestTimer;
         for (std::map<uint64_t, BBitmap*>::iterator it = fPillCache.begin(); it != fPillCache.end(); ++it)
             delete it->second;
         for (int32 i = 0; i < fItemsList.CountItems(); i++) {
@@ -6486,7 +6497,66 @@ public:
         }
     }
 
+    // The item whose cell a point is in, and that cell (the same grid as the drawing and the clicks).
+    DrawerItem* ItemUnder(BPoint point, BRect* cell = nullptr) {
+        const float itemW = 100.0f, itemH = 110.0f, startX = 30.0f, spacingX = 24.0f, spacingY = 20.0f;
+        float currentY = 115.0f;
+        int32 cols = static_cast<int32>((Bounds().Width() - (startX * 2.0f)) / (itemW + spacingX));
+        if (cols < 1) cols = 1;
+        std::vector<DrawerItem*> lists[2];
+        for (int32 i = 0; i < fItemsList.CountItems(); i++) {
+            DrawerItem* item = (DrawerItem*)fItemsList.ItemAt(i);
+            BPath path(&item->ref);
+            lists[gFavoritePaths.count(path.Path() != nullptr ? path.Path() : "") != 0 ? 0 : 1].push_back(item);
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 0 && lists[0].empty()) continue;
+            currentY += 25.0f;
+            for (size_t i = 0; i < lists[pass].size(); i++) {
+                const float x = startX + (i % cols) * (itemW + spacingX);
+                const float y = currentY + (i / cols) * (itemH + spacingY);
+                const BRect bounds(x, y, x + itemW, y + itemH);
+                if (bounds.Contains(point)) {
+                    if (cell != nullptr) *cell = bounds;
+                    return lists[pass][i];
+                }
+            }
+            currentY += ((lists[pass].size() + cols - 1) / cols) * (itemH + spacingY) + 15.0f;
+        }
+        return nullptr;
+    }
+
+    // The pointer moved: resting on a folder for a moment opens its menu.
+    void WatchForFolder(BPoint point, uint32 transit) {
+        DrawerItem* item = (transit == B_EXITED_VIEW || transit == B_OUTSIDE_VIEW) ? nullptr : ItemUnder(point);
+        if (item != nullptr && !item->folder) item = nullptr;
+        if (item == fRestsOn) return;
+        fRestsOn = item;
+        delete fRestTimer;
+        fRestTimer = nullptr;
+        if (item == nullptr) return;
+        BMessage rested('fhov');
+        fRestTimer = new BMessageRunner(BMessenger(this), &rested, 400000, 1);
+    }
+
+    // While a folder's menu is up (asked by the window, ten times a second): the pointer on another item, outside the menu,
+    // closes it, and resting there on a folder opens that one's.
+    void CheckFolderMenu() {
+        BPoint at;
+        uint32 buttons = 0;
+        GetMouse(&at, &buttons, false);
+        const BPoint screen = ConvertToScreen(at);
+        const DrawerItem* item = Window()->Frame().Contains(screen) ? ItemUnder(at) : nullptr;
+        if (item == nullptr || item == fMenuOf) { fAwayTicks = 0; return; }
+        if (++fAwayTicks < 2 || !CloseDrawerFolderMenuUnlessAt(screen)) return;
+        fAwayTicks = 0;
+        fMenuOf = nullptr;
+        fRestsOn = nullptr;
+        WatchForFolder(at, B_INSIDE_VIEW);
+    }
+
     virtual void MouseMoved(BPoint point, uint32 transit, const BMessage* message) {
+        WatchForFolder(point, transit);
         // Leaving the window no longer closes it here: HaikuAppDrawerWindow's own
         // 100ms poll does that after a short grace period, so a brief slip past
         // the edge doesn't lose the drawer.
@@ -6540,6 +6610,7 @@ public:
 	    DrawerItem* item = new DrawerItem();
 	    item->name = name;
 	    entry.GetRef(&item->ref);
+	    item->folder = entry.IsDirectory();
 
 	    item->icon = new BBitmap(BRect(0, 0, 47, 47), B_RGBA32);
 	    bool iconLoaded = false;
@@ -6556,6 +6627,14 @@ public:
 	                iconLoaded = true;
 	            }
 	        }
+	    }
+
+	    // (a folder without an icon of its own: the system's folder icon. BNodeInfo::GetTrackerIcon() refuses this size.)
+	    if (!iconLoaded && item->folder) {
+	        BNode folderNode(&entry);
+	        BNodeInfo folderInfo(&folderNode);
+	        iconLoaded = folderInfo.GetIcon(item->icon, B_LARGE_ICON) == B_OK
+	            || BMimeType("application/x-vnd.Be-directory").GetIcon(item->icon, B_LARGE_ICON) == B_OK;
 	    }
 
 	    // 1. Try to read the native icon from the executable binary itself
@@ -6844,6 +6923,22 @@ public:
 		            break;
 		        }
 
+
+		        case 'fhov': {
+		            BPoint at;
+		            uint32 buttons = 0;
+		            GetMouse(&at, &buttons, false);
+		            BRect cell;
+		            DrawerItem* item = ItemUnder(at, &cell);
+		            if (item != nullptr && item == fRestsOn && buttons == 0 && atomic_get(&gDrawerFolderMenuOpen) == 0) {
+		                fMenuOf = item;
+		                fAwayTicks = 0;
+		                // beside the icon, so that it stays in view
+		                OpenDrawerFolderMenu(item->ref, ConvertToScreen(BPoint(cell.left + cell.Width() / 2.0f + 30.0f,
+		                    cell.top + 15.0f)), BMessenger(Window()));
+		            }
+		            break;
+		        }
 
 		        case B_MOUSE_WHEEL_CHANGED: {
 		            float deltaY = 0.0f;
@@ -7293,6 +7388,12 @@ public:
         switch (message->what) {
             case 'tick': {
                 if (IsHidden()) return;
+
+                if (atomic_get(&gDrawerFolderMenuOpen) != 0) {     // (a folder's menu is up: the drawer stays)
+                    fLeftTime = 0;
+                    if (DrawerView* view = dynamic_cast<DrawerView*>(FindView("DrawerView"))) view->CheckFolderMenu();
+                    break;
+                }
 
                 BPoint screenMousePos;
                 uint32 buttons;
@@ -18085,6 +18186,90 @@ void LoadConfiguration() {
 // ASYNC CPU MENU RUNNER
 // =========================================================================
 static void ShellCpuMenuBegin(BMenu* menu, BPoint where) { HaikuGlDesktopEngine::SnakeMenuTiles::BeginAt(menu, where); }
+
+// A folder's menu in the drawer: Tracker's own navigation menu of what is in it, as on the dock's Tracker icon.
+struct DrawerFolderMenu {
+    entry_ref folder;
+    BPoint where;
+    BMessenger drawer;
+};
+
+static BLocker gDrawerMenuLock("drawer folder menu");
+static BMenu* gDrawerMenu = nullptr;    // the one that is up
+
+static bool CloseDrawerFolderMenuUnlessAt(BPoint screen) {
+    BAutolock lock(gDrawerMenuLock);
+    if (gDrawerMenu == nullptr) return false;
+    // down the open submenus: the pointer in any of them leaves the menu up
+    BMenu* deepest = nullptr;
+    for (BMenu* menu = gDrawerMenu; menu != nullptr;) {
+        BWindow* window = menu->Window();
+        if (window == nullptr) break;
+        if (window->Frame().Contains(screen)) return false;
+        deepest = menu;
+        BMenu* next = nullptr;
+        for (int32 i = 0; i < menu->CountItems() && next == nullptr; i++) {
+            BMenu* sub = menu->SubmenuAt(i);
+            if (sub != nullptr && sub->Window() != nullptr) next = sub;
+        }
+        menu = next;
+    }
+    if (deepest == nullptr) return false;
+    // Esc to the deepest one, which closes the whole of it (a menu has no other way to be closed from outside)
+    BMessage escape(B_KEY_DOWN);
+    escape.AddString("bytes", "\x1b");
+    BMessenger(deepest, deepest->Window()).SendMessage(&escape);
+    return true;
+}
+
+static int32 DrawerFolderMenuThread(void* cookie) {
+    DrawerFolderMenu* args = static_cast<DrawerFolderMenu*>(cookie);
+    BMessenger tracker("application/x-vnd.Be-TRAK");
+
+    BPopUpMenu* menu = new BPopUpMenu("", false, false);
+    menu->SetRadioMode(false);
+    BPrivate::BNavMenu* contents = new BPrivate::BNavMenu("folder", B_REFS_RECEIVED, tracker);
+    contents->SetNavDir(&args->folder);
+    contents->AttachedToWindow();
+    snooze(10000);
+    while (contents->CountItems() > 0) {
+        BMenuItem* item = contents->RemoveItem(static_cast<int32>(0));
+        if (item == nullptr) break;
+        menu->AddItem(item);
+    }
+    if (menu->CountItems() == 0) {
+        BMessage* open = new BMessage(B_REFS_RECEIVED);
+        open->AddRef("refs", &args->folder);
+        menu->AddItem(new BMenuItem("Open", open));
+    }
+
+    HaikuGlDesktopEngine::SnakeMenuTiles::Begin(menu, args->where);
+    { BAutolock lock(gDrawerMenuLock); gDrawerMenu = menu; }
+    BMenuItem* chosen = menu->Go(args->where, false, true);     // (stays up: nothing is held down)
+    { BAutolock lock(gDrawerMenuLock); gDrawerMenu = nullptr; }
+    if (chosen != nullptr && chosen->Message() != nullptr && chosen->Message()->what == B_REFS_RECEIVED) {
+        tracker.SendMessage(chosen->Message());
+        args->drawer.SendMessage(B_QUIT_REQUESTED);
+    }
+#ifdef IS_HAIKU_32BIT
+    HaikuGlDesktopEngine::SnakeMenuTiles::RefreshCache(600);
+#endif
+    delete contents;
+    delete menu;
+    delete args;
+    atomic_set(&gDrawerFolderMenuOpen, 0);
+    return B_OK;
+}
+
+static void OpenDrawerFolderMenu(const entry_ref& folder, BPoint where, const BMessenger& drawer) {
+    if (atomic_test_and_set(&gDrawerFolderMenuOpen, 1, 0) != 0) return;
+    DrawerFolderMenu* args = new DrawerFolderMenu{ folder, where, drawer };
+    const thread_id thread = spawn_thread(DrawerFolderMenuThread, "drawer folder menu", B_NORMAL_PRIORITY, args);
+    if (thread < 0 || resume_thread(thread) != B_OK) {
+        delete args;
+        atomic_set(&gDrawerFolderMenuOpen, 0);
+    }
+}
 static void ShellCpuMenuLevel(BMenu* menu) { HaikuGlDesktopEngine::SnakeMenuTiles::Level(menu); }
 static void ShellCpuMenuDone(void* engine) { if (engine != nullptr) static_cast<HaikuGlDesktopEngine*>(engine)->fCpuMenuIsActive = false; }
 
