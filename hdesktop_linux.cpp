@@ -12817,30 +12817,52 @@ static std::string Pick(const std::set<std::string>& sources, const std::vector<
     return "";
 }
 
-// Picks the next picture (in a thread: it may be a download) and puts it on the desktop. `workspace`: the workspace it is for
-// when every workspace has a picture of its own, else empty.
-static void Next(const std::string& workspace = "") {
+// Picks the next picture (in a thread: it may be a download) and puts it on the desktop. `workspace`: the workspace you are on
+// when every workspace has a picture of its own, else empty. `everyWorkspace` (the timer and "Next picture"): the other
+// workspaces get a new picture too, each its own, shown when you go to them; off, only `workspace` gets one (it had none yet).
+static void Next(const std::string& workspace = "", bool everyWorkspace = true) {
     if (!Available() || sBusy.exchange(true)) return;
     const std::set<std::string> sources = gSettings.wallpaperSources;
     const std::vector<std::string> folders = gSettings.wallpaperFolders;
     const bool random = gSettings.wallpaperRandom;
     const int index = gSettings.wallpaperIndex;
     const std::string avoid = sCurrentId;
+    std::vector<std::string> targets = {workspace};
+    if (!workspace.empty() && everyWorkspace)
+        for (const auto& w : gWorkspaces.List())
+            if (!w.id.empty() && w.id != workspace) targets.push_back(w.id);
     SetStatus("Choosing a picture...");
 
     std::thread([=]() {
-        std::string id, problem;
+        std::set<std::string> taken;
         int nextIndex = index;
-        const std::string file = Pick(sources, folders, random, index, avoid, &id, &nextIndex, &problem);
-        RunLater([=]() {
-            sBusy = false;
-            if (file.empty()) { SetStatus(problem); return; }
-            gSettings.wallpaperIndex = nextIndex;
-            sCurrentId = id;
-            if (!workspace.empty()) { gWallpaperByWorkspace[workspace] = file; SaveConfiguration(); }
-            ApplyFile(file);
-            SetStatus("");
-        });
+        std::string lastAvoid = avoid;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            std::string id, problem, file;
+            // (not the picture another workspace just got, when the sources have enough of them)
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                int after = nextIndex;
+                id.clear();
+                file = Pick(sources, folders, random, nextIndex, lastAvoid, &id, &after, &problem);
+                nextIndex = after;
+                if (file.empty() || taken.count(file) == 0) break;
+            }
+            if (!file.empty()) taken.insert(file);
+            if (!id.empty()) lastAvoid = id;
+            const std::string target = targets[i];
+            const bool last = i + 1 == targets.size();
+            const int indexNow = nextIndex;
+            RunLater([=]() {
+                if (last) sBusy = false;
+                if (file.empty()) { if (i == 0 || last) SetStatus(problem); return; }
+                gSettings.wallpaperIndex = indexNow;
+                sCurrentId = id;
+                if (!target.empty()) { gWallpaperByWorkspace[target] = file; SaveConfiguration(); }
+                // (only the workspace in front can be shown; it may not be the one this started on)
+                if (target.empty() || target == gWorkspaces.ActiveId()) ApplyFile(file);
+                SetStatus(last ? "" : "Choosing pictures for the other workspaces...");
+            });
+        }
     }).detach();
 }
 
@@ -12866,7 +12888,7 @@ static void WorkspaceChanged() {
     sLastWorkspace = id;
     auto it = gWallpaperByWorkspace.find(id);
     if (it != gWallpaperByWorkspace.end() && access(it->second.c_str(), R_OK) == 0) ApplyFile(it->second);
-    else Next(id);
+    else Next(id, false);
 }
 
 // "Add folder...": the desktop's own folder chooser.
@@ -14397,7 +14419,7 @@ private:
                 check("A picture of its own on each workspace", &gSettings.wallpaperPerWorkspace, 40, true,
                     gWorkspaces.Available(), nullptr, []() {
                         Wallpaper::Schedule();
-                        // (the workspace you are on gets its picture now; the others when you go to them)
+                        // (the workspace you are on gets its picture now; the others when you go to them, or at the next change)
                         if (gSettings.wallpaperPerWorkspace) { Wallpaper::ApplyFill(); Wallpaper::WorkspaceChanged(); }
                     });
                 y += 6;
