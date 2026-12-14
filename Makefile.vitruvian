@@ -13,7 +13,14 @@ VOS := $(shell pkg-config --cflags vos)
 CXXFLAGS = -O2 -w $(VOS) -DHD_VITRUVIAN -DAPP_LOCAL_VERSION=\"v$(VERSION)\" -Icompat -I. -I./tracker $(EXTRA_CPPFLAGS) $(PRIVATE)
 LIBS = $(EXTRA_LDFLAGS) -lbe -lgame -ltracker -ltranslation -lSDL2 -lGL -lGLU -llocalestub -lcurl -lroot
 
-all: $(OUT)/hdesktop $(OUT)/hDesktopTrayHelper
+all: $(OUT)/hdesktop $(OUT)/hDesktopTrayHelper $(OUT)/hDesktopUpdateHelper
+
+# "Get Themes" runs this: it downloads the icon themes' package and has apt install it.
+$(OUT)/hDesktopUpdateHelper: update_helper.cpp update_helper.h update_helper.rdef
+	@mkdir -p $(OUT)
+	$(CXX) -O2 -w $(VOS) -DHD_VITRUVIAN -I. $(PRIVATE) -o $@ update_helper.cpp $(EXTRA_LDFLAGS) -lbe -lcurl -lroot
+	rc -o $(OUT)/update_helper.rsrc update_helper.rdef
+	xres -o $@ $(OUT)/update_helper.rsrc
 
 # The tray helper is loaded into the Deskbar: a shared library here (dlopen takes no program).
 $(OUT)/hDesktopTrayHelper: tray_helper.cpp shell/tray_helper.h tray_helper.rdef

@@ -90,6 +90,20 @@ static void TeamNameAndIcon(const team_info& teamInfo, BString& name, BBitmap** 
     *icon = bitmap;
 }
 
+#ifdef HD_VITRUVIAN
+// The same name without the icon, for the lists of teams. Here a team's own name is Linux's ("ksoftirqd/0",
+// "kworker/0:1-events"), of which the part after the last slash says nothing.
+static void TeamRowName(const team_info& teamInfo, char* name, size_t size) {
+    app_info info;
+    if (be_roster->GetRunningAppInfo(teamInfo.team, &info) == B_OK) {
+        strlcpy(name, info.ref.name, size);
+        return;
+    }
+    strlcpy(name, teamInfo.args, size);
+    for (size_t len = std::strlen(name); len > 0 && name[len - 1] == ' '; len--) name[len - 1] = '\0';
+}
+#endif
+
 struct CpuMenuArgs {
     void* engine;       // (the host's: handed back to ShellCpuMenuDone)
     int32 winX;
@@ -637,7 +651,7 @@ public:
         killTeamMsg->AddInt32("target_thread", team);
         killTeamMsg->AddString("target_name", name);
 
-        char killLabel[B_OS_NAME_LENGTH + 32];
+        char killLabel[160];
         std::snprintf(killLabel, sizeof(killLabel), "Force Kill \xE2\x80\x9C%s\xE2\x80\x9D\xE2\x80\xA6", name);
         AddItem(new BMenuItem(killLabel, killTeamMsg));
         AddSeparatorItem();
@@ -759,9 +773,14 @@ public:
         while (get_next_team_info(&teamCookie, &tInfo) == B_OK) {
             if (tInfo.team <= 0 || std::strlen(tInfo.name) == 0) continue;
 
+#ifdef HD_VITRUVIAN
+            char cleanName[128];
+            TeamRowName(tInfo, cleanName, sizeof(cleanName));
+#else
             char cleanName[B_OS_NAME_LENGTH];
             const char* lastSlash = std::strrchr(tInfo.name, '/');
             std::strncpy(cleanName, lastSlash ? lastSlash + 1 : tInfo.name, sizeof(cleanName));
+#endif
 
             // Extract the tracker icon asset for the layout size framework on launch
             BBitmap* processIcon = nullptr;
@@ -823,6 +842,9 @@ private:
         bigtime_t lastTimeSample;
     };
     std::map<team_id, CachedProcessState> fProcessHistoryMap;
+#ifdef HD_VITRUVIAN
+    std::map<team_id, std::string> fTeamNames;
+#endif
 };
 
 
@@ -838,7 +860,7 @@ void BRealtimeCpuMenu::Pulse() {
     struct DisplayElement {
         team_id teamId;
         double calculatedCpu;
-        char name[B_OS_NAME_LENGTH];
+        char name[128];
     };
     std::vector<DisplayElement> currentPassList;
 
@@ -853,8 +875,18 @@ void BRealtimeCpuMenu::Pulse() {
         element.teamId = tInfo.team;
         element.calculatedCpu = 0.0; // Default fallback for newly discovered processes
 
+#ifdef HD_VITRUVIAN
+        // (asked once for each team: it is a question to the roster)
+        std::string& known = fTeamNames[tInfo.team];
+        if (known.empty()) {
+            TeamRowName(tInfo, element.name, sizeof(element.name));
+            known = element.name;
+        }
+        strlcpy(element.name, known.c_str(), sizeof(element.name));
+#else
         const char* lastSlash = std::strrchr(tInfo.name, '/');
         std::strncpy(element.name, lastSlash ? lastSlash + 1 : tInfo.name, sizeof(element.name));
+#endif
 
         // Loop through ALL threads belonging to this team and sum their runtimes
         thread_info thInfo;
@@ -893,6 +925,9 @@ void BRealtimeCpuMenu::Pulse() {
             }
         }
         if (!stillExists) {
+#ifdef HD_VITRUVIAN
+            fTeamNames.erase(mapIter->first);
+#endif
             mapIter = fProcessHistoryMap.erase(mapIter);
         } else {
             ++mapIter;
@@ -909,7 +944,7 @@ void BRealtimeCpuMenu::Pulse() {
     // 4. Update existing graphical bars or create new ones complete with system icons!
     int32 index = 0;
     for (const auto& entry : currentPassList) {
-        char rowText[B_OS_NAME_LENGTH + 16];
+        char rowText[sizeof(entry.name)];
         std::snprintf(rowText, sizeof(rowText), "%s", entry.name);
 
         BCpuBarMenuItem* item = dynamic_cast<BCpuBarMenuItem*>(ItemAt(index));
@@ -947,7 +982,9 @@ void BRealtimeCpuMenu::Pulse() {
         }
 
         index++;
+#ifndef HD_VITRUVIAN   // (the first 45 here are all Linux's kernel threads: the programs would never be listed)
         if (index >= 45) break;
+#endif
     }
 
 
@@ -1091,6 +1128,11 @@ inline void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
             appName = appName.substr(0, firstSpace);
         }
 
+#ifdef HD_VITRUVIAN
+        app_info running;
+        if (be_roster->GetRunningAppInfo(teamInfo.team, &running) != B_OK) continue;
+        appName = running.ref.name;
+#endif
         if (appName.empty() || teamInfo.team == 1 || appName == "kernel") {
             continue;
         }

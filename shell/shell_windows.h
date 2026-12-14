@@ -14,6 +14,15 @@ static bool IsWineSignature(const std::string& signature) {
     return signature == kWineSignature || signature == kWineShimSignature;
 }
 
+// Whether a team has its program's own picture saved (wine-icons/<team>.wicn). On Vitruvian that team is the window
+// server vos-wine starts for each Windows program.
+static bool MayHaveSavedWineIcon(const std::string& signature) {
+#ifdef HD_VITRUVIAN
+    if (signature.rfind("application/x-vnd.haiway-", 0) == 0) return true;
+#endif
+    return IsWineSignature(signature);
+}
+
 static bool TeamHasUserWindow(team_id team) {
     int32 workspaces = count_workspaces();
     for (int32 ws = 0; ws < workspaces; ++ws) {

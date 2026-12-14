@@ -37,6 +37,18 @@
 
 #include "update_helper.h"
 
+#ifdef HD_VITRUVIAN
+// Here the packages are .deb files that apt installs, and only "Get Themes" comes this way (updates come with Ablyss Package
+// Manager). The themes' package has a release of its own.
+#define HDESKTOP_UPDATE_INSTALLER "apt"
+#define HDESKTOP_UPDATE_PKGMAN "/usr/bin/pkexec /usr/bin/apt-get install -y"
+#define HDESKTOP_UPDATE_APP "/system/apps/hdesktop"
+#define ICON_THEMES_RELEASE "https://api.github.com/repos/ablyssx74/hdesktop/releases/tags/vitruvian-icon-themes-2"
+#define ICON_THEMES_DOWNLOADS "https://github.com/ablyssx74/hdesktop/releases/download/vitruvian-icon-themes-"
+#else
+#define HDESKTOP_UPDATE_INSTALLER "pkgman"
+#endif
+
 // (a test build may point these elsewhere)
 #ifndef HDESKTOP_UPDATE_RELEASES
 #define HDESKTOP_UPDATE_RELEASES "https://api.github.com/repos/ablyssx74/hdesktop/releases/tags/"
@@ -267,8 +279,13 @@ static bool FindPackage(const std::string& answer, const std::string& version, P
     BString start("hdesktop-");
     start << version.c_str() << "-";
     if (sThemes) {
+#ifdef HD_VITRUVIAN
+        start = "snaketracker-icon-themes_";
+        ending = "_all.deb";
+#else
         start = "snake_icon_themes-";
         ending = "-any.hpkg";
+#endif
     }
     BMessage release, assets, asset;
     if (BPrivate::BJson::Parse(answer.c_str(), release) != B_OK || release.GetBool("draft", false)
@@ -479,7 +496,7 @@ public:
                 fBusy = true;
                 fInstall->SetEnabled(false);
                 fClose->SetEnabled(false);
-                fStatus->SetText("Installing with pkgman" B_UTF8_ELLIPSIS);
+                fStatus->SetText("Installing with " HDESKTOP_UPDATE_INSTALLER B_UTF8_ELLIPSIS);
                 Start(_Install);
                 break;
             case kMsgRestart:
@@ -639,7 +656,7 @@ private:
         const std::string command = std::string(HDESKTOP_UPDATE_PKGMAN) + " '" + path + "' 2>&1 </dev/null";
         FILE* pipe = popen(command.c_str(), "r");
         if (pipe == nullptr) {
-            Say(kMsgFailed, "pkgman could not be started.");
+            Say(kMsgFailed, HDESKTOP_UPDATE_INSTALLER " could not be started.");
             return;
         }
         char line[512];
@@ -658,7 +675,7 @@ private:
             unlink(path.c_str());        // (pkgman has its own copy)
             Say(kMsgInstalled, "");
         } else {
-            const std::string text = "pkgman could not install it: " + last;
+            const std::string text = HDESKTOP_UPDATE_INSTALLER " could not install it: " + last;
             Say(kMsgFailed, text.c_str());
         }
     }
@@ -732,7 +749,7 @@ public:
         }
         BString question;
         if (sThemes) {
-            question << "Download the icon themes (Nuvola, IcOsX, Gartoon and Kids) from hDesktop's releases on GitHub?\n\n"
+            question << "Download the icon themes (Nuvola, Crystal, IcOsX, Gartoon, McClintock, zuMi and Kids) from hDesktop's releases on GitHub?\n\n"
                 "The checksum is checked, and the package is installed only when you say so.";
         } else {
         question << "A newer version of hDesktop is available: " << fVersion.c_str();

@@ -1990,8 +1990,18 @@ static std::vector<std::string> DeskbarAddonImages(team_id team) {
     image_info info;
     int32 cookie = 0;
     while (get_next_image_info(team, &cookie, &info) == B_OK) {
+#ifdef HD_VITRUVIAN
+        // Vitruvian calls every loaded file a library, add-ons too: all but the program itself and the Linux libraries
+        if (info.type != B_ADD_ON_IMAGE && info.type != B_LIBRARY_IMAGE) continue;
+        std::string path(info.name);
+        const size_t leaf = path.rfind('/');
+        if (leaf == std::string::npos || path.compare(leaf + 1, 3, "lib") == 0 || path.find("/x86_64-linux-gnu/") != std::string::npos
+            || path.compare(0, 6, "/memfd") == 0)
+            continue;
+#else
         if (info.type != B_ADD_ON_IMAGE) continue;
         std::string path(info.name);
+#endif
         // (not the system's own kinds of add-on: the control look, the decorators and so on. A program's own add-on is in a folder
         // of its name, like hrecord's /boot/system/add-ons/hrecord/hrecord_tray, which holds the icon its tray item draws.)
         const size_t at = path.find("/add-ons/");
@@ -11803,7 +11813,7 @@ void SyncDockWithRunningDeskbarApps() {
                     reusedTexture = true;
                 }
             }
-            if (openApp.iconStamp == 0 && IsWineSignature(appSignature)) {
+            if (openApp.iconStamp == 0 && MayHaveSavedWineIcon(appSignature)) {
                 // A Windows program's own icon, which Wine saves for its team; it may come, or change, after the entry
                 struct stat saved;
                 const std::string file = SavedWineIconPath(id);
