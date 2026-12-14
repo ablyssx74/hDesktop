@@ -2962,7 +2962,14 @@ static bool DrawThemedKindIcon(const char* path, BBitmap* bitmap) {
     BFile file(path, B_READ_ONLY);   // (a folder does not open, and keeps its own ways)
     BNodeInfo node(&file);
     char kind[B_MIME_TYPE_LENGTH];
-    if (file.InitCheck() != B_OK || !file.IsFile() || node.InitCheck() != B_OK || node.GetType(kind) != B_OK) return false;
+    if (file.InitCheck() != B_OK || !file.IsFile() || node.InitCheck() != B_OK) return false;
+    if (node.GetType(kind) != B_OK) {
+        // (a file nothing has labelled yet, as programs installed from a .deb are on Vitruvian: the kind Tracker would find)
+        entry_ref ref;
+        BMimeType guessed;
+        if (get_ref_for_path(path, &ref) != B_OK || BMimeType::GuessMimeType(&ref, &guessed) != B_OK) return false;
+        strlcpy(kind, guessed.Type(), sizeof(kind));
+    }
 
     uint8* vector = nullptr;
     size_t length = 0;
@@ -2971,8 +2978,13 @@ static bool DrawThemedKindIcon(const char* path, BBitmap* bitmap) {
     delete[] vector;
     vector = nullptr;
     BAppFileInfo app(&file);
+    vector = nullptr;
     const bool appVector = app.InitCheck() == B_OK && app.GetIcon(&vector, &length) == B_OK;
+    // (a program's own icon may be in its resources only, a .deb carrying no attributes, as on Vitruvian:
+    // BNodeInfo::GetTrackerIcon() does not look there and would give the kind's small icon)
+    const bool drawn = !nodeVector && appVector && BIconUtils::GetVectorIcon(vector, length, bitmap) == B_OK;
     delete[] vector;
+    if (drawn) return true;
     BBitmap old(BRect(0, 0, B_LARGE_ICON - 1, B_LARGE_ICON - 1), B_CMAP8);
     if (nodeVector || appVector || node.GetIcon(&old, B_LARGE_ICON) == B_OK
         || (app.InitCheck() == B_OK && app.GetIcon(&old, B_LARGE_ICON) == B_OK)) return false;
@@ -10517,7 +10529,15 @@ public:
     DockNativeWindow(BRect frame)
         : BWindow(frame, "hdesktop dock", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
                   B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_AVOID_FRONT | B_AVOID_FOCUS
-                  | (gCompositor ? (uint32)B_TRANSPARENT_WINDOW : 0u), B_ALL_WORKSPACES) {
+                  | (gCompositor ? (uint32)B_TRANSPARENT_WINDOW : 0u)
+#ifdef HD_VITRUVIAN
+                  // app_server brings a window to the front when it is clicked, unless it takes its first click. The dock's
+                  // window is a whole strip of the screen, most of it a picture of the wallpaper: raised, it cut off the
+                  // program windows reaching into that strip. (Haiku sends it back again on the focus it gains there, which
+                  // nothing reports here.)
+                  | B_WILL_ACCEPT_FIRST_CLICK
+#endif
+                  , B_ALL_WORKSPACES) {
         fView = new DockBitmapView(Bounds());
         AddChild(fView);
     }

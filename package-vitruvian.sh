@@ -2,7 +2,7 @@
 # Builds hdesktop-vitruvian_<version>_amd64.deb from out-vitruvian (run make -f Makefile.vitruvian first).
 set -e
 cd "$(dirname "$0")"
-ver=$(tr -d 'v \r\n' < VERSION)-12
+ver=$(tr -d 'v \r\n' < VERSION)-15
 vos=$(dpkg-query -W -f='${Version}' vos)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -22,6 +22,9 @@ resattr -O -o /system/data/hdesktop/hDesktopTrayHelper /system/data/hdesktop/hDe
 resattr -O -o /system/data/hdesktop/hDesktopUpdateHelper /system/data/hdesktop/hDesktopUpdateHelper || true
 END
 chmod 755 "$root/DEBIAN/postinst"
+# the entry in the Deskbar's Applications menu
+mkdir -p "$root/system/data/deskbar/menu/Applications"
+ln -s /system/apps/hdesktop "$root/system/data/deskbar/menu/Applications/hDesktop"
 cat > "$root/DEBIAN/control" <<EOC
 Package: hdesktop-vitruvian
 Version: $ver
