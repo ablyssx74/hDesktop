@@ -2982,11 +2982,15 @@ static bool DrawThemedKindIcon(const char* path, BBitmap* bitmap) {
     const bool appVector = app.InitCheck() == B_OK && app.GetIcon(&vector, &length) == B_OK;
     // (a program's own icon may be in its resources only, a .deb carrying no attributes, as on Vitruvian:
     // BNodeInfo::GetTrackerIcon() does not look there and would give the kind's small icon)
-    const bool drawn = !nodeVector && appVector && BIconUtils::GetVectorIcon(vector, length, bitmap) == B_OK;
+    // An icon kept on the file itself comes before what its resources say: the copy of the window server that vos-wine
+    // makes for a Windows program has the program's icon there, and Wine's glass in its resources.
+    BBitmap old(BRect(0, 0, B_LARGE_ICON - 1, B_LARGE_ICON - 1), B_CMAP8);
+    const bool nodeOld = node.GetIcon(&old, B_LARGE_ICON) == B_OK;
+    const bool drawn = !nodeVector && !nodeOld && appVector
+        && BIconUtils::GetVectorIcon(vector, length, bitmap) == B_OK;
     delete[] vector;
     if (drawn) return true;
-    BBitmap old(BRect(0, 0, B_LARGE_ICON - 1, B_LARGE_ICON - 1), B_CMAP8);
-    if (nodeVector || appVector || node.GetIcon(&old, B_LARGE_ICON) == B_OK
+    if (nodeVector || appVector || nodeOld
         || (app.InitCheck() == B_OK && app.GetIcon(&old, B_LARGE_ICON) == B_OK)) return false;
 
     BPath kept;
@@ -12051,13 +12055,19 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
     std::vector<TaskbarItem> ordered;
     for (const auto& item : fTaskbarWindows)
         if (item.signature == "application/x-vnd.Be-TRAK") ordered.push_back(item);
-    for (const auto& docked : gDockedApps) {
+    bool kept = false;
+    for (auto& docked : gDockedApps) {
         const std::string key = docked.Key();
         bool running = false;
         for (const auto& item : fTaskbarWindows) {
             if (item.dockKey != key) continue;
             ordered.push_back(item);
             running = true;
+            // A Windows program docked without its icon (on Vitruvian, what the dock keeps of it is the window server's
+            // copy): the picture saved for the team that runs now is kept for when it does not.
+            if (MayHaveSavedWineIcon(docked.signature)
+                && (docked.wineIcon.empty() || access(docked.wineIcon.c_str(), R_OK) != 0))
+                kept = KeepWineIcon(item.teamId, docked) || kept;
         }
         if (running) continue;
 
@@ -12087,6 +12097,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
     for (const auto& item : fTaskbarWindows)
         if (item.signature != "application/x-vnd.Be-TRAK" && item.dockKey.empty()) ordered.push_back(item);
     fTaskbarWindows = ordered;
+    if (kept) SaveConfiguration();
 }
 
 
@@ -17572,21 +17583,7 @@ private:
                 app.signature.clear();
                 known = ReadWineLaunch(item.teamId, app);
                 if (known) {
-                    // its icon, which Wine saves for the team, is kept for when it is not running
-                    const std::string saved = SavedWineIconPath(item.teamId);
-                    BPath settings;
-                    if (!saved.empty() && find_directory(B_USER_SETTINGS_DIRECTORY, &settings) == B_OK) {
-                        char name[64];
-                        snprintf(name, sizeof(name), "hdesktop_docked_%08x.wicn",
-                            static_cast<unsigned>(std::hash<std::string>()(app.Key())));
-                        settings.Append(name);
-                        std::ifstream in(saved.c_str(), std::ios::binary);
-                        if (in) {
-                            std::ofstream out(settings.Path(), std::ios::binary | std::ios::trunc);
-                            out << in.rdbuf();
-                            if (out) app.wineIcon = settings.Path();
-                        }
-                    }
+                    KeepWineIcon(item.teamId, app);
                 }
             } else if (known) {
                 // arguments it was started with, if the system kept all of them (it cuts long command lines off)
@@ -17823,6 +17820,24 @@ private:
         snprintf(name, sizeof(name), "wine-icons/%d.wicn", (int)team);
         if (path.Append(name) != B_OK) return std::string();
         return path.Path();
+    }
+
+    // The picture Wine saved for a team, copied to the settings for a docked program: the team's file goes with it.
+    static bool KeepWineIcon(team_id team, DockedApp& app) {
+        const std::string saved = SavedWineIconPath(team);
+        BPath settings;
+        if (saved.empty() || find_directory(B_USER_SETTINGS_DIRECTORY, &settings) != B_OK) return false;
+        std::ifstream in(saved.c_str(), std::ios::binary);
+        if (!in) return false;
+        char name[64];
+        snprintf(name, sizeof(name), "hdesktop_docked_%08x.wicn", static_cast<unsigned>(std::hash<std::string>()(app.Key())));
+        settings.Append(name);
+        std::ofstream out(settings.Path(), std::ios::binary | std::ios::trunc);
+        out << in.rdbuf();
+        out.close();
+        if (!out) return false;
+        app.wineIcon = settings.Path();
+        return true;
     }
 
     // "WICN", width, height (int32), then the pixels (B_RGBA32, not premultiplied).
