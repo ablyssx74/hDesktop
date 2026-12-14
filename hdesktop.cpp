@@ -2144,6 +2144,31 @@ static bool ReadTrayPicture(const BMessage& answer, int32 i, const char* widthNa
 
 static int32 gAskForClock = 0;   // the capture thread: the Deskbar's clock is wanted too
 
+#ifdef HD_VITRUVIAN
+// the pictures come in an area of the helper's (see shell/tray_helper.h): copied into the answer, where the rest looks
+static void UnpackTrayPictures(BMessage& answer) {
+    int32 id;
+    if (answer.FindInt32("area", &id) != B_OK) return;
+    void* address = nullptr;
+    const area_id clone = clone_area("hDesktop tray pictures", &address, B_ANY_ADDRESS, B_READ_AREA, id);
+    if (clone < 0) return;
+    area_info info;
+    if (get_area_info(clone, &info) == B_OK) {
+        const uint8* pictures = static_cast<const uint8*>(address);
+        size_t at = 0;
+        int32 size, smallSize;
+        for (int32 i = 0; answer.FindInt32("pixels size", i, &size) == B_OK
+             && answer.FindInt32("small size", i, &smallSize) == B_OK; ++i) {
+            if (size < 0 || smallSize < 0 || at + size + smallSize > info.size) break;
+            answer.AddData("pixels", B_RAW_TYPE, pictures + at, size, false);
+            answer.AddData("small", B_RAW_TYPE, pictures + at + size, smallSize, false);
+            at += size + smallSize;
+        }
+    }
+    delete_area(clone);
+}
+#endif
+
 static int32 LiveTrayThread(void*) {
     bigtime_t nextCapture = 0, nextAdd = 0;
     int timeouts = 0;
@@ -2226,6 +2251,9 @@ static int32 LiveTrayThread(void*) {
             continue;
         }
         timeouts = 0;
+#ifdef HD_VITRUVIAN
+        UnpackTrayPictures(answer);
+#endif
         if (answer.GetInt32("version", 0) != kTrayHelperVersion) {   // another version's helper: put ours in
             RemoveTrayHelper();
             if (nextAdd < system_time()) nextAdd = 0;

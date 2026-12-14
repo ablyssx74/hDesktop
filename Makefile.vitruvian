@@ -18,7 +18,7 @@ all: $(OUT)/hdesktop $(OUT)/hDesktopTrayHelper
 # The tray helper is loaded into the Deskbar: a shared library here (dlopen takes no program).
 $(OUT)/hDesktopTrayHelper: tray_helper.cpp shell/tray_helper.h tray_helper.rdef
 	@mkdir -p $(OUT)
-	$(CXX) -O2 -w -fPIC -shared $(VOS) -I. $(PRIVATE) -o $@ tray_helper.cpp -lbe
+	$(CXX) -O2 -w -fPIC -shared $(VOS) -DHD_VITRUVIAN -I. $(PRIVATE) -o $@ tray_helper.cpp -lbe
 	rc -o $(OUT)/tray_helper.rsrc tray_helper.rdef
 	xres -o $@ $(OUT)/tray_helper.rsrc
 

@@ -93,10 +93,60 @@ public:
 			_Capture(name, scale, reply);
 		if (message->FindString("tip", &name) == B_OK)
 			_ToolTip(name, reply);
+#ifdef HD_VITRUVIAN
+		_MoveToArea(reply);
+#endif
 		message->SendReply(&reply);
 	}
 
 private:
+#ifdef HD_VITRUVIAN
+	// see shell/tray_helper.h
+	void _MoveToArea(BMessage& reply)
+	{
+		static const char* const kNames[2] = { "pixels", "small" };
+		static const char* const kSizes[2] = { "pixels size", "small size" };
+		const void* data;
+		ssize_t size;
+		size_t total = 0;
+		for (int32 i = 0; reply.FindData("pixels", B_RAW_TYPE, i, &data, &size) == B_OK; i++) {
+			total += size;
+			if (reply.FindData("small", B_RAW_TYPE, i, &data, &size) == B_OK)
+				total += size;
+		}
+		if (total == 0)
+			return;
+		if (total > fAreaSize) {
+			if (fArea >= 0)
+				delete_area(fArea);
+			fAreaSize = (total * 2 + B_PAGE_SIZE - 1) & ~(size_t)(B_PAGE_SIZE - 1);
+			fArea = create_area("hDesktop tray pictures", (void**)&fPictures, B_ANY_ADDRESS, fAreaSize, B_NO_LOCK,
+				B_READ_AREA | B_WRITE_AREA | B_CLONEABLE_AREA);
+			if (fArea < 0) {
+				fAreaSize = 0;
+				return;
+			}
+		}
+		size_t at = 0;
+		for (int32 i = 0; reply.FindData("pixels", B_RAW_TYPE, i, &data, &size) == B_OK; i++) {
+			for (int k = 0; k < 2; k++) {
+				if (reply.FindData(kNames[k], B_RAW_TYPE, i, &data, &size) != B_OK)
+					continue;
+				memcpy(fPictures + at, data, size);
+				at += size;
+				reply.AddInt32(kSizes[k], (int32)size);
+			}
+		}
+		reply.RemoveName("pixels");
+		reply.RemoveName("small");
+		reply.AddInt32("area", fArea);
+	}
+
+	area_id fArea = -1;
+	size_t fAreaSize = 0;
+	uint8* fPictures = NULL;
+
+#endif
 	static int32 _Color(rgb_color color)
 	{
 		return ((int32)color.red << 16) | ((int32)color.green << 8) | color.blue;

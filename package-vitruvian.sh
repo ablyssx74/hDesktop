@@ -2,7 +2,7 @@
 # Builds hdesktop-vitruvian_<version>_amd64.deb from out-vitruvian (run make -f Makefile.vitruvian first).
 set -e
 cd "$(dirname "$0")"
-ver=$(tr -d 'v \r\n' < VERSION)-8
+ver=$(tr -d 'v \r\n' < VERSION)-9
 vos=$(dpkg-query -W -f='${Version}' vos)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
