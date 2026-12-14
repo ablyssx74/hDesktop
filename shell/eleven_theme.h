@@ -638,7 +638,7 @@ public:
         ElevenItem who;
         who.command = 'eusr';
         who.label = fName;
-        who.icon = Kept("/boot/system/apps/AboutSystem");
+        who.icon = Kept(HdPath("/boot/system/apps/AboutSystem"));
         who.area.Set(36, top, 250, top + 38);
         fShown.push_back(who);
         const uint32 buttons[] = { 'qxcf', 'qxrb', 'qxsd' };

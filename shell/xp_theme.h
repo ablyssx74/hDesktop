@@ -547,8 +547,8 @@ private:
                 ? user->pw_gecos : user->pw_name;
             if (!fName.empty()) fName[0] = static_cast<char>(toupper(static_cast<unsigned char>(fName[0])));
         }
-        fFace = fIcons.OfFile("/boot/home");
-        BBitmap* about = FileIcon("/boot/system/apps/AboutSystem", 32);
+        fFace = fIcons.OfFile(HdPath("/boot/home"));
+        BBitmap* about = FileIcon(HdPath("/boot/system/apps/AboutSystem"), 32);
         if (about != nullptr) {
             fFaceBig.reset(about);
             fFace = about;
@@ -572,23 +572,23 @@ private:
             y += kXpSmallRow;
         };
         std::vector<std::string> folders;
-        BDirectory home("/boot/home");
+        BDirectory home(HdPath("/boot/home"));
         BEntry entry;
         while (home.GetNextEntry(&entry) == B_OK) {
             char name[B_FILE_NAME_LENGTH];
-            if (entry.GetName(name) == B_OK && name[0] != '.' && BEntry((std::string("/boot/home/") + name).c_str(), true).IsDirectory())
+            if (entry.GetName(name) == B_OK && name[0] != '.' && BEntry((std::string(HdPath("/boot/home/")) + name).c_str(), true).IsDirectory())
                 folders.push_back(name);
         }
         std::sort(folders.begin(), folders.end(),
             [](const std::string& a, const std::string& b) { return strcasecmp(a.c_str(), b.c_str()) < 0; });
         for (size_t i = 0; i < folders.size() && i < 6; ++i)
-            right(folders[i].c_str(), "/boot/home/" + folders[i], "", false);
-        right("Control Panel", "/boot/system/data/deskbar/menu/Preferences", "", true);
-        right("Printers", "/boot/system/preferences/Printers", "", false);
+            right(folders[i].c_str(), HdPath("/boot/home/") + folders[i], "", false);
+        right("Control Panel", HdPath("/boot/system/data/deskbar/menu/Preferences"), "", true);
+        right("Printers", HdPath("/boot/system/preferences/Printers"), "", false);
         right(SHELL_NAME " Settings", "", SHELL_APP_PATH, false, 'qxcf');
-        right("Help and Support", "/boot/system/documentation/userguide/en/contents.html", "", true);
-        right("Search", "/boot/system/apps/TextSearch", "", false);
-        right("Run" B_UTF8_ELLIPSIS, "/boot/system/apps/Terminal", "", false);
+        right("Help and Support", HdPath("/boot/system/documentation/userguide/en/contents.html"), "", true);
+        right("Search", HdPath("/boot/system/apps/TextSearch"), "", false);
+        right("Run" B_UTF8_ELLIPSIS, HdPath("/boot/system/apps/Terminal"), "", false);
 
         // the foot: Restart and Turn Off
         XpItem restart, off;

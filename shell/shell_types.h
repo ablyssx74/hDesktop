@@ -13,7 +13,7 @@
 #define SHELL_NAME "hDesktop"
 #endif
 #ifndef SHELL_APP_PATH
-#define SHELL_APP_PATH "/boot/system/apps/hdesktop"
+#define SHELL_APP_PATH HdPath("/boot/system/apps/hdesktop")
 #endif
 
 #include <algorithm>

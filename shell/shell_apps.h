@@ -34,8 +34,8 @@ static std::string LowerCase(std::string text) {
 // Summit with the GPU: the summit_gpu package's "Summit GPU" starts the same browser with what its GPU drawing needs, and
 // the running program is just Summit to the system, so a docked Summit would start without it. While that package is
 // installed, "Summit GPU" stands in for Summit wherever hDesktop lists or starts programs.
-static const char* const kSummitPath = "/boot/system/apps/Summit";
-static const char* const kSummitGpuPath = "/boot/system/apps/Summit GPU";
+static const char* const kSummitPath = HdPath("/boot/system/apps/Summit");
+static const char* const kSummitGpuPath = HdPath("/boot/system/apps/Summit GPU");
 static const char* const kSummitGpuName = "Summit GPU";
 static const char* const kSummitSignature = "application/x-vnd.Kunanyi-Summit";
 
@@ -125,8 +125,8 @@ static std::string StableAppPath(const std::string& path) {
     const size_t self = path.find("/.self/");
     if (self == std::string::npos) return path;
     const std::string rest = path.substr(self + 7);
-    const char* const bases[2] = { "/boot/system/", "/boot/home/config/" };
-    const int first = path.compare(0, 11, "/boot/home/") == 0 ? 1 : 0;
+    const char* const bases[2] = { HdPath("/boot/system/"), HdPath("/boot/home/config/") };
+    const int first = path.compare(0, 11, HdPath("/boot/home/")) == 0 ? 1 : 0;
     for (int i = 0; i < 2; ++i) {
         const std::string candidate = bases[(first + i) % 2] + rest;
         if (BEntry(candidate.c_str()).Exists()) return candidate;
@@ -183,10 +183,10 @@ static std::string ChosenIconKeyOfPath(const std::string& path) {
     BPath at;
     // (a program in a folder of its own stands for the folder; not the folders that hold all programs)
     const bool inOwnFolder = target.GetParent(&folder) == B_OK && folder.GetPath(&at) == B_OK
-        && strcmp(at.Path(), "/boot/system/apps") != 0 && strcmp(at.Path(), "/boot/system/preferences") != 0
-        && strcmp(at.Path(), "/boot/system/demos") != 0 && strcmp(at.Path(), "/boot/system/bin") != 0
-        && strcmp(at.Path(), "/boot/system") != 0 && strcmp(at.Path(), "/boot") != 0
-        && strncmp(at.Path(), "/boot/home/config/non-packaged/", 31) != 0;
+        && strcmp(at.Path(), HdPath("/boot/system/apps")) != 0 && strcmp(at.Path(), HdPath("/boot/system/preferences")) != 0
+        && strcmp(at.Path(), HdPath("/boot/system/demos")) != 0 && strcmp(at.Path(), HdPath("/boot/system/bin")) != 0
+        && strcmp(at.Path(), HdPath("/boot/system")) != 0 && strcmp(at.Path(), HdPath("/boot")) != 0
+        && strncmp(at.Path(), HdPath("/boot/home/config/non-packaged/"), 31) != 0;
     return ChosenIconKeyOfProgram(target, inOwnFolder ? &folder : nullptr);
 }
 
@@ -297,7 +297,7 @@ static void LaunchDockedApp(const DockedApp& app) {
     status_t result = B_ENTRY_NOT_FOUND;
     if (app.wine) {
         // the Wine that ran it, if it is still there
-        const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string("/boot/system/bin/wine");
+        const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string(HdPath("/boot/system/bin/wine"));
         std::vector<std::string> words;
         words.push_back(loader);
         words.push_back("start");
@@ -418,7 +418,7 @@ static void ForEachProgram(Add add) {
         add(entry, name, parent);
     };
 
-	    const char* paths[] = { "/boot/system/apps", "/boot/system/demos", "/boot/system/preferences" };
+	    const char* paths[] = { HdPath("/boot/system/apps"), HdPath("/boot/system/demos"), HdPath("/boot/system/preferences") };
 
 	    for (int p = 0; p < 3; p++) {
 	        BDirectory dir(paths[p]);

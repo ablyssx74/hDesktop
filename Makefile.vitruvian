@@ -1,0 +1,30 @@
+# hDesktop on Vitruvian (make -f Makefile.vitruvian). Needs the SDL2, OpenGL and curl development headers, and SnakeTracker's
+# private headers (PRIVATE_ROOT: a tree with headers/private and src/kits/tracker, the snaketracker folder of
+# ablyssx74/haiku's "vitruvian" branch).
+PRIVATE_ROOT ?= ../snaketracker
+EXTRA_CPPFLAGS ?=
+EXTRA_LDFLAGS ?=
+VERSION := $(shell tr -d 'v \r\n' < VERSION)
+OUT := out-vitruvian
+PRIVATE := -idirafter $(PRIVATE_ROOT)/headers/private \
+	$(foreach d,app interface shared system system/arch/x86_64 tracker,-idirafter $(PRIVATE_ROOT)/headers/private/$(d)) \
+	-idirafter $(PRIVATE_ROOT)/src/kits/tracker
+VOS := $(shell pkg-config --cflags vos)
+CXXFLAGS = -O2 -w $(VOS) -DHD_VITRUVIAN -DAPP_LOCAL_VERSION=\"v$(VERSION)\" -Icompat -I. -I./tracker $(EXTRA_CPPFLAGS) $(PRIVATE)
+LIBS = $(EXTRA_LDFLAGS) -lbe -lgame -ltracker -ltranslation -lSDL2 -lGL -lGLU -llocalestub -lcurl -lroot
+
+all: $(OUT)/hdesktop
+
+$(OUT)/hdesktop.o: hdesktop.cpp $(wildcard shell/*.h *.h) VERSION
+	@mkdir -p $(OUT)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(OUT)/hdesktop: $(OUT)/hdesktop.o hdesktop.rdef VERSION
+	$(CXX) -s -o $@ $< $(LIBS)
+	sed -e 's/@V_MAJOR@/$(word 1,$(subst ., ,$(VERSION)))/' -e 's/@V_MINOR@/$(word 2,$(subst ., ,$(VERSION)))/' \
+		-e 's/@V_MIDDLE@/$(word 3,$(subst ., ,$(VERSION)))/' -e 's/@VERSION@/$(VERSION)/' hdesktop.rdef > $(OUT)/hdesktop.rdef
+	rc -o $(OUT)/hdesktop.rsrc $(OUT)/hdesktop.rdef
+	xres -o $@ $(OUT)/hdesktop.rsrc
+
+clean:
+	rm -rf $(OUT)

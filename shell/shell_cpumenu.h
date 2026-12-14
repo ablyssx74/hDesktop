@@ -1274,7 +1274,7 @@ inline void AsyncCpuMenuRunner::_DisplayCPUGraphMenu() {
 
 
                 case 'pwrS': {
-                        std::system("/boot/system/apps/PowerStatus --toggle &");
+                        std::system(HdPath("/boot/system/apps/PowerStatus --toggle &"));
                     break;
                 }
 

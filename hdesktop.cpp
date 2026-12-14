@@ -48,6 +48,7 @@ extern char** environ;
 #include <GL/glu.h>
 #include <DecoratorPrivate.h>
 #include <memory>
+#include "compat/hd_paths.h"
 #include <pwd.h>
 #include <GradientLinear.h>
 #include <IconUtils.h>
@@ -56,8 +57,10 @@ extern char** environ;
 #include <iostream>
 #include <Locker.h>
 #include <map>
+#ifndef HD_VITRUVIAN   // (Vitruvian has no Media Kit)
 #include <MediaNode.h>
 #include <MediaRoster.h>
+#endif
 #include <MessageRunner.h>
 #include <MenuItem.h>
 #include <Message.h>
@@ -70,12 +73,17 @@ extern char** environ;
 #include <NodeMonitor.h>
 #include <Notification.h>
 #include <OS.h>
+#ifndef HD_VITRUVIAN
 #include <ParameterWeb.h>
+#endif
 #include <Path.h>
 #include <Picture.h> // BPicture -- TitleListPreviewView's own round-rect clip
 #include <PopUpMenu.h>
 #include <Rect.h>
 #include <Roster.h>
+#ifdef HD_VITRUVIAN
+#include <RosterPrivate.h>
+#endif
 #include <Screen.h>
 #include <ScrollView.h>
 #include <signal.h> // sigaction/raise -- SetupDirectCaptureIfNeeded()'s SIGSEGV/SIGBUS safety net
@@ -100,6 +108,57 @@ static uint32 gHdTransparentWindowFlag = 0x80000000;
 #undef B_TRANSPARENT_WINDOW
 #define B_TRANSPARENT_WINDOW gHdTransparentWindowFlag
 static bool gCompositor = false;
+#ifdef HD_VITRUVIAN
+// (the desktop user may not run systemctl for this: the system is asked as the Deskbar asks it)
+static void HdShutDown(bool restart, bool askFirst = false) {
+    BRoster roster;
+    BRoster::Private(roster).ShutDown(restart, askFirst, false);
+}
+
+// The volume is PipeWire's, through wpctl (there is no Media Kit): a thread of its own runs it, so that the dock never waits
+// for a program to start. It reads the level once a second and sends the latest one asked for.
+static int32 gVolumeKnown = -1;    // the level in thousandths, 0 when muted; -1 until it has been read
+static int32 gVolumeWanted = -1;   // the level to set, -1 when there is none
+static sem_id gVolumeAsked = -1;
+
+static int32 VolumeThread(void*) {
+    for (;;) {
+        const int32 wanted = atomic_get_and_set(&gVolumeWanted, -1);
+        if (wanted >= 0) {
+            char command[160];
+            snprintf(command, sizeof(command), "wpctl set-volume @DEFAULT_AUDIO_SINK@ %d.%d%% >/dev/null 2>&1%s",
+                (int)(wanted / 10), (int)(wanted % 10),
+                wanted > 0 ? " && wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 >/dev/null 2>&1" : "");
+            std::system(command);
+        } else if (FILE* out = popen("LC_ALL=C wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null", "r")) {
+            char line[128];
+            int whole = 0, hundredths = 0;
+            if (fgets(line, sizeof(line), out) != nullptr && sscanf(line, "Volume: %d.%2d", &whole, &hundredths) == 2) {
+                const int32 level = strstr(line, "MUTED") != nullptr ? 0 : std::min(1000, whole * 1000 + hundredths * 10);
+                if (atomic_get(&gVolumeWanted) < 0) atomic_set(&gVolumeKnown, level);
+            }
+            pclose(out);
+        }
+        acquire_sem_etc(gVolumeAsked, 1, B_RELATIVE_TIMEOUT, 1000000);
+        while (acquire_sem_etc(gVolumeAsked, 1, B_RELATIVE_TIMEOUT, 0) == B_OK) {}
+    }
+    return 0;
+}
+
+static void StartVolumeThread() {
+    if (gVolumeAsked >= 0) return;
+    gVolumeAsked = create_sem(0, "hdesktop volume");
+    const thread_id thread = spawn_thread(VolumeThread, "hdesktop volume", B_LOW_PRIORITY, nullptr);
+    if (thread >= 0) resume_thread(thread);
+}
+#endif
+// The dock is shown in a BWindow of hdesktop's own, drawn offscreen, not in SDL's window: on a composited desktop, and always
+// on Vitruvian, whose SDL has no video driver for its app_server (there the transparency is faked, as without a compositor).
+#ifdef HD_VITRUVIAN
+static const bool gNativeDock = true;
+#else
+#define gNativeDock gCompositor
+#endif
 static PFNGLBLENDFUNCSEPARATEPROC gHdBlendFuncSeparate = nullptr;
 
 // Alpha written by blending must stay "over" alpha: with the usual (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) the colour channels are
@@ -223,7 +282,11 @@ static bool ClockWidgetShown() { return fShowClock && !DeskbarClockWanted(); }
 enum VolumeStyle { kVolumeStyleOwn = 0, kVolumeStyleSystem = 1 };
 int32 gVolumeStyle = kVolumeStyleSystem;
 bool gSystemVolumeMissing = false;     // chosen, but not in the Deskbar: the slider stands in
+#ifdef HD_VITRUVIAN
+const char* const kSystemVolumeItemName = "AudioMixer";         // (Vitruvian's volume item in the Deskbar)
+#else
 const char* const kSystemVolumeItemName = "MediaReplicant";
+#endif
 static bool SystemVolumeChosen() { return fShowVolume && gVolumeStyle == kVolumeStyleSystem; }
 static bool VolumeSliderShown() { return fShowVolume && !(SystemVolumeChosen() && showSystemTray && !gSystemVolumeMissing); }
 
@@ -444,7 +507,7 @@ rgb_color GetLiveSystemBackgroundColor() {
     // Default fallback color (Standard Haiku Grey)
     rgb_color color = { 216, 216, 216, 255 };
 
-    BFile file("/boot/home/config/settings/system/app_server/appearance", B_READ_ONLY);
+    BFile file(HdPath("/boot/home/config/settings/system/app_server/appearance"), B_READ_ONLY);
     if (file.InitCheck() != B_OK) return color;
 
     BMessage settingsMsg;
@@ -2639,6 +2702,11 @@ void SyncDynamicSystrayTextures() {
             BString itemName(snap.first.c_str());
             BString signature = "application/x-vnd.Haiku-";
 
+#ifdef HD_VITRUVIAN
+            if (itemName == kSystemVolumeItemName) {
+                signature = "application/x-vnd.vos-AudioMixer";
+            } else
+#endif
             if (itemName == "MediaReplicant") {
                 itemName = "Media";
                 signature = "application/x-vnd.Haiku-MediaPreferences";
@@ -2655,8 +2723,8 @@ void SyncDynamicSystrayTextures() {
                 assetResolved = true;
             } else {
                 const char* fallbackDirectories[] = {
-                    "/boot/system/apps",
-                    "/boot/system/preferences"
+                    HdPath("/boot/system/apps"),
+                    HdPath("/boot/system/preferences")
                 };
 
                 for (const char* dir : fallbackDirectories) {
@@ -2834,7 +2902,7 @@ static BBitmap* DockIconBitmap(int which, int size) {
     }
     entry_ref ref;
     if (which == kDockIconTracker ? be_roster->FindApp("application/x-vnd.Be-TRAK", &ref) != B_OK
-        : get_ref_for_path("/boot/system/apps/AboutSystem", &ref) != B_OK) return nullptr;
+        : get_ref_for_path(HdPath("/boot/system/apps/AboutSystem"), &ref) != B_OK) return nullptr;
     bitmap = new BBitmap(BRect(0, 0, size - 1, size - 1), B_RGBA32);
     if (BNodeInfo::GetTrackerIcon(&ref, bitmap, static_cast<icon_size>(size)) != B_OK) {
         delete bitmap;
@@ -3479,6 +3547,7 @@ static std::string StartupFolder() {
     return path.Path();
 }
 
+#ifndef HD_VITRUVIAN
 // the links in that folder that lead to hDesktop (only links: nothing else is ever removed)
 static std::vector<std::string> StartupLinks() {
     std::vector<std::string> links;
@@ -3514,7 +3583,7 @@ static status_t SetStartAutomatically(bool start) {
     status_t result = create_directory(folder.c_str(), 0755);
     if (result != B_OK) return result;
     // the installed program; else the one that is running
-    std::string program = "/boot/system/apps/hdesktop";
+    std::string program = HdPath("/boot/system/apps/hdesktop");
     if (!BEntry(program.c_str()).Exists()) {
         image_info info;
         int32 cookie = 0;
@@ -3523,6 +3592,57 @@ static status_t SetStartAutomatically(bool start) {
     }
     return BDirectory(folder.c_str()).CreateSymLink("hdesktop", program.c_str(), nullptr);
 }
+#else
+// Vitruvian runs config/settings/boot/UserBootscript at login, and no boot/launch folder: hDesktop has one line in it,
+// told by its ending; every other line is the user's and stays.
+static const char* const kStartupMark = "# hDesktop: Start Automatically";
+
+// (asked for by its own path: Vitruvian has no boot/launch folder, and a path through it with ".." is not found)
+static std::string StartupScript() {
+    BPath path;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("boot/UserBootscript") != B_OK)
+        return std::string();
+    return path.Path();
+}
+
+static std::vector<std::string> StartupScriptLines() {
+    std::vector<std::string> lines;
+    std::ifstream script(StartupScript().c_str());
+    for (std::string line; std::getline(script, line);) lines.push_back(line);
+    return lines;
+}
+
+// not empty when the line is there
+static std::vector<std::string> StartupLinks() {
+    std::vector<std::string> found;
+    for (const std::string& line : StartupScriptLines())
+        if (line.find(kStartupMark) != std::string::npos) found.push_back(line);
+    return found;
+}
+
+static status_t SetStartAutomatically(bool start) {
+    BPath path;
+    status_t result = find_directory(B_USER_SETTINGS_DIRECTORY, &path);
+    if (result != B_OK || (result = path.Append("boot")) != B_OK) return result;
+    if ((result = create_directory(path.Path(), 0755)) != B_OK) return result;
+    if ((result = path.Append("UserBootscript")) != B_OK) return result;
+    std::string text;
+    for (const std::string& line : StartupScriptLines())
+        if (line.find(kStartupMark) == std::string::npos) text += line + "\n";
+    if (start) {
+        image_info info;
+        int32 cookie = 0;
+        std::string program = "/system/apps/hDesktop";
+        while (get_next_image_info(B_CURRENT_TEAM, &cookie, &info) == B_OK)
+            if (info.type == B_APP_IMAGE) program = info.name;
+        text += "[ -x '" + program + "' ] && '" + program + "' >/dev/null 2>&1 &  " + kStartupMark + "\n";
+    }
+    BFile file(path.Path(), B_WRITE_ONLY | B_CREATE_FILE | B_ERASE_FILE);
+    if (file.InitCheck() != B_OK) return file.InitCheck();
+    if (file.Write(text.data(), text.size()) != (ssize_t)text.size()) return B_IO_ERROR;
+    return file.SetPermissions(0755);
+}
+#endif
 
 static bool StartThemeDownload();     // (below, beside the update helper's start)
 
@@ -3908,7 +4028,11 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             new BMessage('stau'));
         fStartAutoCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fStartAutoCheckbox->SetValue(StartupLinks().empty() ? B_CONTROL_OFF : B_CONTROL_ON);
+#ifdef HD_VITRUVIAN
+        fStartAutoCheckbox->SetToolTip("hDesktop starts when you log in (a line in config/settings/boot/UserBootscript).");
+#else
         fStartAutoCheckbox->SetToolTip("hDesktop starts with the system (a link in config/settings/boot/launch).");
+#endif
         AddChild(fStartAutoCheckbox);
 
         // Rows 1-4, right-hand column: dock widget toggles (Clock / Volume /
@@ -5079,9 +5203,25 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 } else if (!fShowWindowThumbnails && !fThumbnailModeField->IsHidden()) {
                     fThumbnailModeField->Hide();
                 }
+#ifdef HD_VITRUVIAN
+                // (the view over the field that takes its clicks goes with it: left there, the field's picture stays)
+                if (BView* parent = fThumbnailModeField->Parent()) {
+                    for (BView* view = parent->ChildAt(0); view != nullptr; view = view->NextSibling()) {
+                        if (std::strcmp(view->Name(), "pill_menu_overlay") != 0
+                            || view->Frame().LeftTop() != fThumbnailModeField->Frame().LeftTop())
+                            continue;
+                        if (fShowWindowThumbnails && view->IsHidden()) view->Show();
+                        else if (!fShowWindowThumbnails && !view->IsHidden()) view->Hide();
+                    }
+                }
+#endif
                 FitWindowToContent();
                 SaveConfiguration();
                 Invalidate();
+#ifdef HD_VITRUVIAN
+                // (the labels are drawn by the tab's own view, which the line above does not redraw here)
+                for (int32 i = 0; i < CountChildren(); ++i) ChildAt(i)->Invalidate();
+#endif
                 break;
             }
 
@@ -5355,7 +5495,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
                 BMessage chosen('qxmf');
                 BMessenger self(this);
                 fMediaPanel = new BFilePanel(B_OPEN_PANEL, &self, nullptr, B_FILE_NODE, false, &chosen);
-                BEntry apps("/boot/system/apps");
+                BEntry apps(HdPath("/boot/system/apps"));
                 fMediaPanel->SetPanelDirectory(&apps);
                 if (fMediaPanel->Window()->Lock()) {
                     fMediaPanel->Window()->SetTitle("Choose the CD Player's program");
@@ -6983,7 +7123,13 @@ public:
         // --- INTERCEPT SHUTDOWN SYSTEM TRACKER ---
         if (shutdownSysRect.Contains(point)) {
 
+            
+#ifdef HD_VITRUVIAN
+            HdShutDown(false);
+#else
             std::system("shutdown &");
+#endif
+
             if (Window()) {
                 Window()->Quit();
             }
@@ -6993,7 +7139,13 @@ public:
 
         // --- INTERCEPT REBOOT SYSTEM TRACKER ---
         if (rebootSysRect.Contains(point)) {
+            
+#ifdef HD_VITRUVIAN
+            HdShutDown(true);
+#else
             std::system("shutdown -r &");
+#endif
+
             if (Window()) {
                 Window()->Quit();
             }
@@ -7888,6 +8040,11 @@ static bool LeaveDirectCaptureWindow() {
 }
 
 static void SetupDirectCaptureIfNeeded() {
+#ifdef HD_VITRUVIAN
+    // No BDirectWindow here: hiding one (thumbnails switched off) never returns, and hdesktop stood still. The pictures are
+    // read with BScreen, the way they are when a driver has no direct access.
+    return;
+#endif
     if (!SetupDirectCaptureVerify())
         SetDirectCaptureWindowVisible(false);
 }
@@ -10313,7 +10470,7 @@ public:
     DockNativeWindow(BRect frame)
         : BWindow(frame, "hdesktop dock", B_NO_BORDER_WINDOW_LOOK, B_NORMAL_WINDOW_FEEL,
                   B_NOT_RESIZABLE | B_NOT_ZOOMABLE | B_NOT_CLOSABLE | B_NOT_MINIMIZABLE | B_AVOID_FRONT | B_AVOID_FOCUS
-                  | B_TRANSPARENT_WINDOW, B_ALL_WORKSPACES) {
+                  | (gCompositor ? (uint32)B_TRANSPARENT_WINDOW : 0u), B_ALL_WORKSPACES) {
         fView = new DockBitmapView(Bounds());
         AddChild(fView);
     }
@@ -10324,6 +10481,60 @@ private:
 };
 
 static DockNativeWindow* gDockNativeWindow = nullptr;
+
+#ifdef HD_VITRUVIAN
+// SDL's offscreen driver cannot sleep until an event comes: it looks every millisecond. A semaphore that every pushed event
+// releases does the sleeping instead.
+static sem_id gEventArrived = -1;
+
+static int EventArrived(void*, SDL_Event* event) {
+    if (event->type != SDL_POLLSENTINEL)    // (SDL pushes one of its own at every look)
+        release_sem_etc(gEventArrived, 1, B_DO_NOT_RESCHEDULE);
+    return 1;
+}
+
+static int HdWaitEvent(SDL_Event* event, int milliseconds) {
+    if (gEventArrived < 0) {
+        gEventArrived = create_sem(0, "hdesktop events");
+        SDL_AddEventWatch(EventArrived, nullptr);
+    }
+    if (SDL_PollEvent(event)) return 1;
+    acquire_sem_etc(gEventArrived, 1, B_RELATIVE_TIMEOUT, milliseconds * 1000LL);
+    while (acquire_sem_etc(gEventArrived, 1, B_RELATIVE_TIMEOUT, 0) == B_OK) {}
+    return SDL_PollEvent(event);
+}
+#else
+#define HdWaitEvent SDL_WaitEventTimeout
+#endif
+
+#ifdef HD_VITRUVIAN
+class VitruvianApplication : public BApplication {
+public:
+    VitruvianApplication() : BApplication("application/x-vnd.hdesktop") {}
+    bool QuitRequested() override {
+        SDL_Event e; SDL_zero(e);
+        e.type = SDL_QUIT;
+        SDL_PushEvent(&e);
+        return false;     // the main loop ends the program
+    }
+};
+
+static int32 VitruvianApplicationThread(void* ready) {
+    BApplication* app = new VitruvianApplication();
+    release_sem((sem_id)(addr_t)ready);
+    app->Run();
+    return 0;
+}
+
+static bool StartVitruvianApplication() {
+    const sem_id ready = create_sem(0, "hdesktop application ready");
+    const thread_id thread = spawn_thread(VitruvianApplicationThread, "hdesktop application", B_NORMAL_PRIORITY,
+        (void*)(addr_t)ready);
+    if (ready < 0 || thread < 0 || resume_thread(thread) != B_OK || acquire_sem(ready) != B_OK) return false;
+    delete_sem(ready);
+    return be_app != nullptr;
+}
+#endif
 
 // The view's menu has "Remove replicant", which in the Deskbar takes the item out of its tray ('tgDb' is its message; it
 // would take out the Deskbar's own). Here it goes back to hdesktop's switcher, as removing it from this tray.
@@ -10761,7 +10972,7 @@ struct DockOffscreen {
             const uint8* src = readBuffer.data() + (size_t)(h - 1 - y) * w * 4;
             uint8* dst = outBuffer.data() + (size_t)y * w * 4;
             for (int x = 0; x < w; ++x, src += 4, dst += 4) {
-                const unsigned a = src[3];
+                const unsigned a = gCompositor ? src[3] : 255;   // (faked transparency: the picture is whole as it is)
                 if (a == 255) { dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255; }
                 else if (a == 0) { dst[0] = dst[1] = dst[2] = dst[3] = 0; }
                 else {
@@ -11354,7 +11565,7 @@ public:
                 if (fMouseX < item.currentRenderX || fMouseX > item.currentRenderX + item.currentRenderWidth
                     || fMouseY < item.currentRenderTop || fMouseY > item.currentRenderTop + item.currentRenderHeight) continue;
                 int windowX = 0;
-                if (gCompositor && gDockNativeWindow != nullptr) {
+                if (gDockNativeWindow != nullptr) {
                     windowX = static_cast<int>(gDockNativeWindow->Frame().left);
                 } else {
                     SDL_Window* focus = SDL_GetMouseFocus();
@@ -11800,7 +12011,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
         if (waiting.icon.id == 0 && waiting.iconStamp != 0) waiting.icon = LoadAppIconTexture(key);
         if (waiting.icon.id == 0 && !docked.wineIcon.empty()) waiting.icon = LoadSavedWineIcon(docked.wineIcon);
         if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode(docked.path.c_str(), 128);
-        if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
+        if (waiting.icon.id == 0) waiting.icon = LoadIconFromNode(HdPath("/boot/system/apps/AboutSystem"), 128);
         static bool sAlwaysTrue = true;
         waiting.openStateFlag = &sAlwaysTrue;
         waiting.minimizeStateFlag = nullptr;
@@ -12003,7 +12214,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    BMessenger trackerMessenger("application/x-vnd.Be-TRAK");
 
 	    entry_ref rootRef;
-	    BEntry rootEntry("/boot/");
+	    BEntry rootEntry(HdPath("/boot/"));
 	    if (rootEntry.GetRef(&rootRef) != B_OK) {
 	        args->engine->fTrackerMenuIsActive = false; // Release safety latch
 	        delete args;
@@ -12121,11 +12332,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 		                // environment.
 		                static const bool useOwnMenus = (getenv("HDESKTOP_TRAY_OWN_MENUS") != nullptr);
 		                const bool hasOwnMenu = useOwnMenus && (item.name == "ProcessController" || item.name == "ProcessControllerView" ||
-		                                         item.name == "NetworkStatus" || item.name == "MediaReplicant" ||
+		                                         item.name == "NetworkStatus" || item.name == kSystemVolumeItemName ||
 		                                         item.name == "SuperMusicTrayIcon" || item.name == "HaikuSuperMusicThingy");
 		                if (!hasOwnMenu && (button == SDL_BUTTON_LEFT || button == SDL_BUTTON_RIGHT || button == SDL_BUTTON_MIDDLE)) {
 		                    int forwardWinX = 0;
-		                    if (gCompositor && gDockNativeWindow != nullptr) {
+		                    if (gDockNativeWindow != nullptr) {
 		                        forwardWinX = (int)gDockNativeWindow->Frame().left;
 		                    } else {
 		                        SDL_Window* focusWin = SDL_GetMouseFocus();
@@ -12179,7 +12390,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                             if (activeWin) {
                                 SDL_GetWindowPosition(activeWin, &winX, &winY);
                             }
-                            if (gCompositor && gDockNativeWindow != nullptr) {
+                            if (gDockNativeWindow != nullptr) {
                                 winX = (int)gDockNativeWindow->Frame().left;
                                 winY = (int)gDockNativeWindow->Frame().top;
                             }
@@ -12241,7 +12452,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 										        localMenu->AddItem(new BMenuItem("Memory Usage Profiles...", new BMessage('act2')));
 										    } else if (threadArgs->itemName == "NetworkStatus") {
 										        localMenu->AddItem(new BMenuItem("Open Network Preferences...", new BMessage('net1')));
-										    } else if (threadArgs->itemName == "MediaReplicant") {
+										    } else if (threadArgs->itemName == kSystemVolumeItemName) {
 										        localMenu->AddItem(new BMenuItem("Open Audio Mixer Preferences...", new BMessage('aud1')));
 										    } else if (threadArgs->itemName == "SuperMusicTrayIcon" || threadArgs->itemName == "HaikuSuperMusicThingy") {
 										        // --- MATCHING NATIVE HAIKUSUPERMUSICTHINGY MENU STRUCTURE & TAB ROUTING ---
@@ -12292,11 +12503,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 										    BMessage* choiceAction = chosenItem->Message();
 										    if (choiceAction != nullptr) {
 										        if (choiceAction->what == 'act2') {
-										            std::system("/boot/system/apps/ActivityMonitor &");
+										            std::system(HdPath("/boot/system/apps/ActivityMonitor &"));
 										        } else if (choiceAction->what == 'net1') {
-										            std::system("/boot/system/preferences/Network &");
+										            std::system(HdPath("/boot/system/preferences/Network &"));
 										        } else if (choiceAction->what == 'aud1') {
-										            std::system("/boot/system/preferences/Media &");
+										            std::system(HdPath("/boot/system/preferences/Media &"));
 										        } else if (choiceAction->what == 'atry' ||
 										                   choiceAction->what == 'shuf' ||
 										                   choiceAction->what == 'paus' ||
@@ -12347,14 +12558,14 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 		                // CASE B: LEFT-CLICK -> RESILIENT PREFERENCE PANEL LAUNCHERS (NON-BLOCKING)
 		                // =========================================================================
 		                else if (button == SDL_BUTTON_LEFT) {
-		                    if (item.name == "MediaReplicant") {
-		                        std::system("/boot/system/preferences/Media &");
+		                    if (item.name == kSystemVolumeItemName) {
+		                        std::system(HdPath("/boot/system/preferences/Media &"));
 		                    } else if (item.name == "NetworkStatus") {
-		                        std::system("/boot/system/preferences/Network &");
+		                        std::system(HdPath("/boot/system/preferences/Network &"));
 		                    } else if (item.name == "ProcessController" || item.name == "ProcessControllerView") {
 		                        //std::system("/boot/system/apps/ProcessController &");
 		                    } else if (item.name == "SuperMusicTrayIcon") {
-		                        std::system("/boot/system/apps/HaikuSuperMusicThingy &");
+		                        std::system(HdPath("/boot/system/apps/HaikuSuperMusicThingy &"));
 		                    }
 		                }
 		            }
@@ -12397,7 +12608,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	            // the capsule track (e.g., variance is less than 4 horizontal screen pixels),
 	            // we process it as a native single click.
 	            if (initialClickX == -1 || std::abs(x - initialClickX) < 4) {
-	                std::system("/boot/system/preferences/Media &");
+	                std::system(HdPath("/boot/system/preferences/Media &"));
 	                initialClickX = -1; // Reset tap latch
 	                return; // Intercept event completely, prevent launcher execution bypass below
 	            }
@@ -13247,7 +13458,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                    }
 
 						if (fileFolderCount == 0) {
-	                        BEntry entry("/boot/home");
+	                        BEntry entry(HdPath("/boot/home"));
 	                        entry_ref ref;
 	                        if (entry.GetRef(&ref) == B_OK) {
 	                            BMessage message(B_REFS_RECEIVED);
@@ -13388,7 +13599,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        fShowMainMenu = false;
 
 			if (button == SDL_BUTTON_LEFT) {
-                std::system("/boot/system/Tracker /boot/trash &");
+                std::system(HdPath("/boot/system/Tracker /boot/trash &"));
 
                 // --- TRIGGER BOUNCE/POP FOR TRASH BIN ---
                 fEffectAppName = "TrashBin";
@@ -13491,7 +13702,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
                         if (command == B_REFS_RECEIVED) {
                             entry_ref ref;
-                            if (get_ref_for_path("/boot/trash", &ref) == B_OK) {
+                            if (get_ref_for_path(HdPath("/boot/trash"), &ref) == B_OK) {
                                 BMessage openMsg(B_REFS_RECEIVED);
                                 openMsg.AddRef("refs", &ref);
                                 if (trackerMessenger.IsValid()) {
@@ -13588,7 +13799,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                                    localMenu->AddItem(new BMenuItem("Memory Usage Profiles...", new BMessage('act2')));
 	                                } else if (fLiveTrayItems[t].name == "NetworkStatus") {
 	                                    localMenu->AddItem(new BMenuItem("Open Network Preferences...", new BMessage('net1')));
-	                                } else if (fLiveTrayItems[t].name == "MediaReplicant") {
+	                                } else if (fLiveTrayItems[t].name == kSystemVolumeItemName) {
 	                                    localMenu->AddItem(new BMenuItem("Open Audio Mixer Preferences...", new BMessage('aud1')));
 	                                } else if (fLiveTrayItems[t].name == "SuperMusicTrayIcon" || fLiveTrayItems[t].name == "HaikuSuperMusicThingy") {
 	                                    // --- MATCHING NATIVE HAIKUSUPERMUSICTHINGY MENU STRUCTURE & TAB ROUTING ---
@@ -13650,11 +13861,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                                    if (choiceAction->what == 'act1') {
 	                                        // std::system("/boot/system/apps/ProcessController &");
 	                                    } else if (choiceAction->what == 'act2') {
-	                                        std::system("/boot/system/apps/ActivityMonitor &");
+	                                        std::system(HdPath("/boot/system/apps/ActivityMonitor &"));
 	                                    } else if (choiceAction->what == 'net1') {
-	                                        std::system("/boot/system/preferences/Network &");
+	                                        std::system(HdPath("/boot/system/preferences/Network &"));
 	                                    } else if (choiceAction->what == 'aud1') {
-	                                        std::system("/boot/system/preferences/Media &");
+	                                        std::system(HdPath("/boot/system/preferences/Media &"));
 	                                    } else if (choiceAction->what == 'atry' ||
 	                                               choiceAction->what == 'shuf' ||
 	                                               choiceAction->what == 'paus' ||
@@ -13689,13 +13900,13 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                        // CASE 2: LEFT-CLICK -> PANEL SHORTCUT LAUNCHERS
 	                        else if (button == SDL_BUTTON_LEFT) {
 	                            if (fLiveTrayItems[t].name == "NetworkStatus") {
-	                                std::system("/boot/system/preferences/Network &");
-	                            } else if (fLiveTrayItems[t].name == "MediaReplicant") {
-	                                std::system("/boot/system/preferences/Media &");
+	                                std::system(HdPath("/boot/system/preferences/Network &"));
+	                            } else if (fLiveTrayItems[t].name == kSystemVolumeItemName) {
+	                                std::system(HdPath("/boot/system/preferences/Media &"));
 	                            } else if (fLiveTrayItems[t].name == "ProcessController" || fLiveTrayItems[t].name == "ProcessControllerView") {
 	                               // std::system("/boot/system/apps/ProcessController &");
 	                            } else if (fLiveTrayItems[t].name == "SuperMusicTrayIcon") {
-	                                std::system("/boot/system/apps/HaikuSuperMusicThingy &");
+	                                std::system(HdPath("/boot/system/apps/HaikuSuperMusicThingy &"));
 	                            }
 	                        }
 	                    }
@@ -13720,7 +13931,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 	        HaikuRect clockBounds = { currentX, dockPlate.top, currentX + dynamicClockW, dockPlate.bottom };
 	        if (x >= clockBounds.left && x <= clockBounds.right && y >= clockBounds.top && y <= clockBounds.bottom) {
-	            std::system("/boot/system/preferences/Time &");
+	            std::system(HdPath("/boot/system/preferences/Time &"));
 	            return;
 	        }
 	        currentX += dynamicClockW;
@@ -13862,6 +14073,13 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 
 
 	void SetHaikuMixerVolume(float targetVolumeFraction) {
+#ifdef HD_VITRUVIAN
+	    StartVolumeThread();
+	    const int32 level = (int32)(std::min(1.0f, std::max(0.0f, targetVolumeFraction)) * 1000.0f + 0.5f);
+	    atomic_set(&gVolumeWanted, level);
+	    atomic_set(&gVolumeKnown, level);
+	    release_sem(gVolumeAsked);
+#else
 	    BMediaRoster* roster = BMediaRoster::Roster();
 	    if (!roster) return;
 
@@ -13891,6 +14109,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	        }
 	        roster->ReleaseNode(mixerNode);
 	    }
+#endif
 	}
 
 
@@ -16329,6 +16548,11 @@ private:
 
 
 	void FetchHaikuMixerVolume() {
+#ifdef HD_VITRUVIAN
+	    StartVolumeThread();
+	    const int32 known = atomic_get(&gVolumeKnown);
+	    if (known >= 0) fCurrentVolumeLevel = known / 1000.0f;
+#else
 	    uint32 ticksNow = SDL_GetTicks();
 	    if (ticksNow - fLastVolumeCheckTime < 250) return; // Rate-limit checking to save CPU
 	    fLastVolumeCheckTime = ticksNow;
@@ -16369,6 +16593,7 @@ private:
 	        // Release hardware node thread reference counters
 	        roster->ReleaseNode(mixerNode);
 	    }
+#endif
 	}
 
 
@@ -17181,7 +17406,7 @@ private:
     HaikuTexture LoadTrashTexture() {
         HaikuTexture custom = LoadChosenIconTexture(TrashHasItems() ? kDockIconTrashFull : kDockIconTrashEmpty, 128);
         if (custom.id != 0) return custom;
-        return LoadIconFromNode("/boot/trash", 128);
+        return LoadIconFromNode(HdPath("/boot/trash"), 128);
     }
 
     // Which chosen picture the Trash is to show now (empty: none, the system's).
@@ -17195,7 +17420,7 @@ private:
 
     HaikuTexture LoadLeafTexture() {
         HaikuTexture custom = LoadChosenIconTexture(kDockIconLeaf, 128);
-        return custom.id != 0 ? custom : LoadIconFromNode("/boot/system/apps/AboutSystem", 128);
+        return custom.id != 0 ? custom : LoadIconFromNode(HdPath("/boot/system/apps/AboutSystem"), 128);
     }
 
     // What the right-click menu of a dock icon says, shown in a thread of its own; the choice comes back to the main loop.
@@ -17577,6 +17802,7 @@ private:
         // Fetch the absolute resolved path of the target item
         BPath resolvedPath;
         entry.GetPath(&resolvedPath);
+        if (resolvedPath.Path() == nullptr) return texture;    // (the path's folder is not there)
 
         // Tracker, when the user chose an icon for it
         {
@@ -18536,6 +18762,17 @@ int main(int argc, char* argv[]) {
     setenv("MESA_GLSL_CACHE_DISABLE", "true", 1); // older Mesa versions' name for the same switch
 
 
+#ifdef HD_VITRUVIAN
+    // (started from the UserBootscript there is no session environment, which wpctl needs to find PipeWire)
+    {
+        const std::string runtime = "/run/user/" + std::to_string(getuid());
+        setenv("XDG_RUNTIME_DIR", runtime.c_str(), 0);
+        setenv("DBUS_SESSION_BUS_ADDRESS", ("unix:path=" + std::string(getenv("XDG_RUNTIME_DIR")) + "/bus").c_str(), 0);
+    }
+    // SDL makes no application object here, and only has to give OpenGL a context
+    if (!StartVitruvianApplication()) return -1;
+    setenv("SDL_VIDEODRIVER", "offscreen", 1);
+#endif
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         std::cerr << "SDL Subsystem initialization failure: " << SDL_GetError() << std::endl;
         return -1;
@@ -18575,7 +18812,11 @@ int main(int argc, char* argv[]) {
     // =========================================================================
     int screenWidth  = static_cast<int>(PrimaryFrame().Width()) + 1;
     const int dockLeft = static_cast<int>(PrimaryLeft());
+#ifdef HD_VITRUVIAN
+    int screenHeight = static_cast<int>(BScreen(B_MAIN_SCREEN_ID).Frame().Height()) + 1;   // (SDL's offscreen display is not it)
+#else
     int screenHeight = currentDisplayMode.h;
+#endif
 
     // Choose a safe, sensible base height for the window to open with initially
     int dockPanelW = screenWidth;
@@ -18624,7 +18865,7 @@ int main(int argc, char* argv[]) {
         "Haiku Desktop Taskbar Overlay Component",
         dockLeft, yExpanded,
         dockPanelW, dockPanelH,
-        SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | (gCompositor ? SDL_WINDOW_HIDDEN : 0)
+        SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | (gNativeDock ? SDL_WINDOW_HIDDEN : 0)
         //SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN | SDL_WINDOW_ALWAYS_ON_TOP
     );
 
@@ -18635,7 +18876,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    if (gCompositor) {
+    if (gNativeDock) {
         // SDL's window only holds the GL context: out of the way (and never shown), the dock is the native window.
         SDL_SetWindowSize(window, 1, 1);
         SDL_SetWindowPosition(window, -4000, -4000);
@@ -18686,9 +18927,13 @@ int main(int argc, char* argv[]) {
         }
         be_app->Unlock();
     }
-    if (gCompositor) {
+    if (gNativeDock) {
         if (!gDockOffscreen.Create(screenWidth, screenHeight)) {
             DebugLog("[hdesktop] offscreen buffer failed: falling back to the faked transparency\n");
+#ifdef HD_VITRUVIAN
+            std::cerr << "hdesktop: no OpenGL offscreen buffer" << std::endl;
+            return -1;
+#endif
             gCompositor = false;
             if (gDockNativeWindow != nullptr) { gDockNativeWindow->Lock(); gDockNativeWindow->Quit(); gDockNativeWindow = nullptr; }
             SDL_ShowWindow(window);
@@ -18726,6 +18971,7 @@ int main(int argc, char* argv[]) {
     SDL_Event incomingEventPackage;
 
 
+#ifndef HD_VITRUVIAN   // (the updates there are Haiku packages)
 	// Update Checker
 	{
 	    thread_id updateThread = spawn_thread(BackgroundUpdateChecker, "hdesktop_update_checker", B_LOW_PRIORITY, nullptr);
@@ -18733,6 +18979,7 @@ int main(int argc, char* argv[]) {
 	        resume_thread(updateThread);
 	    }
 	}
+#endif
 
 
 
@@ -18770,7 +19017,7 @@ int main(int argc, char* argv[]) {
     StartLiveTray();
 
     while (appExecuting) {
-        if (SDL_WaitEventTimeout(&incomingEventPackage, (gDockZoomSettling || (gCompositor && needsRender)) ? 8 : 30)) {
+        if (HdWaitEvent(&incomingEventPackage, (gDockZoomSettling || (gNativeDock && needsRender)) ? 8 : 30)) {
             do {
                 // =========================================================================
                 // ANTI-FOCUS HIJACK INTERCEPTION PROTOCOL
@@ -18849,7 +19096,7 @@ int main(int argc, char* argv[]) {
 
                     int mouseX, mouseY;
                     Uint32 buttons;
-                    if (gCompositor) { mouseX = gCompMouseX; mouseY = gCompMouseY; buttons = gCompButtons; }
+                    if (gNativeDock) { mouseX = gCompMouseX; mouseY = gCompMouseY; buttons = gCompButtons; }
                     else buttons = SDL_GetMouseState(&mouseX, &mouseY);
 
                     if (dockState == STATE_HIDDEN && !cursorIsInsideDock) {
@@ -19032,7 +19279,7 @@ int main(int argc, char* argv[]) {
                     int32 windowCount = be_app->CountWindows();
                     for (int32 i = 0; i < windowCount; i++) {
                         // (the dock's own window on a composited desktop: SDL's window is only the hidden holder of the GL context)
-                        BWindow* win = (gCompositor && gDockNativeWindow != nullptr) ? static_cast<BWindow*>(gDockNativeWindow) : be_app->WindowAt(i);
+                        BWindow* win = (gDockNativeWindow != nullptr) ? static_cast<BWindow*>(gDockNativeWindow) : be_app->WindowAt(i);
                         if (win != nullptr && win->Lock()) {
                             uint32 flags = win->Flags();
 
@@ -19290,7 +19537,7 @@ int main(int argc, char* argv[]) {
             int targetWindowY      = HiddenScreenOffsetFor(targetWindowHeight);
 
             if (targetWindowHeight != lastSetH || targetWindowY != lastSetY) {
-                if (gCompositor && gDockNativeWindow != nullptr) {
+                if (gDockNativeWindow != nullptr) {
                     if (gDockNativeWindow->Lock()) {
                         gDockNativeWindow->ResizeTo(targetWindowWidth - 1, targetWindowHeight - 1);
                         gDockNativeWindow->MoveTo(dockLeft, targetWindowY);
@@ -19322,7 +19569,7 @@ int main(int argc, char* argv[]) {
             }
             // =========================================================================
 
-            if (gCompositor) {
+            if (gNativeDock) {
                 gDockOffscreen.Bind();
                 desktopEngine.RenderFrame(currentY);
                 DrawVisitingBirds();
@@ -19379,7 +19626,7 @@ int main(int argc, char* argv[]) {
                     CloseDockPopups();
                     PlaceHostedTrayWindows(BRect(), BRect(), DockNativeWindowHandle());
                 }
-                if (gCompositor && gDockNativeWindow != nullptr) {
+                if (gDockNativeWindow != nullptr) {
                     if (gDockNativeWindow->Lock()) {
                         if (neutrino && !gDockNativeWindow->IsHidden()) gDockNativeWindow->Hide();
                         else if (!neutrino && gDockNativeWindow->IsHidden()) gDockNativeWindow->Show();

@@ -1993,7 +1993,11 @@ protected:
     // The system's own shutdown, which asks first: a menu entry is easily hit by mistake. (Started without forking this
     // program, which draws with OpenGL.)
     static void AskToShutDown(bool reboot) {
-        const char* arguments[] = { "/boot/system/bin/shutdown", "-a", reboot ? "-r" : nullptr, nullptr };
+#ifdef HD_VITRUVIAN
+        HdShutDown(reboot, true);
+        return;
+#endif
+        const char* arguments[] = { HdPath("/boot/system/bin/shutdown"), "-a", reboot ? "-r" : nullptr, nullptr };
         const thread_id thread = load_image(reboot ? 3 : 2, arguments, const_cast<const char**>(environ));
         if (thread >= 0) resume_thread(thread);
     }
@@ -2007,7 +2011,7 @@ protected:
             { "Demos", "Demos" }, { "Desktop applets", "Desktop applets" }, { "Preferences", "Configure" } };
         for (const auto& kind : kinds) {
             MenuEntry entry;
-            entry.folder = std::string("/boot/system/data/deskbar/menu/") + kind.folder;
+            entry.folder = std::string(HdPath("/boot/system/data/deskbar/menu/")) + kind.folder;
             if (!BEntry(entry.folder.c_str()).Exists()) continue;
             entry.label = kind.title;
             entry.icon = fIcons.OfFile(entry.folder);
@@ -2018,7 +2022,7 @@ protected:
         entries.push_back(line);
         MenuEntry about;
         about.label = "About this system";
-        about.program = "/boot/system/apps/AboutSystem";
+        about.program = HdPath("/boot/system/apps/AboutSystem");
         about.icon = fIcons.OfFile(about.program);
         entries.push_back(about);
         MenuEntry settings;
