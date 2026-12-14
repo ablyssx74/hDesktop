@@ -1941,6 +1941,12 @@ static bool FindTrayHelper(entry_ref& ref) {
         if (entry.Exists() && entry.IsFile() && entry.GetRef(&ref) == B_OK) {
             // the Deskbar finds an item's code by its signature, so the system has to know the file
             create_app_meta_mime(paths[i].c_str(), false, true, false);
+#ifdef HD_VITRUVIAN
+            // Vitruvian does not enter a library that way, and its Deskbar looks the file up by the signature
+            BMimeType type(HDESKTOP_TRAY_HELPER_SIGNATURE);
+            if (!type.IsInstalled()) type.Install();
+            type.SetAppHint(&ref);
+#endif
             return true;
         }
     }
@@ -3789,6 +3795,9 @@ private:
         image_info image; int32 cookie = 0;
         while (get_next_image_info(info.team, &cookie, &image) == B_OK)
             if (strstr(image.name, "SnakeTracker") != nullptr) return true;
+#ifdef HD_VITRUVIAN
+            else if (strstr(image.name, "/snaketracker/") != nullptr) return true;   // its package's library folder
+#endif
         return false;
     }
 

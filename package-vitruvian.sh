@@ -2,17 +2,21 @@
 # Builds hdesktop-vitruvian_<version>_amd64.deb from out-vitruvian (run make -f Makefile.vitruvian first).
 set -e
 cd "$(dirname "$0")"
-ver=$(tr -d 'v \r\n' < VERSION)-6
+ver=$(tr -d 'v \r\n' < VERSION)-8
 vos=$(dpkg-query -W -f='${Version}' vos)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
 mkdir -p "$root/DEBIAN" "$root/system/apps"
 install -m 755 out-vitruvian/hdesktop "$root/system/apps/hdesktop"
+# the item hDesktop puts in the Deskbar's tray, to mirror the other items and the Deskbar's clock
+mkdir -p "$root/system/data/hdesktop"
+install -m 755 out-vitruvian/hDesktopTrayHelper "$root/system/data/hdesktop/hDesktopTrayHelper"
 cat > "$root/DEBIAN/postinst" <<'END'
 #!/bin/sh
 # a .deb carries no file attributes, and icons and signatures are looked up in them: copied from the resources
 resattr -O -o /system/apps/hdesktop /system/apps/hdesktop || true
+resattr -O -o /system/data/hdesktop/hDesktopTrayHelper /system/data/hdesktop/hDesktopTrayHelper || true
 END
 chmod 755 "$root/DEBIAN/postinst"
 cat > "$root/DEBIAN/control" <<EOC
