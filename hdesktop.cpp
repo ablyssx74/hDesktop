@@ -2722,6 +2722,13 @@ void SyncDynamicSystrayTextures() {
         }
     }
 
+    // An item taken off and put on again between two looks (SuperMusicThingy does that when it hides) has the same name and
+    // a new id: the id is what a click is sent by, so the old one would go nowhere and no menu would show.
+    if (!structureChanged) {
+        for (size_t i = 0; i < activeSnapshot.size(); ++i)
+            fLiveTrayItems[i].internalId = activeSnapshot[i].second;
+    }
+
     // 3. Rebuild GL textures using verified 16x16 -> 32x32 upscale matrix mechanics
     if (structureChanged) {
         // Free old GL texture allocations cleanly out of GPU VRAM
