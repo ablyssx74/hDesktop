@@ -9554,6 +9554,15 @@ static WindowPictureKeeper* gPictureKeeper = nullptr;
 class WorkspacePreviewWindow;
 WorkspacePreviewWindow* gActiveWorkspacePreview = nullptr;
 
+// Every workspace spans all the monitors: the switcher shows, and maps windows over, the whole desktop (the first screen's
+// frame is the first monitor only). Screens are walked as the Workspaces app does.
+static BRect WholeDesktopFrame() {
+    BScreen screen(B_MAIN_SCREEN_ID);
+    BRect frame = screen.Frame();
+    for (int32 i = 0; i < 16 && screen.SetToNext() == B_OK; ++i) frame = frame | screen.Frame();
+    return frame;
+}
+
 class WorkspacePreviewView : public BView {
 private:
     struct WindowBox {
@@ -9771,8 +9780,7 @@ public:
         float cellW = (bounds.Width()  - gap * (fGridCols + 1)) / fGridCols;
         float cellH = (bounds.Height() - gap * (fGridRows + 1)) / fGridRows;
 
-        BScreen screen(Window());
-        BRect screenFrame = screen.Frame();
+        BRect screenFrame = WholeDesktopFrame();
 
         fCellRects.clear();
         fMiniDesktopRects.clear();
@@ -9916,8 +9924,7 @@ public:
                 // under it on the very first move.
                 int ws = fBoxes[i].workspaceIndex;
                 if (ws >= 0 && ws < static_cast<int32>(fMiniDesktopRects.size())) {
-                    BScreen screen(Window());
-                    BPoint realGrabPoint = MiniPointToScreen(point, fMiniDesktopRects[ws], screen.Frame());
+                    BPoint realGrabPoint = MiniPointToScreen(point, fMiniDesktopRects[ws], WholeDesktopFrame());
                     fDragGrabOffsetReal = realGrabPoint - fDragOriginalFrame.LeftTop();
                 } else {
                     fDragGrabOffsetReal = BPoint(0.0f, 0.0f);
@@ -9976,8 +9983,7 @@ public:
         // somewhere arbitrary.
         if (fDropTargetWorkspace >= 0 && fDragBoxIndex >= 0 &&
                 fDragBoxIndex < static_cast<int32>(fBoxes.size())) {
-            BScreen screen(Window());
-            BRect screenFrame = screen.Frame();
+            BRect screenFrame = WholeDesktopFrame();
             BRect miniRect = fMiniDesktopRects[fDropTargetWorkspace];
 
             BPoint realPoint = MiniPointToScreen(point, miniRect, screenFrame);
@@ -10069,8 +10075,7 @@ public:
                 // One final, authoritative position at the actual release
                 // point -- MouseMoved's last update may not exactly coincide
                 // with it.
-                BScreen screen(Window());
-                BRect screenFrame = screen.Frame();
+                BRect screenFrame = WholeDesktopFrame();
                 BRect miniRect = fMiniDesktopRects[fDropTargetWorkspace];
                 BPoint realPoint = MiniPointToScreen(point, miniRect, screenFrame);
                 float newLeft = realPoint.x - fDragGrabOffsetReal.x;
@@ -10297,8 +10302,7 @@ public:
         int gridRows = static_cast<int>(std::ceil(static_cast<float>(wsCount) / gridCols));
         if (gridRows < 1) gridRows = 1;
 
-        BScreen screen(this);
-        BRect screenFrame = screen.Frame();
+        BRect screenFrame = WholeDesktopFrame();
 
         // Each cell's own aspect ratio matches the real screen's, not a
         // fixed 220x140 -- ComputeMiniDesktopRect() (WorkspacePreviewView's
@@ -10308,7 +10312,9 @@ public:
         // there's essentially nothing left to letterbox: the mini desktop
         // fills its cell edge to edge instead of floating in a black
         // border, without changing the underlying screen mapping at all.
-        float cellW = 220.0f, gap = 10.0f;
+        // (as wide as the monitors it shows: a cell for two monitors side by side is twice as wide)
+        const float monitors = std::max(1.0f, std::min(3.0f, screenFrame.Width() / std::max(1.0f, PrimaryFrame().Width())));
+        float cellW = 220.0f * monitors, gap = 10.0f;
         float cellH = (screenFrame.Width() > 0.0f)
             ? cellW * (screenFrame.Height() / screenFrame.Width()) : 140.0f;
         float panelWidth  = gridCols * cellW + gap * (gridCols + 1);
@@ -17654,6 +17660,7 @@ private:
         float x, centerY;
         bool offerEdit = false;  // an app's menu: "Edit Icon" too
         EditIconApp edit;        // (an empty key: this app's icon cannot be changed)
+        DockRequest* replace = nullptr;   // a docked app that is running from another file: "start it this way from now on"
     };
 
     static int32 DockMenuThread(void* data) {
@@ -17667,12 +17674,23 @@ private:
             edit->SetEnabled(!args->edit.key.empty());
             menu->AddItem(edit);
         }
+        if (args->replace != nullptr)
+            menu->AddItem(new BMenuItem("Start It This Way From Now On", new BMessage('dkre')));
         BPoint where(std::max(5.0f, args->x), args->centerY);
         PillDockAnchor(menu, args->centerY, &where);
         BMenuItem* chosen = menu->Go(where, false, false);
         args->engine->fLastTrackerMenuCloseTime = SDL_GetTicks();
         args->engine->fTrackerMenuIsActive = false;
-        if (chosen != nullptr && chosen->Message() != nullptr && chosen->Message()->what == 'edic') {
+        if (chosen != nullptr && chosen->Message() != nullptr && chosen->Message()->what == 'dkre' && args->replace != nullptr) {
+            SDL_Event event;
+            SDL_zero(event);
+            event.type = SDL_EVENT_WALLPAPER_CHANGED;
+            event.user.code = 5;
+            event.user.data1 = args->replace;
+            if (SDL_PushEvent(&event) != 1) delete args->replace;
+            args->replace = nullptr;
+            delete args->request;
+        } else if (chosen != nullptr && chosen->Message() != nullptr && chosen->Message()->what == 'edic') {
             ShowEditIconWindow(args->edit);
             delete args->request;
         } else if (chosen != nullptr && args->request != nullptr) {
@@ -17685,6 +17703,7 @@ private:
         } else {
             delete args->request;
         }
+        delete args->replace;
         delete menu;
         delete args;
         return B_OK;
@@ -17714,6 +17733,28 @@ private:
             args->label = "Remove " + name + " from hDesktop?";
             args->request = new DockRequest();
             args->request->key = item.dockKey;
+            // The same program running from another file than the one docked (Firefox started through a script that sets
+            // it up, the docked one the program itself): the dock offers to start it the way this one was started.
+            app_info info;
+            BPath runPath;
+            if (!IsWineSignature(item.signature) && be_roster->GetRunningAppInfo(item.teamId, &info) == B_OK
+                && runPath.SetTo(&info.ref) == B_OK) {
+                DockedApp now;
+                now.signature = item.signature;
+                now.path = StableAppPath(runPath.Path());
+                now.name = info.ref.name;
+                bool different = false;
+                {
+                    BAutolock lock(gDockedLock);
+                    for (const auto& docked : gDockedApps)
+                        if (docked.Key() == item.dockKey && !docked.wine && docked.path != now.path) different = true;
+                }
+                if (different) {
+                    args->replace = new DockRequest();
+                    args->replace->add = true;
+                    args->replace->app = now;
+                }
+            }
         } else {
             DockedApp app;
             app.signature = item.signature;
@@ -17909,7 +17950,8 @@ public:
             return;
         }
         if (request->add) {
-            AddDockedApp(request->app);
+            // (the same program docked from another file: that one is used from now on)
+            if (!ReplaceDockedProgram(request->app)) AddDockedApp(request->app);
         } else {
             BAutolock lock(gDockedLock);
             for (size_t i = 0; i < gDockedApps.size(); ++i) {

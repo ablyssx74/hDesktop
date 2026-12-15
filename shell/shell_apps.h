@@ -86,6 +86,23 @@ static void AddDockedApp(DockedApp app) {
     gDockedApps.push_back(app);
 }
 
+// Docking a program that is docked already, but from another file (the same program, started through a script that sets
+// it up: the system calls both the same program), puts the new file in the old one's place. The icon and the name the
+// dock has for it stay; it is how it is started that changes. True when something changed.
+static bool ReplaceDockedProgram(const DockedApp& app) {
+    if (app.wine) return false;
+    BAutolock lock(gDockedLock);
+    for (size_t i = 0; i < gDockedApps.size(); ++i) {
+        DockedApp& docked = gDockedApps[i];
+        if (docked.Key() != app.Key() || docked.wine) continue;
+        if (docked.path == app.path) return false;
+        docked.path = app.path;
+        if (!app.args.empty()) docked.args = app.args;      // (its own arguments stay when this one has none)
+        return true;
+    }
+    return false;
+}
+
 // The icons the user gave apps (a dock icon's "Edit Icon"): the picture itself, kept in the settings file under the app's
 // name there (DockedApp::Key(), as for a docked app). The stamp tells the dock that an icon it holds is out of date.
 struct CustomAppIcon {
