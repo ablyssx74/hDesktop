@@ -448,7 +448,14 @@ static void ForEachProgram(Add add) {
 
     // The Deskbar menus of the user's: what they added themselves (settings: the one of these that can be written to by hand
     // on a packaged system), then what their unpackaged and packaged programs put there.
+#ifdef HD_VITRUVIAN
+    // (and the system's: a package there links a program, or a folder that is shown as one with its menu, as in the Deskbar's
+    // Applications menu; a program that the apps folder has too is only listed once)
+    const directory_which menus[] = { B_USER_SETTINGS_DIRECTORY, B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY,
+        B_SYSTEM_DATA_DIRECTORY };
+#else
     const directory_which menus[] = { B_USER_SETTINGS_DIRECTORY, B_USER_NONPACKAGED_DATA_DIRECTORY, B_USER_DATA_DIRECTORY };
+#endif
     for (const directory_which which : menus) {
         BPath menu;
         if (find_directory(which, &menu) != B_OK || menu.Append("deskbar/menu") != B_OK) continue;
