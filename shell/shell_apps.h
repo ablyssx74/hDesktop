@@ -309,9 +309,45 @@ static bool ReadWineLaunch(team_id team, DockedApp& app) {
     return true;
 }
 
+#ifdef HD_VITRUVIAN
+// hDesktop started from the UserBootscript has none of the session's variables (XDG_CONFIG_HOME, DBUS_SESSION_BUS_ADDRESS, ...), and
+// a program it starts inherits that: Firefox then looks for its profile in the wrong place. The Deskbar is started with them, so
+// the ones missing are taken from it (once it is up).
+static void ImportSessionEnvironment() {
+    if (getenv("XDG_CONFIG_HOME") != nullptr) return;
+    const team_id deskbar = be_roster->TeamFor("application/x-vnd.Be-TSKB");
+    if (deskbar < 0) return;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/environ", static_cast<int>(deskbar));
+    FILE* file = fopen(path, "r");
+    if (file == nullptr) return;
+    std::string all;
+    char block[4096];
+    size_t got;
+    while ((got = fread(block, 1, sizeof(block), file)) > 0) all.append(block, got);
+    fclose(file);
+    size_t at = 0;
+    while (at < all.size()) {
+        const size_t end = all.find('\0', at);
+        const std::string entry = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        at = end == std::string::npos ? all.size() : end + 1;
+        const size_t equals = entry.find('=');
+        if (equals == std::string::npos || equals == 0) continue;
+        const std::string name = entry.substr(0, equals);
+        if (name == "PATH" || name == "PWD" || name == "OLDPWD" || name == "SHLVL" || name == "_" || name == "JANUS_READY_FD"
+                || name.compare(0, 5, "SUDO_") == 0)
+            continue;
+        setenv(name.c_str(), entry.c_str() + equals + 1, 0);
+    }
+}
+#endif
+
 // Starts a docked app the way it was docked.
 static void LaunchDockedApp(const DockedApp& app) {
     status_t result = B_ENTRY_NOT_FOUND;
+#ifdef HD_VITRUVIAN
+    if (!app.wine) ImportSessionEnvironment();
+#endif
     if (app.wine) {
         // the Wine that ran it, if it is still there
         const std::string loader = BEntry(app.path.c_str()).Exists() ? app.path : std::string(HdPath("/boot/system/bin/wine"));
