@@ -8902,7 +8902,9 @@ public:
 
     virtual ~TitleListPreviewWindow() {
         delete fTicker;
-        gActiveTitleListPreview = nullptr;
+        // (only if it is still this one: a window closed from the main loop is deleted by its own thread, which can happen after
+        // the main loop has made the next one)
+        if (gActiveTitleListPreview == this) gActiveTitleListPreview = nullptr;
     }
 
     team_id Team() const { return fTeam; }
@@ -9135,6 +9137,33 @@ public:
         BWindow::MessageReceived(message);
     }
 };
+
+// The popup quits itself on its own thread (and is deleted there) while the main loop uses it. So the main loop does not touch
+// the pointer unless it has the popup's window locked through this messenger, which refuses a window that is gone or going; a
+// locked window cannot be deleted.
+static BMessenger gTitleListMessenger;
+
+// The popup, locked; nullptr (nothing locked) when there is none.
+static TitleListPreviewWindow* LockTitleListPreview() {
+    if (!gTitleListMessenger.IsValid() || !gTitleListMessenger.LockTarget()) return nullptr;
+    BLooper* looper = nullptr;
+    gTitleListMessenger.Target(&looper);
+    TitleListPreviewWindow* window = gActiveTitleListPreview;
+    if (looper == nullptr) return nullptr;
+    if (window == nullptr || static_cast<BLooper*>(window) != looper) {
+        looper->Unlock();
+        return nullptr;
+    }
+    return window;
+}
+
+// Closes the popup, if there is one.
+static void CloseTitleListPreview() {
+    TitleListPreviewWindow* window = LockTitleListPreview();
+    if (window != nullptr) window->Quit();   // (Quit() unlocks)
+    gActiveTitleListPreview = nullptr;
+    gTitleListMessenger = BMessenger();
+}
 
 
 // Runs on its own one-shot thread, spawned fresh for each capture pass by
@@ -13656,10 +13685,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	                // closing the popup waits for its thread, which may be waiting for the app_server connection (to make a
 	                // picture), and an AppServerLink holds that connection until it goes out of scope.
 	                HoldOffTitleList();
-	                if (gActiveTitleListPreview != nullptr) {
-	                    if (gActiveTitleListPreview->Lock()) gActiveTitleListPreview->Quit();
-	                    gActiveTitleListPreview = nullptr;
-	                }
+	                CloseTitleListPreview();
 
 	                // For a grouped app, the team that ends up focused is the one
 	                // used most recently if it belongs to the group; the others
@@ -14416,10 +14442,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    // A menu is open: no hover popup may stay (or appear) next to it. Neither when a window of another program lies over the
 	    // dock where the pointer is (a game running full screen): the user does not see the dock then.
 	    if (MenuPopupOpen() || DockCoveredAtPointer()) {
-	        if (gActiveTitleListPreview != nullptr) {
-	            if (gActiveTitleListPreview->Lock()) gActiveTitleListPreview->Quit();
-	            gActiveTitleListPreview = nullptr;
-	        }
+	        CloseTitleListPreview();
 	        if (gActiveThumbnailPreview != nullptr) {
 	            if (gActiveThumbnailPreview->Lock()) gActiveThumbnailPreview->Quit();
 	            gActiveThumbnailPreview = nullptr;
@@ -15712,31 +15735,32 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			    }
 			    if (system_time() < gTitleListHoldOffUntil) popupEntries.clear();      // a restore is going on
 			    if (!popupEntries.empty()) {
-			        if (gActiveTitleListPreview == nullptr ||
-			            gActiveTitleListPreview->Team() != activeTaskWin.teamId) {
-			            if (gActiveTitleListPreview != nullptr) {
-			                if (gActiveTitleListPreview->Lock()) {
-			                    gActiveTitleListPreview->Quit();
-			                }
-			                gActiveTitleListPreview = nullptr;
-			            }
+			        bool sameApp = false;
+			        if (TitleListPreviewWindow* open = LockTitleListPreview()) {
+			            sameApp = open->Team() == activeTaskWin.teamId;
+			            open->Unlock();
+			        }
+			        if (!sameApp) {
+			            CloseTitleListPreview();
 
 			            BPoint anchorScreenPoint(PrimaryLeft() + listBaseX, listBaseY);
-			            gActiveTitleListPreview = new TitleListPreviewWindow(anchorScreenPoint, iconBounds,
+			            TitleListPreviewWindow* made = new TitleListPreviewWindow(anchorScreenPoint, iconBounds,
 			                activeTaskWin.teamId, popupEntries, titleStackOffset);
-			            gActiveTitleListPreview->Show();
+			            gActiveTitleListPreview = made;
+			            gTitleListMessenger = BMessenger(made);
+			            made->Show();
 			        } else {
 			            // Same popup, same app -- just refresh its list in place
 			            // (a window may have opened/closed/moved workspace since
 			            // the last 300ms refresh) instead of tearing it down.
-			            gActiveTitleListPreview->UpdateEntries(popupEntries);
-			            gActiveTitleListPreview->SetStackOffset(titleStackOffset);
+			            if (TitleListPreviewWindow* open = LockTitleListPreview()) {
+			                open->UpdateEntries(popupEntries);
+			                open->SetStackOffset(titleStackOffset);
+			                open->Unlock();
+			            }
 			        }
-			    } else if (gActiveTitleListPreview != nullptr) {
-			        if (gActiveTitleListPreview->Lock()) {
-			            gActiveTitleListPreview->Quit();
-			        }
-			        gActiveTitleListPreview = nullptr;
+			    } else {
+			        CloseTitleListPreview();
 			    }
 
 			    fShouldDrawList = true;
@@ -16572,12 +16596,13 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
                 // already does the equivalent check independently, so this
                 // is redundant, not a substitute -- both just need to agree.
                 BPoint mousePt((float)fMouseX + PrimaryLeft(), (float)fMouseY);
-                if (gActiveTitleListPreview->Lock()) {
-                    if (!gActiveTitleListPreview->Frame().Contains(mousePt)) {
-                        gActiveTitleListPreview->Quit(); // Quit() unlocks internally
+                if (TitleListPreviewWindow* open = LockTitleListPreview()) {
+                    if (!open->Frame().Contains(mousePt)) {
+                        open->Quit(); // Quit() unlocks internally
                         gActiveTitleListPreview = nullptr;
+                        gTitleListMessenger = BMessenger();
                     } else {
-                        gActiveTitleListPreview->Unlock();
+                        open->Unlock();
                     }
                 }
                 // Lock() failing just means try again next frame -- leave
@@ -19000,10 +19025,7 @@ static void InstallSnakeControlLook()
 
 // The popups over the dock, closed when the dock goes (the QNX theme).
 static void CloseDockPopups() {
-    if (gActiveTitleListPreview != nullptr) {
-        if (gActiveTitleListPreview->Lock()) gActiveTitleListPreview->Quit();
-        gActiveTitleListPreview = nullptr;
-    }
+    CloseTitleListPreview();
     if (gActiveThumbnailPreview != nullptr) {
         if (gActiveThumbnailPreview->Lock()) gActiveThumbnailPreview->Quit();
         gActiveThumbnailPreview = nullptr;
