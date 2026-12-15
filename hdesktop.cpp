@@ -11139,7 +11139,7 @@ public:
         fHaikuTrashIcon = LoadTrashTexture();
 
         HaikuWallpaperInfo capturedWallpaper = GetActiveHaikuWallpaperInfo();
-        fWallpaperTexture = LoadWallpaperViaTranslationKit(capturedWallpaper.path.String());
+        fWallpaperTexture = WallpaperTextureFor(capturedWallpaper.path.String());
         fWallpaperMode = capturedWallpaper.mode;
         fWallpaperOffset = capturedWallpaper.offset;
 
@@ -11549,7 +11549,6 @@ public:
 		const float t = float(system_time() - fWallpaperFadeStartUs) / float(fWallpaperFadeMs * 1000);
 		if (t >= 1.0f) {
 			if (fOldWallpaperTexture.id != 0) {
-				glDeleteTextures(1, &fOldWallpaperTexture.id);
 				fOldWallpaperTexture.id = 0;
 			}
 			fWallpaperFading = false;
@@ -11585,7 +11584,6 @@ public:
 	// pictures: Tracker does not blend a picture into itself).
 	void ReloadWallpaperBackground(bool fade = false, bool workspace = false) {
 	    if (fOldWallpaperTexture.id != 0) {
-	        glDeleteTextures(1, &fOldWallpaperTexture.id);
 	        fOldWallpaperTexture.id = 0;
 	    }
 	    fWallpaperFading = false;
@@ -11603,12 +11601,12 @@ public:
 	    }
 	    // Use the inner integer identifier field for the OpenGL cleanup
 	    if (fWallpaperTexture.id != 0) {
-	        glDeleteTextures(1, &fWallpaperTexture.id);
 	        fWallpaperTexture.id = 0;
 	    }
 
 	    fWallpaperLoadedPath = capturedWallpaper.path;
-	    fWallpaperTexture = LoadWallpaperViaTranslationKit(capturedWallpaper.path.String());
+	    fWallpaperTexture = WallpaperTextureFor(capturedWallpaper.path.String());
+	    if (!workspace) fPreloadWallpapers = true;   // (a new picture on some workspace: fetched before it is switched to)
 	    fWallpaperMode = capturedWallpaper.mode;
 	    fWallpaperOffset = capturedWallpaper.offset;
 	    if (fOldWallpaperTexture.id != 0) {
@@ -16560,6 +16558,72 @@ private:
 
 
 
+    // The pictures of the workspaces, kept as textures: decoding one takes long enough (a sixth of a second for a 4K one)
+    // that the dock changed after the desktop on a switch of workspaces.
+    static const size_t kKeptWallpapers = 8;
+
+    HaikuTexture WallpaperTextureFor(const char* path) {
+        struct stat info;
+        if (path == nullptr || path[0] == '\0' || stat(path, &info) != 0) return HaikuTexture();
+        for (auto& kept : fWallpaperCache) {
+            if (kept.path == path && kept.changed == info.st_mtime) {
+                kept.used = ++fWallpaperUses;
+                return kept.texture;
+            }
+        }
+        const HaikuTexture texture = LoadWallpaperViaTranslationKit(path);
+        fWallpaperCache.push_back({ path, info.st_mtime, texture, ++fWallpaperUses });
+        while (fWallpaperCache.size() > kKeptWallpapers) {
+            // the one used longest ago goes, never one that is being drawn
+            auto oldest = fWallpaperCache.end();
+            for (auto it = fWallpaperCache.begin(); it != fWallpaperCache.end() - 1; ++it) {
+                if (it->texture.id != 0 && (it->texture.id == fWallpaperTexture.id || it->texture.id == fOldWallpaperTexture.id))
+                    continue;
+                if (oldest == fWallpaperCache.end() || it->used < oldest->used) oldest = it;
+            }
+            if (oldest == fWallpaperCache.end()) break;
+            if (oldest->texture.id != 0) glDeleteTextures(1, &oldest->texture.id);
+            fWallpaperCache.erase(oldest);
+        }
+        return texture;
+    }
+
+public:
+    // Called from the main loop: fetches the picture of one more workspace at a time, between fades.
+    void PreloadNextWallpaper() {
+        if (!fPreloadWallpapers || fWallpaperFading) return;
+        BPath desktop;
+        BMessage all;
+        attr_info info;
+        if (find_directory(B_DESKTOP_DIRECTORY, &desktop) == B_OK) {
+            BNode node(desktop.Path());
+            if (node.GetAttrInfo("be:bgndimginfo", &info) == B_OK && info.size > 0) {
+                std::vector<char> data(info.size);
+                if (node.ReadAttr("be:bgndimginfo", info.type, 0, data.data(), info.size) == info.size)
+                    all.Unflatten(data.data());
+            }
+        }
+        const uint32 used = count_workspaces() >= 32 ? ~0u : (1u << count_workspaces()) - 1;
+        std::vector<std::string> seen;
+        const char* path = nullptr;
+        int32 workspaces = 0;
+        for (int32 i = 0; all.FindString("be:bgndimginfopath", i, &path) == B_OK && seen.size() < kKeptWallpapers; ++i) {
+            if (all.FindInt32("be:bgndimginfoworkspaces", i, &workspaces) != B_OK
+                || (static_cast<uint32>(workspaces) & used) == 0 || path[0] == '\0') continue;
+            if (std::find(seen.begin(), seen.end(), path) != seen.end()) continue;
+            seen.push_back(path);
+            const bool kept = std::any_of(fWallpaperCache.begin(), fWallpaperCache.end(),
+                [&](const CachedWallpaper& cached) { return cached.path == path; });
+            struct stat there;
+            if (!kept && stat(path, &there) == 0) {
+                WallpaperTextureFor(path);
+                return;
+            }
+        }
+        fPreloadWallpapers = false;
+    }
+private:
+
     HaikuTexture LoadWallpaperViaTranslationKit(const char* filepath) {
         HaikuTexture tex;
 
@@ -17956,6 +18020,10 @@ private:
     int32        fWallpaperMode = kWallpaperScaledToFit;
     BPoint       fWallpaperOffset = BPoint(0.0f, 0.0f);
     HaikuTexture fOldWallpaperTexture;   // the picture a wallpaper fade starts from (id 0: no fade)
+    struct CachedWallpaper { std::string path; time_t changed; HaikuTexture texture; uint64 used; };
+    std::vector<CachedWallpaper> fWallpaperCache;   // owns the textures of the two above
+    uint64 fWallpaperUses = 0;
+    bool fPreloadWallpapers = true;
     int32        fOldWallpaperMode = kWallpaperScaledToFit;
     BPoint       fOldWallpaperOffset = BPoint(0.0f, 0.0f);
     bool         fWallpaperFading = false;
@@ -19544,6 +19612,7 @@ int main(int argc, char* argv[]) {
             workspaceSwitchEvent.user.code = 3;   // the workspace changed (SnakeTracker Workspaces may blend to its picture)
             SDL_PushEvent(&workspaceSwitchEvent);
         }
+        desktopEngine.PreloadNextWallpaper();
 
         if (currentTime - lastMetricsUpdateTime >= 1000 || lastMetricsUpdateTime == 0) {
             lastMetricsUpdateTime = currentTime;
