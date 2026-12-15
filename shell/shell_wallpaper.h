@@ -141,26 +141,32 @@ static HaikuWallpaperInfo GetActiveHaikuWallpaperInfo() {
 
 // SnakeTracker's "One picture across all monitors" (Wallpaper tab): read from SnakeTracker's settings file (Tracker/SnakeSettings); false when not set, or with one monitor.
 static bool WallpaperSpansMonitors() {
-    // (asked for on every frame drawn: the file is read twice a second at most)
-    static bool answer = false;
-    static bigtime_t asked = -1000000;
-    if (system_time() - asked < 500000) return answer;
-    asked = system_time();
-    answer = false;
-    BPath path;
-    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("Tracker/SnakeSettings") != B_OK) return false;
-    FILE* file = fopen(path.Path(), "r");
-    if (file == nullptr) return false;
+    // (asked for on every frame drawn, from more than one thread: the file is read twice a second at most, and the answer
+    // is only ever replaced whole, so that no thread sees a false one while another is working it out)
+    static volatile int32 answer = 0;
+    static volatile int64 asked = -1000000;
+    static BLocker lock("hDesktop wallpaper span");
+    if (system_time() - asked < 500000) return answer != 0;
+    BAutolock locked(lock);
+    if (system_time() - asked < 500000) return answer != 0;
     bool span = false;
-    char line[256];
-    while (fgets(line, sizeof(line), file) != nullptr)
-        if (strncmp(line, "SnakeWallpaperSpan ", 19) == 0)
-            span = strncmp(line + 19, "on", 2) == 0 || strncmp(line + 19, "1", 1) == 0 || strncmp(line + 19, "true", 4) == 0;
-    fclose(file);
-    if (!span) return false;
-    BScreen screen(B_MAIN_SCREEN_ID);
-    answer = screen.IsValid() && screen.SetToNext() == B_OK;
-    return answer;
+    BPath path;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK && path.Append("Tracker/SnakeSettings") == B_OK) {
+        if (FILE* file = fopen(path.Path(), "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), file) != nullptr)
+                if (strncmp(line, "SnakeWallpaperSpan ", 19) == 0)
+                    span = strncmp(line + 19, "on", 2) == 0 || strncmp(line + 19, "1", 1) == 0 || strncmp(line + 19, "true", 4) == 0;
+            fclose(file);
+        }
+    }
+    if (span) {
+        BScreen screen(B_MAIN_SCREEN_ID);
+        span = screen.IsValid() && screen.SetToNext() == B_OK;
+    }
+    answer = span ? 1 : 0;
+    asked = system_time();
+    return span;
 }
 
 // The area the wallpaper's picture is placed on: the main screen, or all monitors together when the picture spans them.
