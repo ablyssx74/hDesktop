@@ -10764,6 +10764,84 @@ struct ClearRequest {
     BRect from, to;
 };
 
+#ifdef HD_VITRUVIAN
+// An X program's windows (Firefox) are not there to the scripting asked for below: its team has none. The X server takes
+// a new size from any of its clients, so the window is found by its place and given it there. (libX11 is loaded when first
+// needed: nothing else here wants it.)
+struct XWindowPlace {      // the first fields of Xlib's XWindowAttributes, and room for the rest of them
+    int x, y, width, height, border_width, depth;
+    void* visual;
+    unsigned long root;
+    int window_class, bit_gravity, win_gravity, backing_store;
+    unsigned long backing_planes, backing_pixel;
+    int save_under;
+    unsigned long colormap;
+    int map_installed, map_state;
+    char rest[64];
+};
+
+static int IgnoreXError(void*, void*) { return 0; }
+
+static void ResizeXWindow(team_id team, BRect from, BRect to) {
+    static void* x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (x11 == nullptr) return;
+    auto open = reinterpret_cast<void* (*)(const char*)>(dlsym(x11, "XOpenDisplay"));
+    auto close = reinterpret_cast<int (*)(void*)>(dlsym(x11, "XCloseDisplay"));
+    auto root = reinterpret_cast<unsigned long (*)(void*)>(dlsym(x11, "XDefaultRootWindow"));
+    auto tree = reinterpret_cast<int (*)(void*, unsigned long, unsigned long*, unsigned long*, unsigned long**, unsigned*)>(
+        dlsym(x11, "XQueryTree"));
+    auto attributes = reinterpret_cast<int (*)(void*, unsigned long, XWindowPlace*)>(dlsym(x11, "XGetWindowAttributes"));
+    auto atom = reinterpret_cast<unsigned long (*)(void*, const char*, int)>(dlsym(x11, "XInternAtom"));
+    auto property = reinterpret_cast<int (*)(void*, unsigned long, unsigned long, long, long, int, unsigned long,
+        unsigned long*, int*, unsigned long*, unsigned long*, unsigned char**)>(dlsym(x11, "XGetWindowProperty"));
+    auto moveResize = reinterpret_cast<int (*)(void*, unsigned long, int, int, unsigned, unsigned)>(
+        dlsym(x11, "XMoveResizeWindow"));
+    auto resize = reinterpret_cast<int (*)(void*, unsigned long, unsigned, unsigned)>(dlsym(x11, "XResizeWindow"));
+    auto sync = reinterpret_cast<int (*)(void*, int)>(dlsym(x11, "XSync"));
+    auto release = reinterpret_cast<int (*)(void*)>(dlsym(x11, "XFree"));
+    typedef int (*ErrorHandler)(void*, void*);
+    auto onError = reinterpret_cast<ErrorHandler (*)(ErrorHandler)>(dlsym(x11, "XSetErrorHandler"));
+    if (!open || !close || !root || !tree || !attributes || !atom || !property || !moveResize || !resize || !sync
+        || !release || !onError)
+        return;
+    void* display = open(nullptr);
+    if (display == nullptr) return;
+    // (a window may be gone by the time it is asked about, and Xlib's own handler ends the program on that)
+    const ErrorHandler before = onError(IgnoreXError);
+    unsigned long rootReturn = 0, parent = 0, *children = nullptr;
+    unsigned count = 0;
+    if (tree(display, root(display), &rootReturn, &parent, &children, &count) != 0 && children != nullptr) {
+        const unsigned long pidAtom = atom(display, "_NET_WM_PID", 0);
+        for (unsigned i = count; i-- > 0;) {      // the frontmost first
+            XWindowPlace place;
+            if (attributes(display, children[i], &place) == 0 || place.map_state != 2 /* viewable */) continue;
+            if (std::abs(place.x - (int)from.left) > 1 || std::abs(place.y - (int)from.top) > 1
+                || std::abs(place.width - (from.IntegerWidth() + 1)) > 1
+                || std::abs(place.height - (from.IntegerHeight() + 1)) > 1)
+                continue;
+            // (a window that tells its program has to be the right one)
+            unsigned long type = 0, items = 0, left = 0;
+            int format = 0;
+            unsigned char* value = nullptr;
+            if (property(display, children[i], pidAtom, 0, 1, 0, 6 /* XA_CARDINAL */, &type, &format, &items, &left,
+                    &value) == 0 && value != nullptr) {
+                const bool other = items == 1 && format == 32 && (team_id)*reinterpret_cast<unsigned long*>(value) != team;
+                release(value);
+                if (other) continue;
+            }
+            const unsigned width = to.IntegerWidth() + 1, height = to.IntegerHeight() + 1;
+            if (to.LeftTop() == from.LeftTop()) resize(display, children[i], width, height);
+            else moveResize(display, children[i], (int)to.left, (int)to.top, width, height);
+            break;
+        }
+        release(children);
+    }
+    sync(display, 0);
+    onError(before);
+    close(display);
+}
+#endif
+
 static int32 ClearWindowThread(void* data) {
     ClearRequest* request = static_cast<ClearRequest*>(data);
     BMessenger program(nullptr, request->team);
@@ -10789,6 +10867,9 @@ static int32 ClearWindowThread(void* data) {
             break;
         }
     }
+#ifdef HD_VITRUVIAN
+    if (windows == 0) ResizeXWindow(request->team, request->from, request->to);
+#endif
     delete request;
     return 0;
 }
