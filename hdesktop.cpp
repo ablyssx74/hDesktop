@@ -6351,7 +6351,7 @@ static const BBitmap* DesktopWallpaperRegion(BRect region) {
     const rgb_color ground = screen.DesktopColor(current_workspace());
     time_t changed = 0;
     if (info.path.Length() > 0) BEntry(info.path.String()).GetModificationTime(&changed);
-    const BRect frame = screen.Frame();
+    const BRect frame = WallpaperFrame();
     char text[200];
     snprintf(text, sizeof(text), "|%ld|%d|%g,%g|%d|%02x%02x%02x|%dx%d|%g,%g,%g,%g", static_cast<long>(changed),
         static_cast<int>(info.mode), info.offset.x, info.offset.y, static_cast<int>(current_workspace()), ground.red, ground.green,
@@ -11479,7 +11479,8 @@ public:
     if (tex.id != 0) {
         float texW    = static_cast<float>(tex.width);
         float texH    = static_cast<float>(tex.height);
-        float screenW = WholeScreenWidth();
+        // (one picture across all monitors: it is placed on the whole desktop, of which this is the primary monitor's part)
+        float screenW = WallpaperSpansMonitors() ? WallpaperFrame().Width() + 1.0f : WholeScreenWidth();
         float screenH = static_cast<float>(fHeight);
 
         // Centered / Manual placement don't necessarily cover the whole screen --
@@ -16894,7 +16895,7 @@ private:
 
     // The panel filled with the part of that picture that is behind it (the dock's coordinates are the screen's).
     void DrawBackdropRoundedRect(const HaikuRect& rect, float radius, float a) {
-        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect screen = WallpaperFrame();
         const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, fBackdropTexture);

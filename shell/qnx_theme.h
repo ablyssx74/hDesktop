@@ -494,7 +494,7 @@ public:
             BRect cell;
             for (const Hit& hit : fHits)
                 if (hit.what == Hit::kWorkspace && hit.number == to) cell = hit.area;
-            const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+            const BRect screen = WallpaperFrame();
             // (the cells follow each other a cell and its line apart)
             const float across = cell.Width() + 1.0f, down = cell.Height() + 1.0f;
             BPoint moved(drag.window.frame.LeftTop());

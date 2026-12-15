@@ -83,7 +83,7 @@ public:
         BAutolock lock(gDockBackdropLock);
         const int pw = gDockBackdrop.width, ph = gDockBackdrop.height;
         if (pw < 2 || ph < 2 || gDockBackdrop.plain.size() < static_cast<size_t>(pw) * ph * 4) return false;
-        const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+        const BRect screen = WallpaperFrame();
         const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
         fBar.reset(new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32));
         fTray.reset(new BBitmap(BRect(0, 0, width - 1, height - 1), B_RGB32));

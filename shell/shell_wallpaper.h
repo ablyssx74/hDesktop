@@ -20,6 +20,8 @@
 #include <InterfaceDefs.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <vector>
 
@@ -137,6 +139,41 @@ static HaikuWallpaperInfo GetActiveHaikuWallpaperInfo() {
 }
 
 
+// SnakeTracker's "One picture across all monitors" (Wallpaper tab): read from SnakeTracker's settings file (Tracker/SnakeSettings); false when not set, or with one monitor.
+static bool WallpaperSpansMonitors() {
+    // (asked for on every frame drawn: the file is read twice a second at most)
+    static bool answer = false;
+    static bigtime_t asked = -1000000;
+    if (system_time() - asked < 500000) return answer;
+    asked = system_time();
+    answer = false;
+    BPath path;
+    if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("Tracker/SnakeSettings") != B_OK) return false;
+    FILE* file = fopen(path.Path(), "r");
+    if (file == nullptr) return false;
+    bool span = false;
+    char line[256];
+    while (fgets(line, sizeof(line), file) != nullptr)
+        if (strncmp(line, "SnakeWallpaperSpan ", 19) == 0)
+            span = strncmp(line + 19, "on", 2) == 0 || strncmp(line + 19, "1", 1) == 0 || strncmp(line + 19, "true", 4) == 0;
+    fclose(file);
+    if (!span) return false;
+    BScreen screen(B_MAIN_SCREEN_ID);
+    answer = screen.IsValid() && screen.SetToNext() == B_OK;
+    return answer;
+}
+
+// The area the wallpaper's picture is placed on: the main screen, or all monitors together when the picture spans them.
+static BRect WallpaperFrame() {
+    BScreen screen(B_MAIN_SCREEN_ID);
+    BRect frame = screen.Frame();
+    if (WallpaperSpansMonitors()) {
+        for (int32 i = 0; i < 16 && screen.SetToNext() == B_OK; i++)
+            frame = frame | screen.Frame();
+    }
+    return frame;
+}
+
 // The blurred picture the dock's panel is drawn with: the whole screen as the wallpaper covers it, small (drawn large
 // again, smoothly). Made by the thread below, taken over by the engine when its number changes.
 struct DockBackdrop {
@@ -150,7 +187,7 @@ static BLocker gDockBackdropLock("hDesktop dock backdrop");
 static volatile int32 gDockBackdropSerial = 0;     // 0: none yet
 
 static void MakeDockBackdrop(const HaikuWallpaperInfo& info, const BBitmap* picture, rgb_color ground) {
-    const BRect screen = BScreen(B_MAIN_SCREEN_ID).Frame();
+    const BRect screen = WallpaperFrame();
     const float screenW = screen.Width() + 1.0f, screenH = screen.Height() + 1.0f;
     const int shrink = 12;
     const int width = std::max(2, static_cast<int>(screenW) / shrink), height = std::max(2, static_cast<int>(screenH) / shrink);
@@ -254,7 +291,7 @@ static int ShellFollowWallpaper(bool selector, bool panel, BString& seen) {
     if (info.path.Length() > 0) BEntry(info.path.String()).GetModificationTime(&changed);
     key << "|" << static_cast<int64>(changed) << "|" << info.mode << "|" << info.offset.x << "," << info.offset.y
         << "|" << static_cast<int32>((ground.red << 16) | (ground.green << 8) | ground.blue) << "|" << selector
-        << panel << "|" << static_cast<int32>(gDockLocation);
+        << panel << "|" << static_cast<int32>(gDockLocation) << "|" << WallpaperSpansMonitors();
     if (key == seen) return 0;
     seen = key;
     int done = 0;
