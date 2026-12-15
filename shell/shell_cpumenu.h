@@ -104,6 +104,31 @@ static void TeamRowName(const team_info& teamInfo, char* name, size_t size) {
 }
 #endif
 
+#ifdef HD_VITRUVIAN
+// Linux's own threads of the kernel ("[kworker/R-rcu_gp]", "[migration/0]"): about two hundred of them, which never run a program and
+// would fill the lists before the first real program.
+static bool IsKernelThreadTeam(const team_info& teamInfo) {
+    if (teamInfo.args[0] != '[') return false;
+    app_info info;
+    return be_roster->GetRunningAppInfo(teamInfo.team, &info) != B_OK;
+}
+
+// A Linux program has no areas to read: what it holds in memory is in /proc (statm: pages of all, in RAM, shared).
+static bool LinuxTeamMemory(team_id team, int64* all, int64* written) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/statm", static_cast<int>(team));
+    FILE* file = std::fopen(path, "r");
+    if (file == nullptr) return false;
+    long size = 0, resident = 0, shared = 0;
+    const int count = std::fscanf(file, "%ld %ld %ld", &size, &resident, &shared);
+    std::fclose(file);
+    if (count < 3) return false;
+    *all = static_cast<int64>(resident) * B_PAGE_SIZE;
+    *written = static_cast<int64>(resident > shared ? resident - shared : 0) * B_PAGE_SIZE;
+    return true;
+}
+#endif
+
 struct CpuMenuArgs {
     void* engine;       // (the host's: handed back to ShellCpuMenuDone)
     int32 winX;
@@ -318,6 +343,9 @@ public:
             if (fTeam == B_SYSTEM_TEAM && (protection & B_KERNEL_WRITE_AREA) != 0) protection |= B_WRITE_AREA;
             if ((protection & B_WRITE_AREA) != 0) written += area.ram_size;
         }
+#ifdef HD_VITRUVIAN
+        if (!exists && fTeam != B_SYSTEM_TEAM && LinuxTeamMemory(fTeam, &all, &written)) exists = true;
+#endif
         if (fTeam == B_SYSTEM_TEAM) {
             system_info info;
             if (get_system_info(&info) == B_OK) written -= static_cast<int64>(info.block_cache_pages) * B_PAGE_SIZE;
@@ -512,6 +540,9 @@ private:
         team_info teamInfo;
         int32 cookie = 0;
         while (get_next_team_info(&cookie, &teamInfo) == B_OK) {
+#ifdef HD_VITRUVIAN
+            if (IsKernelThreadTeam(teamInfo)) continue;
+#endif
             bool known = false;
             for (int32 i = 1; i < CountItems() && !known; i++) {
                 BTeamMemoryRowItem* row = dynamic_cast<BTeamMemoryRowItem*>(ItemAt(i));
@@ -772,6 +803,9 @@ public:
 
         while (get_next_team_info(&teamCookie, &tInfo) == B_OK) {
             if (tInfo.team <= 0 || std::strlen(tInfo.name) == 0) continue;
+#ifdef HD_VITRUVIAN
+            if (IsKernelThreadTeam(tInfo)) continue;
+#endif
 
 #ifdef HD_VITRUVIAN
             char cleanName[128];
@@ -817,7 +851,9 @@ public:
             AddItem(new BCpuBarMenuItem(new BTeamThreadsMenu(tInfo.team, cleanName), 0.0, processIcon));
 
             index++;
+#ifndef HD_VITRUVIAN   // (the kernel's threads are left out: the programs fit)
             if (index >= 45) break;
+#endif
         }
 
     }
@@ -870,6 +906,9 @@ void BRealtimeCpuMenu::Pulse() {
     // 2. Iterate across the flat system team table directly to capture ALL running apps
     while (get_next_team_info(&teamCookie, &tInfo) == B_OK) {
         if (tInfo.team <= 0 || std::strlen(tInfo.name) == 0) continue;
+#ifdef HD_VITRUVIAN
+        if (IsKernelThreadTeam(tInfo)) continue;
+#endif
 
         DisplayElement element;
         element.teamId = tInfo.team;

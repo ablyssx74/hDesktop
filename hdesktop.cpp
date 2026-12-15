@@ -775,7 +775,8 @@ struct TaskbarItem {
 
 // Signatures whose teams get grouped under a single dock icon.
 static bool IsGroupedAppSignature(const std::string& signature) {
-    return signature == "application/x-vnd.Haiku-Terminal";
+    return signature == "application/x-vnd.Haiku-Terminal"
+        || signature == "application/x-vnd.vos-Terminal";   // (Vitruvian's)
 }
 
 // Whether two taskbar entries (e.g. from consecutive roster scans) are the
@@ -11805,6 +11806,11 @@ void SyncDockWithRunningDeskbarApps() {
 
             std::string appSignature(info.signature);
             if (IsWineSignature(appSignature) && !TeamHasUserWindow(id)) continue;
+#ifdef HD_VITRUVIAN
+            // Wine's own helpers (explorer.exe /desktop holds the notification area) are X clients too, so the window server
+            // lists them as programs; they have no window of their own and nothing to show
+            if (appSignature == "application/x-vnd.vos-x-wine-preloader" && !TeamHasUserWindow(id)) continue;
+#endif
 
             bool isDuplicate = false;
             if (appSignature == "application/x-vnd.iceweasel"    ||
