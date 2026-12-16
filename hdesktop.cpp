@@ -11784,6 +11784,21 @@ public:
     }
 
 
+// What the dock draws from the taskbar's entries, as one string: two scans that give the same string need no new picture.
+std::string TaskbarSignature() const {
+    std::string text;
+    for (const TaskbarItem& item : fTaskbarWindows) {
+        text += item.title; text += '\x1f'; text += item.appName; text += '\x1f'; text += item.signature; text += '\x1f';
+        text += item.iconKey; text += '\x1f'; text += item.dockKey; text += '\x1f';
+        text += std::to_string(item.teamId) + ',' + std::to_string(item.windowIndex) + ',' + std::to_string(item.icon.id) + ','
+            + std::to_string(item.iconStamp) + ',' + std::to_string((long)item.savedIconTime) + ','
+            + (item.isMinimized ? "m" : "-") + (item.isGroup ? "g" : "-") + (item.notRunning ? "n" : "-");
+        for (team_id team : item.groupTeams) text += ',' + std::to_string(team);
+        text += '\x1e';
+    }
+    return text;
+}
+
 void SyncDockWithRunningDeskbarApps() {
     // 1. Keep a local backup so we can preserve textures and states
     std::vector<TaskbarItem> oldTaskbarWindows = fTaskbarWindows;
@@ -12071,15 +12086,22 @@ bool UpdateAppCpu() {
         return true;
     }
     const bigtime_t now = system_time();
-    if (now - fAppCpuSampled >= 500000) {
+    if (now - fAppCpuSampled >= 1000000) {
         const bigtime_t span = fAppCpuTeamTime.empty() ? 0 : now - fAppCpuSampled;
         fAppCpuSampled = now;
-        std::map<team_id, std::string> programs;   // every team's program
-        team_info team;
-        int32 cookie = 0;
-        while (get_next_team_info(&cookie, &team) == B_OK) {
-            const char* end = strchr(team.args, ' ');
-            programs[team.team] = end != nullptr ? std::string(team.args, end - team.args) : std::string(team.args);
+        // every team's program: listing them all costs much, and helpers of a program (a browser's) come and go slowly, so the
+        // list is made again every few seconds
+        static std::map<team_id, std::string> programs;
+        static bigtime_t programsRead = 0;
+        if (programsRead == 0 || now - programsRead >= 5000000) {
+            programsRead = now;
+            programs.clear();
+            team_info team;
+            int32 cookie = 0;
+            while (get_next_team_info(&cookie, &team) == B_OK) {
+                const char* end = strchr(team.args, ' ');
+                programs[team.team] = end != nullptr ? std::string(team.args, end - team.args) : std::string(team.args);
+            }
         }
         std::set<team_id> listed;
         for (const auto& item : fTaskbarWindows)
@@ -12116,7 +12138,8 @@ bool UpdateAppCpu() {
     bool moving = false;
     for (auto& level : fAppCpu) {
         const float step = (level.second.target - level.second.shown) * 0.25f;
-        if (std::fabs(step) > 0.002f) { level.second.shown += step; moving = true; }
+        // (a bar is about twenty pixels high at most: a change of a fiftieth of that is no pixel, and no new picture)
+        if (std::fabs(step) > 0.01f) { level.second.shown += step; moving = true; }
         else level.second.shown = level.second.target;
     }
     return moving;
@@ -19754,9 +19777,12 @@ int main(int argc, char* argv[]) {
         }
 
         if (currentTime - lastRosterScanTime >= 400 || lastRosterScanTime == 0) {
+            // (drawn again only when what it draws from has changed: the clock and the graphs have their own ticks)
+            const std::string before = desktopEngine.TaskbarSignature();
             desktopEngine.SyncDockWithRunningDeskbarApps();
             lastRosterScanTime = currentTime;
-            needsRender = true;
+            if (before != desktopEngine.TaskbarSignature() || before.empty())
+                needsRender = true;
         }
 
         if (desktopEngine.WallpaperFadeActive())
