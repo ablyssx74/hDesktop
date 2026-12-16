@@ -10164,9 +10164,13 @@ public:
 
 // Follows the wallpaper of the workspace shown: when another one is there, takes the selector's colour from it, and makes
 // the picture for the dock's panel (each while its setting is on).
+// (it talks to app_server, so it is stopped, and waited for, before hDesktop quits: after that, a call is a crash)
+static std::atomic<bool> gWallpaperColorStop(false);
+static thread_id gWallpaperColorWatcher = -1;
+
 static int32 WallpaperColorThread(void*) {
     BString seen;
-    for (;; snooze(500000)) {
+    for (; !gWallpaperColorStop; snooze(500000)) {
         const bool selector = gNavFollowWallpaper || gDrawerFollowWallpaper || TaskbarThemeHas(kThemeSelectorPlain);
         const bool panel = gDockFollowWallpaper || TaskbarThemeHas(kThemeBarPlain);
         if (!selector && !panel) {
@@ -18611,8 +18615,8 @@ int main(int argc, char* argv[]) {
     SettingsBackup::ApplyWaiting();
     LoadConfiguration();
     {
-        const thread_id watcher = spawn_thread(WallpaperColorThread, "wallpaper color", B_LOW_PRIORITY, nullptr);
-        if (watcher >= 0) resume_thread(watcher);
+        gWallpaperColorWatcher = spawn_thread(WallpaperColorThread, "wallpaper color", B_LOW_PRIORITY, nullptr);
+        if (gWallpaperColorWatcher >= 0) resume_thread(gWallpaperColorWatcher);
     }
     AvoidDeskbarEdge();
     WallpaperWatcher wallpaperWatcher;
@@ -19426,6 +19430,11 @@ int main(int argc, char* argv[]) {
 
     }
 
+    gWallpaperColorStop = true;
+    if (gWallpaperColorWatcher >= 0) {
+        status_t result;
+        wait_for_thread(gWallpaperColorWatcher, &result);
+    }
     HideTrayTip();
     if (IsShellTheme(gTheme)) QnxThemeStop();
     QnxPutDeskbarBack();                         // the Deskbar goes back where it was
