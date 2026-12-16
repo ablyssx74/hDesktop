@@ -67,6 +67,7 @@ extern char** environ;
 #include <MessageFilter.h>
 #include <Mime.h> // create_app_meta_mime() -- the tray helper
 #include <Messenger.h>
+#include <MessengerPrivate.h>
 #include <MenuField.h>
 #include <Node.h>
 #include <NodeInfo.h>
@@ -9627,6 +9628,11 @@ private:
         // DecoratedFrame()'s own comment for why that matters.
         float tabHeight;
         float borderSize;
+        // The window's own message port and handler token, from app_server: a message goes to the window itself, whatever
+        // team app_server lists it under (a program that puts its windows through a bridge has them in another team than
+        // the one the roster knows by name).
+        port_id clientPort;
+        int32 clientToken;
         BRect frame; // last-drawn box rect (cell-local), cached for hit-testing
     };
 
@@ -9658,7 +9664,7 @@ private:
     // grabbed and its own top-left -- keeps the window moving relative to
     // the cursor instead of snapping a corner under it on the first move.
     BPoint fDragGrabOffsetReal;
-    // Resolved once at MouseDown (see ResolveWindowByTitle's own comment)
+    // The window's own messenger, made once at MouseDown (see WindowMessenger)
     // and reused for every live move during the drag; -1 means resolution
     // failed, so the drag stays visual-only -- no live window movement, no
     // workspace reassignment on drop.
@@ -9787,6 +9793,8 @@ public:
                                 info->window_right, info->window_bottom);
                             box.tabHeight = info->tab_height;
                             box.borderSize = info->border_size;
+                            box.clientPort = info->client_port;
+                            box.clientToken = info->client_token;
                             fBoxes.push_back(box);
                         }
                     }
@@ -9950,10 +9958,11 @@ public:
                 fDragOriginalWorkspace = fBoxes[i].workspaceIndex;
 
                 // Resolved once up front rather than by title on every move
-                // -- see ResolveWindowByTitle's own comment. A failed
+                // -- see WindowMessenger's own comment. A failed
                 // resolve just means this drag stays visual-only: no live
                 // window movement, no workspace reassignment on drop.
-                fDragWindowIndex = ResolveWindowByTitle(fBoxes[i].teamId, fBoxes[i].title, fDragAppMessenger);
+                fDragAppMessenger = WindowMessenger(fBoxes[i]);
+                fDragWindowIndex = fDragAppMessenger.IsValid() ? 0 : -1;
 
                 // Offset, in real screen pixels, between where the box was
                 // actually grabbed and its own top-left -- keeps the window
@@ -10133,8 +10142,7 @@ public:
                 }
 
                 if (fDropTargetWorkspace != fDragOriginalWorkspace) {
-                    MoveWindowToWorkspace(fBoxes[fDragBoxIndex].teamId, fBoxes[fDragBoxIndex].title,
-                        fDropTargetWorkspace);
+                    MoveWindowToWorkspace(fDragAppMessenger, fDropTargetWorkspace);
                 }
             } else if (fDragWindowIndex >= 0) {
                 // Released outside every cell -- rather than leaving the
@@ -10252,70 +10260,37 @@ private:
         return BPoint(x, y);
     }
 
-    // Resolves a window's scripting index within its own team by matching
-    // Title -- the same lookup MoveWindowToWorkspace() used to do inline,
-    // pulled out here so a drag can resolve it once at MouseDown and reuse
-    // the same index for every live move, instead of re-matching titles on
-    // every single MouseMoved.
-    int32 ResolveWindowByTitle(team_id teamId, const BString& title, BMessenger& outMessenger) {
-        outMessenger = BMessenger(NULL, teamId);
-        if (!outMessenger.IsValid()) return -1;
-
-        BMessage countRequest(B_COUNT_PROPERTIES);
-        countRequest.AddSpecifier("Window");
-        BMessage countReply;
-        if (outMessenger.SendMessage(&countRequest, &countReply) != B_OK) return -1;
-
-        int32 totalWindows = 0;
-        if (countReply.FindInt32("result", &totalWindows) != B_OK) return -1;
-
-        for (int32 idx = 0; idx < totalWindows; ++idx) {
-            BMessage titleRequest(B_GET_PROPERTY);
-            titleRequest.AddSpecifier("Title");
-            titleRequest.AddSpecifier("Window", idx);
-
-            BMessage titleReply;
-            if (outMessenger.SendMessage(&titleRequest, &titleReply) != B_OK) continue;
-
-            const char* windowTitle = nullptr;
-            if (titleReply.FindString("result", &windowTitle) == B_OK && windowTitle != nullptr
-                    && title == windowTitle) {
-                return idx;
-            }
-        }
-        return -1;
+    // A messenger to the window itself (its looper's port and its handler token, as app_server has them), so that the window's
+    // own scripting answers ("Frame", "Workspaces"): no lookup in the program's list of windows, which a program that puts its
+    // windows through a bridge cannot give, and nothing asked of the program that waits for an answer: a program that does not
+    // answer must not hold the pointer, which a drag has grabbed, nor this window's thread.
+    BMessenger WindowMessenger(const WindowBox& box) {
+        BMessenger messenger;
+        if (box.clientPort < 0) return messenger;
+        BMessenger::Private(messenger).SetTo(box.teamId, box.clientPort, box.clientToken);
+        return messenger;
     }
 
-    // Repositions an already-resolved window in place via Haiku's public
-    // window scripting suite -- the same "Frame" property `hey` and other
-    // scripting clients use to move a window, set through the identical
-    // "Window"-by-index specifier chain this file already uses for
-    // "Workspaces" and "Title" below. Fire-and-forget (no reply requested),
-    // so a drag's per-move updates never block this view waiting on the
-    // target app's own message loop.
-    void SendWindowFrame(BMessenger& messenger, int32 windowIndex, BRect newFrame) {
+    // Sends a message that is not waited for, and not for long to deliver: a window whose port is full is left alone.
+    static void SendQuickly(BMessenger& messenger, BMessage* message) {
+        messenger.SendMessage(message, static_cast<BHandler*>(nullptr), 100000);
+    }
+
+    // Repositions the window in place via Haiku's public window scripting: the "Frame" property `hey` and other scripting
+    // clients use. Fire-and-forget, so a drag's per-move updates never block this view.
+    void SendWindowFrame(BMessenger& messenger, int32, BRect newFrame) {
         BMessage setFrameMsg(B_SET_PROPERTY);
         setFrameMsg.AddSpecifier("Frame");
-        setFrameMsg.AddSpecifier("Window", windowIndex);
         setFrameMsg.AddRect("data", newFrame);
-        messenger.SendMessage(&setFrameMsg);
+        SendQuickly(messenger, &setFrameMsg);
     }
 
-    // Moves a window to a different workspace via Haiku's public scripting
-    // suite (the same "Window"-by-index specifier this codebase already uses
-    // to close a specific Tracker window), rather than any private app_server
-    // protocol message -- safer, since a bad index here just fails the
-    // request instead of risking a malformed low-level message.
-    void MoveWindowToWorkspace(team_id teamId, const BString& title, int32 destWorkspace) {
-        BMessenger appMessenger;
-        int32 idx = ResolveWindowByTitle(teamId, title, appMessenger);
-        if (idx < 0) return;
-
+    // Moves the window to a different workspace via the window's "Workspaces" property.
+    void MoveWindowToWorkspace(BMessenger& messenger, int32 destWorkspace) {
         BMessage setWorkspaceMsg(B_SET_PROPERTY);
         setWorkspaceMsg.AddSpecifier("Workspaces");
-        setWorkspaceMsg.AddSpecifier("Window", idx);
         setWorkspaceMsg.AddInt32("data", 1 << destWorkspace);
-        appMessenger.SendMessage(&setWorkspaceMsg);
+        SendQuickly(messenger, &setWorkspaceMsg);
     }
 };
 
