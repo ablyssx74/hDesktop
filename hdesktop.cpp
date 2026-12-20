@@ -6454,7 +6454,14 @@ public:
 
     // The header's two buttons (their places are the same for drawing and for clicks)
     BRect ShutdownRect() const { return fSnake ? BRect(30.0f, 14.0f, 140.0f, 46.0f) : BRect(30.0f, 45.0f, 110.0f, 76.0f); }
+#ifdef HD_VITRUVIAN
+    // Power off, Log out, Restart system (as the Linux drawer's header has them)
+    BRect LogoutRect() const { return fSnake ? BRect(152.0f, 14.0f, 262.0f, 46.0f) : BRect(120.0f, 45.0f, 190.0f, 76.0f); }
+    BRect RebootRect() const { return fSnake ? BRect(274.0f, 14.0f, 414.0f, 46.0f) : BRect(200.0f, 45.0f, 295.0f, 76.0f); }
+#else
+    BRect LogoutRect() const { return BRect(); }      // (no such button here: an empty rectangle holds no point)
     BRect RebootRect() const { return fSnake ? BRect(152.0f, 14.0f, 292.0f, 46.0f) : BRect(120.0f, 45.0f, 215.0f, 76.0f); }
+#endif
 
     // A raised pill (or rounded square), lit from the top left, in `color`; made once for each size and colour.
     BBitmap* RaisedPill(int w, int h, int radius, rgb_color color) {
@@ -6586,10 +6593,11 @@ public:
         // the power buttons
         SetFont(be_bold_font);
         SetFontSize(12.0f);
-        const BRect shutdown = ShutdownRect(), reboot = RebootRect();
+        const BRect shutdown = ShutdownRect(), reboot = RebootRect(), logout = LogoutRect();
         fHitRects.clear();                      // (what the pointer can be over, as laid out now: see MouseMoved())
         fHitRects.push_back(shutdown);
         fHitRects.push_back(reboot);
+        if (logout.IsValid()) fHitRects.push_back(logout);
         // fHoverIdx is the button or cell that is painted lit in the window now. Only what this drawing reaches (the update
         // rectangle) changes it: the rest of the picture is the one already there, scrolled or not.
         auto noteLit = [&](int32 idx, const BRect& r, bool hovered) {
@@ -6599,8 +6607,13 @@ public:
         };
         noteLit(0, shutdown, shutdown.Contains(cursorPoint));
         noteLit(1, reboot, reboot.Contains(cursorPoint));
+        if (logout.IsValid()) noteLit(2, logout, logout.Contains(cursorPoint));
         DrawRaisedPill(shutdown, 16, shutdown.Contains(cursorPoint) ? lit : raised);
         DrawShadowed("Power off", shutdown, rgb_color{200, 28, 28, 255});
+        if (logout.IsValid()) {
+            DrawRaisedPill(logout, 16, logout.Contains(cursorPoint) ? lit : raised);
+            DrawShadowed("Log out", logout, rgb_color{40, 44, 70, 255});
+        }
         DrawRaisedPill(reboot, 16, reboot.Contains(cursorPoint) ? lit : raised);
         DrawShadowed("Restart system", reboot, rgb_color{28, 60, 200, 255});
 
@@ -6925,8 +6938,9 @@ public:
         DrawString(titleStr.String(), titlePos);
 
         // Power buttons stay safely on the far left side
-        BRect shutdownSysRect(30.0f, 45.0f, 110.0f, 76.0f); // Shifted over to start at X=30
-        BRect rebootSysRect(120.0f, 45.0f, 215.0f, 76.0f);
+        BRect shutdownSysRect = ShutdownRect(); // Shifted over to start at X=30
+        BRect logoutSysRect = LogoutRect();
+        BRect rebootSysRect = RebootRect();
 
         // Fetch active cursor coordinates for interface tracking
         BPoint cursorPoint;
@@ -6951,6 +6965,24 @@ public:
         BString shutText("Power off");
         float shutTextW = StringWidth(shutText.String());
         DrawString(shutText.String(), BPoint(shutdownSysRect.left + (shutdownSysRect.Width() - shutTextW) / 2.0f, 64.0f));
+
+        // --- DRAW LOG OUT BUTTON ---
+        if (logoutSysRect.IsValid()) {
+            if (logoutSysRect.Contains(cursorPoint)) {
+                SetHighColor(rgb_color{140, 150, 200, 45}); // Soft slate hover glow
+                FillRect(logoutSysRect);
+                SetHighColor(rgb_color{170, 180, 230, 255});
+            } else {
+                SetHighColor(rgb_color{35, 36, 42, 255});
+                FillRect(logoutSysRect);
+                SetHighColor(rgb_color{140, 150, 190, 255});
+            }
+            StrokeRect(logoutSysRect);
+
+            BString logoutText("Log out");
+            float logoutTextW = StringWidth(logoutText.String());
+            DrawString(logoutText.String(), BPoint(logoutSysRect.left + (logoutSysRect.Width() - logoutTextW) / 2.0f, 64.0f));
+        }
 
         // --- DRAW REBOOT BUTTON ---
         if (rebootSysRect.Contains(cursorPoint)) {
@@ -7189,6 +7221,7 @@ public:
         BRect exitIconRect(canvasWidth - 103.0f, 45.0f, canvasWidth - 72.0f, 76.0f);
 
         BRect shutdownSysRect = ShutdownRect();
+        BRect logoutSysRect = LogoutRect();
         BRect rebootSysRect = RebootRect();
 
 
@@ -7202,6 +7235,19 @@ public:
             std::system("shutdown &");
 #endif
 
+            if (Window()) {
+                Window()->Quit();
+            }
+
+            return;
+        }
+
+        // --- INTERCEPT LOG OUT ---
+        if (logoutSysRect.IsValid() && logoutSysRect.Contains(point)) {
+#ifdef HD_VITRUVIAN
+            BRoster roster;
+            BRoster::Private(roster).LogOut(false);
+#endif
             if (Window()) {
                 Window()->Quit();
             }

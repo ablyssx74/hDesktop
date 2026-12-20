@@ -151,12 +151,68 @@ static std::string StableAppPath(const std::string& path) {
     return path;
 }
 
+// The first lines of a start script (a file that begins with #!), or nothing.
+static std::string ScriptText(const BEntry& file) {
+    char start[8192];
+    BFile script(&file, B_READ_ONLY);
+    const ssize_t got = script.InitCheck() == B_OK ? script.Read(start, sizeof(start) - 1) : 0;
+    return got > 2 && start[0] == '#' && start[1] == '!' ? std::string(start, got) : std::string();
+}
+
+// True when the script names the program called base ("/Firefox" in "$dir/Firefox", not "/Firefox2" or "/Firefox.new").
+static bool ScriptNamesProgram(const std::string& text, const std::string& base) {
+    if (text.empty() || base.size() < 3) return false;
+    for (size_t at = 0; (at = text.find("/" + base, at)) != std::string::npos; at += base.size()) {
+        const size_t after = at + 1 + base.size();
+        const char next = after < text.size() ? text[after] : ' ';
+        if (!(isalnum((unsigned char)next) || next == '_' || next == '-' || next == '.')) return true;
+    }
+    return false;
+}
+
+// Programs like Firefox's are started by a script that copies the Haiway server to ~/config/cache/vos-wine/<Name> and runs
+// that: the dock and the system know the copy, not the script. The programs there that the script names.
+static std::vector<std::string> ProgramsNamedBy(const std::string& text) {
+    std::vector<std::string> found;
+    BPath cache;
+    if (text.empty() || find_directory(B_USER_CACHE_DIRECTORY, &cache) != B_OK || cache.Append("vos-wine") != B_OK) return found;
+    BDirectory directory(cache.Path());
+    BEntry entry;
+    while (directory.InitCheck() == B_OK && directory.GetNextEntry(&entry) == B_OK) {
+        char name[B_FILE_NAME_LENGTH];
+        BPath at;
+        if (entry.IsFile() && entry.GetName(name) == B_OK && entry.GetPath(&at) == B_OK && ScriptNamesProgram(text, name))
+            found.push_back(at.Path());
+    }
+    return found;
+}
+
+// The start script in ~/config/non-packaged/bin that starts the program at the path, when that is a copy of the Haiway server
+// the script made (see above) and the dock has no arguments for it: starting the copy by itself opens no window to speak of.
+static std::string LauncherScriptOf(const std::string& program) {
+    const size_t slash = program.rfind('/');
+    if (slash == std::string::npos || slash == 0) return std::string();
+    const size_t parent = program.rfind('/', slash - 1);
+    if (program.substr(parent == std::string::npos ? 0 : parent + 1, slash - (parent == std::string::npos ? 0 : parent + 1)) != "vos-wine")
+        return std::string();
+    BPath bin;
+    if (find_directory(B_USER_NONPACKAGED_DIRECTORY, &bin) != B_OK || bin.Append("bin") != B_OK) return std::string();
+    BDirectory directory(bin.Path());
+    BEntry entry;
+    while (directory.InitCheck() == B_OK && directory.GetNextEntry(&entry) == B_OK) {
+        BPath at;
+        if (entry.IsFile() && ScriptNamesProgram(ScriptText(entry), program.substr(slash + 1)) && entry.GetPath(&at) == B_OK)
+            return at.Path();
+    }
+    return std::string();
+}
+
 // The key a program's chosen icon (see gAppIcons) is kept under, found from the program's file: its signature, then its
 // path, then those of the other programs in its folder when it stands for a folder of its own (Firefox's launcher is not the
-// program the dock knows). Empty: the user has chosen none for it.
+// program the dock knows). A start script also stands for the program it starts. Empty: the user has chosen none for it.
 static std::string ChosenIconKeyOfProgram(const BEntry& file, const BEntry* folder) {
     std::vector<std::string> keys;
-    auto addKeys = [&keys](const BEntry& one) {
+    auto addOwnKeys = [&keys](const BEntry& one) {
         entry_ref ref;
         if (one.GetRef(&ref) != B_OK) return;
         BEntry real(&ref, true);
@@ -166,6 +222,29 @@ static std::string ChosenIconKeyOfProgram(const BEntry& file, const BEntry* fold
             keys.push_back(std::string("sig:") + signature);
         BPath path;
         if (real.GetPath(&path) == B_OK) keys.push_back("path:" + StableAppPath(path.Path()));
+    };
+    auto addKeys = [&keys, &addOwnKeys](const BEntry& one) {
+        addOwnKeys(one);
+        entry_ref ref;
+        if (one.GetRef(&ref) != B_OK) return;
+        BEntry real(&ref, true);
+        const std::string text = ScriptText(real);
+        // the program the script starts: its own keys, whether or not the dock holds it just now
+        const std::vector<std::string> started = ProgramsNamedBy(text);
+        for (size_t i = 0; i < started.size(); ++i) addOwnKeys(BEntry(started[i].c_str()));
+        // and a docked app (the dock's key for it) launched from this file or named in it
+        BPath path;
+        if (text.empty() && real.GetPath(&path) != B_OK) return;
+        const std::string stable = real.GetPath(&path) == B_OK ? StableAppPath(path.Path()) : std::string();
+        BAutolock lock(gDockedLock);
+        for (size_t i = 0; i < gDockedApps.size(); ++i) {
+            const DockedApp& docked = gDockedApps[i];
+            if (docked.wine || docked.path.empty()) continue;
+            const size_t slash = docked.path.rfind('/');
+            if (docked.path == stable
+                    || ScriptNamesProgram(text, slash == std::string::npos ? docked.path : docked.path.substr(slash + 1)))
+                keys.push_back(docked.Key());
+        }
     };
     addKeys(file);
     if (folder != nullptr) {
@@ -374,11 +453,16 @@ static void LaunchDockedApp(const DockedApp& app) {
     } else {
         std::vector<const char*> argv;
         for (size_t i = 0; i < app.args.size(); ++i) argv.push_back(app.args[i].c_str());
-        const std::string path = PreferredProgram(app.path);
+        std::string path = PreferredProgram(app.path);
         // (a running Summit is only brought forward: its stand-in would start another)
         if (path != app.path && argv.empty()) {
             const team_id running = be_roster->TeamFor(kSummitSignature);
             if (running >= 0 && be_roster->ActivateApp(running) == B_OK) return;
+        }
+        // a Haiway server copy docked without arguments: the script that made it is what starts the program
+        if (path == app.path && argv.empty()) {
+            const std::string script = LauncherScriptOf(app.path);
+            if (!script.empty()) path = script;
         }
         entry_ref ref;
         BEntry entry(path.c_str(), true);
