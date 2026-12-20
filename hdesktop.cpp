@@ -2911,11 +2911,22 @@ static std::string CustomIconPath(int which) {
 
 // Whether the Trash of any disk holds something.
 static bool TrashHasItems() {
+    // The user's own Trash first: on Vitruvian it is a folder of the user's settings (~/config/data/Trash/files), which
+    // asking for the Trash of a disk does not find
+    {
+        BPath own;
+        BEntry entry;
+        if (find_directory(B_TRASH_DIRECTORY, &own) == B_OK) {
+            BDirectory trash(own.Path());
+            if (trash.InitCheck() == B_OK && trash.GetNextEntry(&entry) == B_OK) return true;
+        }
+    }
     BVolumeRoster roster;
     BVolume volume;
     while (roster.GetNextVolume(&volume) == B_OK) {
         BPath path;
-        if (!volume.IsPersistent() || volume.IsReadOnly()
+        // (not IsPersistent(): the overlay the system's files are on says it is not, and Tracker's own check leaves it out)
+        if (volume.IsReadOnly() || volume.Capacity() == 0
             || find_directory(B_TRASH_DIRECTORY, &path, false, &volume) != B_OK) continue;
         BDirectory trash(path.Path());
         BEntry entry;
@@ -17718,10 +17729,33 @@ private:
         return texture;
     }
 
-    // The Trash's picture as it is now, empty or not: the one chosen for that, else the system's (Tracker changes it).
+    // The Trash's picture as it is now, empty or not: the one chosen for that, else the one SnakeTracker draws on the Desktop
+    // (its theme's, see icon_theme.h), else Tracker's own picture of it. The dock always has one: it does not depend on
+    // the Trash being on the Desktop ("Hide Trash Icon").
     HaikuTexture LoadTrashTexture() {
-        HaikuTexture custom = LoadChosenIconTexture(TrashHasItems() ? kDockIconTrashFull : kDockIconTrashEmpty, 128);
+        const bool full = TrashHasItems();
+        HaikuTexture custom = LoadChosenIconTexture(full ? kDockIconTrashFull : kDockIconTrashEmpty, 128);
         if (custom.id != 0) return custom;
+
+        BBitmap* bitmap = new BBitmap(BRect(0, 0, 127, 127), B_RGBA32);
+        BPath kept;
+        std::vector<char> picture;
+        if (bitmap->InitCheck() == B_OK
+            && IconThemes::SettingsFile(full ? "Tracker/SnakeIcons/trash-full" : "Tracker/SnakeIcons/trash-empty", &kept)
+            && IconThemes::ReadAll(kept.Path(), picture) && !picture.empty()
+            && IconThemes::DrawPicture(&picture[0], picture.size(), bitmap)) {
+            HaikuTexture texture = TextureFromBitmap(bitmap, 128);
+            delete bitmap;
+            if (texture.id != 0) return texture;
+        } else
+            delete bitmap;
+
+        // (Tracker's resources hold both pictures; the Trash folder's own icon is the same for either, and hDesktop is
+        // not Tracker, which is the program that tells the full from the empty one)
+        bitmap = DockIconBitmap(full ? kDockIconTrashFull : kDockIconTrashEmpty, 128);
+        HaikuTexture texture = TextureFromBitmap(bitmap, 128);
+        delete bitmap;
+        if (texture.id != 0) return texture;
         return LoadIconFromNode(HdPath("/boot/trash"), 128);
     }
 
@@ -17730,7 +17764,18 @@ private:
         const int which = TrashHasItems() ? kDockIconTrashFull : kDockIconTrashEmpty;
         BEntry entry(CustomIconPath(which).c_str());
         time_t changed = 0;
-        if (!entry.Exists() || entry.GetModificationTime(&changed) != B_OK) return std::string();
+        if (!entry.Exists() || entry.GetModificationTime(&changed) != B_OK)
+        {
+            // (the system's picture, or the one SnakeTracker draws on the Desktop: that file's change counts)
+            BPath kept;
+            if (IconThemes::SettingsFile(which == kDockIconTrashFull ? "Tracker/SnakeIcons/trash-full"
+                    : "Tracker/SnakeIcons/trash-empty", &kept)) {
+                BEntry snake(kept.Path());
+                if (!snake.Exists() || snake.GetModificationTime(&changed) != B_OK) changed = 0;
+            }
+            return std::string(which == kDockIconTrashFull ? "stock-full:" : "stock-empty:")
+                + std::to_string(static_cast<long long>(changed));
+        }
         return std::to_string(which) + ":" + std::to_string(static_cast<long long>(changed));
     }
 
