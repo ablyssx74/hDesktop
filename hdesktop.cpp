@@ -18695,6 +18695,15 @@ void LoadConfiguration() {
     if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) == B_OK) {
         path.Append("hdesktop_settings");
         BFile file(path.Path(), B_READ_ONLY);
+#ifdef HD_VITRUVIAN
+        // The first start, with no settings yet: the stateless installer's first-boot service marks the system when hDesktop was
+        // among the apps chosen in the installer. The dock does what the Deskbar does, so the Deskbar starts out hidden (the
+        // checkbox in Config > Themes turns it back on, and the choice is then kept in the settings as any other).
+        if (file.InitCheck() != B_OK && access("/etc/vos/hdesktop-hide-deskbar", F_OK) == 0) {
+            gHideDeskbar[kThemeDefault] = true;
+            std::cout << "[i] hDesktop: first start after the installer: the Deskbar starts hidden" << std::endl;
+        }
+#endif
         if (file.InitCheck() == B_OK) {
             BMessage settingsMsg;
             if (settingsMsg.Unflatten(&file) == B_OK) {
