@@ -261,12 +261,57 @@ int32 gDockLocation = kDockLocationBottom;
 // If the user's Deskbar sits along the same edge of the screen as the dock (at the top, in either corner of it, or all along it;
 // the same at the bottom), the dock goes to the other edge, so the two do not overlap. Done when hdesktop starts, from where the
 // Deskbar is then; a Deskbar on the left or right edge leaves the dock where it was set.
+// The Deskbar can be slow to answer for a minute or two after it starts (a fresh desktop where it waited on Tracker), and
+// BDeskbar waits for an answer without limit: that would freeze the dock's main loop. These ask with a time limit, and
+// after a miss leave the Deskbar alone for a few seconds, so hdesktop shows at once and fills the tray in when the Deskbar answers.
+static bigtime_t gDeskbarSlowUntil = 0;
+static const bigtime_t kDeskbarReplyLimit = 700000;
+static const bigtime_t kDeskbarRetryAfter = 4000000;
+
+static status_t TimedDeskbarRequest(BMessage* request, BMessage* reply) {
+    if (system_time() < gDeskbarSlowUntil) return B_TIMED_OUT;
+    BMessenger deskbar("application/x-vnd.Be-TSKB");
+    if (!deskbar.IsValid()) return B_BAD_VALUE;
+    const status_t result = deskbar.SendMessage(request, reply, kDeskbarReplyLimit, kDeskbarReplyLimit);
+    if (result == B_TIMED_OUT) gDeskbarSlowUntil = system_time() + kDeskbarRetryAfter;
+    return result;
+}
+
+// BDeskbar::GetItemInfo(id, &name), with the time limit (the name is malloc'ed, as there)
+static status_t TimedItemInfo(int32 id, const char** name) {
+    BMessage request('info');
+    request.AddInt32("id", id);
+    BMessage reply;
+    status_t result = TimedDeskbarRequest(&request, &reply);
+    if (result != B_OK) return result;
+    const char* found = nullptr;
+    result = reply.FindString("name", &found);
+    if (result != B_OK) return result;
+    *name = strdup(found);
+    return *name != nullptr ? B_OK : B_NO_MEMORY;
+}
+
+// BDeskbar::Location(&expanded), with the time limit (the Deskbar's usual place when it does not answer)
+static deskbar_location TimedDeskbarLocation(bool* expanded) {
+    BMessage request('gloc');
+    BMessage reply;
+    deskbar_location location = B_DESKBAR_RIGHT_TOP;
+    if (expanded != nullptr) *expanded = true;
+    if (TimedDeskbarRequest(&request, &reply) == B_OK) {
+        int32 value;
+        if (reply.FindInt32("location", &value) == B_OK) location = static_cast<deskbar_location>(value);
+        if (expanded != nullptr && reply.FindBool("expanded", expanded) != B_OK) *expanded = true;
+    }
+    return location;
+}
+
 static void AvoidDeskbarEdge() {
     BDeskbar deskbar;
     for (int i = 0; i < 25 && !deskbar.IsRunning(); ++i) snooze(200000);   // (the Deskbar may still be starting)
     if (!deskbar.IsRunning()) return;
     bool expanded = false;
-    const deskbar_location location = deskbar.Location(&expanded);
+    const deskbar_location location = TimedDeskbarLocation(&expanded);
+    if (system_time() < gDeskbarSlowUntil) return;   // (no answer: the dock stays where it was set)
     const bool atTop = location == B_DESKBAR_TOP || location == B_DESKBAR_LEFT_TOP || location == B_DESKBAR_RIGHT_TOP;
     const bool atBottom = location == B_DESKBAR_BOTTOM || location == B_DESKBAR_LEFT_BOTTOM || location == B_DESKBAR_RIGHT_BOTTOM;
     std::cout << "[i] hDesktop: the Deskbar is at the " << (atTop ? "top" : atBottom ? "bottom" : "side") << " (location "
@@ -2518,7 +2563,10 @@ static bool DeskbarHasEyes() {
     BDeskbar deskbar;
     for (int32 id = 0; id < 150; ++id) {
         const char* name = nullptr;
-        if (deskbar.GetItemInfo(id, &name) != B_OK || name == nullptr) continue;
+        if (TimedItemInfo(id, &name) != B_OK || name == nullptr) {
+            if (system_time() < gDeskbarSlowUntil) break;
+            continue;
+        }
         const bool eyes = IsEyesItem(name);
         free(const_cast<char*>(name));
         if (eyes) return true;
@@ -2575,7 +2623,8 @@ void SyncDynamicSystrayTextures() {
     bool volumeThere = false;
     for (int32 idProber = 0; idProber < 150; ++idProber) {
         const char* foundName = nullptr;
-        if (deskbarControl.GetItemInfo(idProber, &foundName) == B_OK) {
+        if (system_time() < gDeskbarSlowUntil) break;
+        if (TimedItemInfo(idProber, &foundName) == B_OK) {
             if (foundName != nullptr && strlen(foundName) > 0) {
                 std::string itemNameStr(foundName);
 
@@ -2591,6 +2640,7 @@ void SyncDynamicSystrayTextures() {
             }
         }
     }
+    if (system_time() < gDeskbarSlowUntil) return;   // (the Deskbar did not answer: keep the tray as it is until it does)
     if (fShowEyeballs && gEyeballsPlace == kEyeballsInTray) {
         // (while the question is open the Deskbar's eyes stay, and ours wait)
         bool otherEyes = false;
