@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <dlfcn.h>
 #include <math.h>
+#include <syslog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -594,6 +595,15 @@ KeepKind(const char* kind)
 }
 
 
+// the user's own icons were kept whole (SaveMine finishes by noting that)
+static inline bool
+MineKept()
+{
+	BString mine;
+	return MineFolder(&mine) && BEntry(Join(mine.String(), "complete").String()).Exists();
+}
+
+
 static inline status_t
 RestoreMine()
 {
@@ -1008,20 +1018,30 @@ Apply(const char* name, int* _failed = NULL)
 
 	// from the user's own icons, they are kept first; from a theme, they are put back first
 	status_t result;
+	bool lost = false;
 	if (Current().Length() == 0) {
 		if (name[0] == '\0')
 			return B_OK;
 		result = SaveMine();
-	} else
+	} else if (MineKept())
 		result = RestoreMine();
+	else {
+		// A theme is noted as applied, but the user's own icons were never kept (the settings came from another
+		// system without that folder, or it was removed): there is nothing to put back, and nothing is lost by going on.
+		// "My icons" then means the system's icons.
+		syslog(LOG_WARNING, "IconThemes: theme '%s' is noted, but no copy of the user's icons exists; going on without one\n",
+			Current().String());
+		lost = true;
+		result = B_OK;
+	}
 	if (result != B_OK)
 		return result;
 
 	// noted before anything is changed, so that an interrupted change can still be undone
 	result = SetCurrent(name);
-	if (result == B_OK && name[0] != '\0') {
+	if (result == B_OK && (name[0] != '\0' || lost)) {
 		// (a stock apply works on the kinds as they were under "My icons", which are put back above)
-		const int failed = stock ? WriteStock() : Write(theme);
+		const int failed = (stock || name[0] == '\0') ? WriteStock() : Write(theme);
 		if (_failed != NULL)
 			*_failed = failed;
 	}
