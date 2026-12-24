@@ -1245,6 +1245,8 @@ public:
             }
             Icon(v, entry.icon, BPoint(8, y + 2));
             if (entry.command == 'qxrb' || entry.command == 'qxsd') PowerIcon(v, BPoint(16, y + 10), entry.command == 'qxrb');
+            if (entry.command == 'qxlk' || entry.command == 'qxlo' || entry.command == 'qxsp')
+                SessionSign(v, BPoint(16, y + 10), entry.command, 5.5f, rgb_color{ 60, 70, 90, 255 });
             Text(v, entry.label.c_str(), 30, y + 14, b.right - 46, kText, lit ? kSelect : kPanel);
             if (!entry.folder.empty()) {
                 v->SetHighColor(kText);
@@ -1754,6 +1756,14 @@ public:
             OpenSettingsWindow();
         } else if (message->what == 'qxrb' || message->what == 'qxsd') {
             AskToShutDown(message->what == 'qxrb');
+#ifdef HD_VITRUVIAN
+        } else if (message->what == 'qxlk') {
+            HdLockScreen();
+        } else if (message->what == 'qxlo') {
+            HdLogOut();
+        } else if (message->what == 'qxsp') {
+            HdSuspend();
+#endif
         } else if (message->what == B_MOUSE_WHEEL_CHANGED) {
             float turn = 0;
             BPoint where;
@@ -2031,6 +2041,17 @@ protected:
         settings.icon = LaunchIcon();
         entries.push_back(settings);
         entries.push_back(line);
+#ifdef HD_VITRUVIAN
+        const struct { const char* label; uint32 command; } session[] = { { "Lock screen", 'qxlk' }, { "Log out", 'qxlo' },
+            { "Suspend", 'qxsp' } };
+        for (const auto& one : session) {
+            if (one.command == 'qxsp' && !HdCanSuspend()) continue;
+            MenuEntry entry;
+            entry.label = one.label;
+            entry.command = one.command;
+            entries.push_back(entry);
+        }
+#endif
         MenuEntry reboot;
         reboot.label = "Reboot";
         reboot.command = 'qxrb';

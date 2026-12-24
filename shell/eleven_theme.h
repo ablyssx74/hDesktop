@@ -482,6 +482,9 @@ public:
         } else if (command == 'qxsd') {
             v->StrokeArc(middle, 7.0f, 7.0f, 125.0f, 290.0f);
             v->StrokeLine(middle + BPoint(0, -9), middle + BPoint(0, -1));
+        } else if (command == 'qxlk' || command == 'qxlo' || command == 'qxsp') {
+            SessionSign(v, middle, command, 8.0f, colour);
+            return;
         } else {          // settings: a gear
             v->StrokeEllipse(middle, 5.5f, 5.5f);
             v->StrokeEllipse(middle, 2.0f, 2.0f);
@@ -641,11 +644,19 @@ public:
         who.icon = Kept(HdPath("/boot/system/apps/AboutSystem"));
         who.area.Set(36, top, 250, top + 38);
         fShown.push_back(who);
-        const uint32 buttons[] = { 'qxcf', 'qxrb', 'qxsd' };
-        for (int i = 0; i < 3; ++i) {
+        std::vector<uint32> buttons = { 'qxcf' };
+#ifdef HD_VITRUVIAN
+        buttons.push_back('qxlk');
+        buttons.push_back('qxlo');
+        if (HdCanSuspend()) buttons.push_back('qxsp');
+#endif
+        buttons.push_back('qxrb');
+        buttons.push_back('qxsd');
+        const int count = buttons.size();
+        for (int i = 0; i < count; ++i) {
             ElevenItem button;
             button.command = buttons[i];
-            const float x = b.right - 36 - (3 - i) * 44.0f;
+            const float x = b.right - 36 - (count - i) * 44.0f;
             button.area.Set(x, top, x + 38, top + 38);
             fShown.push_back(button);
         }

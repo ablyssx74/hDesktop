@@ -203,7 +203,12 @@ static void XpEmblem(BView* v, BPoint at, float size) {
 // -------------------------------------------------------------------------
 // The Start menu
 // -------------------------------------------------------------------------
-static const float kXpMenuWidth = 400.0f, kXpHeader = 58.0f, kXpFoot = 40.0f, kXpLeft = 210.0f;
+#ifdef HD_VITRUVIAN
+static const float kXpFoot = 72.0f;       // two rows of buttons
+#else
+static const float kXpFoot = 40.0f;
+#endif
+static const float kXpMenuWidth = 400.0f, kXpHeader = 58.0f, kXpLeft = 210.0f;
 static const float kXpBigRow = 40.0f, kXpSmallRow = 28.0f;
 static BMessenger gXpStart;
 static bigtime_t gXpStartClosed = 0;
@@ -276,12 +281,20 @@ public:
                 v->FillRect(item.area);
             }
             if (foot) {
-                // Restart: a green square, Turn Off: a red one, with their signs in white
+                // Restart: a green square, Turn Off: a red one, Lock and Log Off: orange, Suspend: blue; signs in white
                 const bool restart = item.command == 'qxrb';
+                const bool session = item.command == 'qxlk' || item.command == 'qxlo' || item.command == 'qxsp';
                 const BRect square(item.area.left + 6, item.area.top + 5, item.area.left + 27, item.area.top + 26);
-                XpFill(v, square, restart ? rgb_color{ 110, 190, 80, 255 } : rgb_color{ 238, 110, 80, 255 },
-                    restart ? rgb_color{ 46, 124, 34, 255 } : rgb_color{ 180, 44, 24, 255 }, 4);
-                PowerSign(v, BPoint(square.left + 10.5f, square.top + 10.5f), restart);
+                const bool blue = item.command == 'qxsp';
+                XpFill(v, square, blue ? rgb_color{ 110, 160, 230, 255 } : session ? rgb_color{ 245, 180, 70, 255 }
+                        : restart ? rgb_color{ 110, 190, 80, 255 } : rgb_color{ 238, 110, 80, 255 },
+                    blue ? rgb_color{ 40, 90, 170, 255 } : session ? rgb_color{ 196, 120, 20, 255 }
+                        : restart ? rgb_color{ 46, 124, 34, 255 } : rgb_color{ 180, 44, 24, 255 }, 4);
+                if (session)
+                    SessionSign(v, BPoint(square.left + 10.5f, square.top + 10.5f), item.command, 6.0f,
+                        rgb_color{ 255, 255, 255, 255 });
+                else
+                    PowerSign(v, BPoint(square.left + 10.5f, square.top + 10.5f), restart);
                 XpText(v, item.label.c_str(), square.right + 7, item.area.top + 20, item.area.Width() - 38, c.text, 12.0f);
             } else if (big) {
                 Icon(v, item.icon, BPoint(item.area.left + 6, item.area.top + 4), 32.0f);
@@ -590,14 +603,28 @@ private:
         right("Search", HdPath("/boot/system/apps/TextSearch"), "", false);
         right("Run" B_UTF8_ELLIPSIS, HdPath("/boot/system/apps/Terminal"), "", false);
 
-        // the foot: Restart and Turn Off
+        // the foot: Lock, Log Off and Suspend above Restart and Turn Off
+        float row = bottom + 5;
+#ifdef HD_VITRUVIAN
+        const struct { const char* label; uint32 command; float left; } session[] = { { "Lock", 'qxlk', 290 },
+            { "Log Off", 'qxlo', 196 }, { "Suspend", 'qxsp', 102 } };
+        for (const auto& one : session) {
+            if (one.command == 'qxsp' && !HdCanSuspend()) continue;
+            XpItem item;
+            item.label = one.label;
+            item.command = one.command;
+            item.area.Set(Bounds().right - one.left, row, Bounds().right - one.left + 88, row + 31);
+            fItems.push_back(item);
+        }
+        row += 32;
+#endif
         XpItem restart, off;
         restart.label = "Restart";
         restart.command = 'qxrb';
-        restart.area.Set(Bounds().right - 196, bottom + 5, Bounds().right - 108, bottom + 36);
+        restart.area.Set(Bounds().right - 196, row, Bounds().right - 108, row + 31);
         off.label = "Turn Off";
         off.command = 'qxsd';
-        off.area.Set(Bounds().right - 102, bottom + 5, Bounds().right - 8, bottom + 36);
+        off.area.Set(Bounds().right - 102, row, Bounds().right - 8, row + 31);
         fItems.push_back(restart);
         fItems.push_back(off);
     }

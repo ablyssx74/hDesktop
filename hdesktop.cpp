@@ -84,6 +84,10 @@ extern char** environ;
 #include <Roster.h>
 #ifdef HD_VITRUVIAN
 #include <RosterPrivate.h>
+#ifdef HD_VITRUVIAN
+#include <LaunchDaemonDefs.h>
+#include <kernel/util/KMessage.h>
+#endif
 #endif
 #include <Screen.h>
 #include <ScrollView.h>
@@ -114,6 +118,40 @@ static bool gCompositor = false;
 static void HdShutDown(bool restart, bool askFirst = false) {
     BRoster roster;
     BRoster::Private(roster).ShutDown(restart, askFirst, false);
+}
+
+// Lock screen, Log out and Suspend, each as the Deskbar does it. Suspend is offered only where logind can do it.
+static void HdLogOut() {
+    BRoster roster;
+    BRoster::Private(roster).LogOut(false);
+}
+
+static bool HdCanSuspend() {
+    BRoster roster;
+    bool can = false;
+    BRoster::Private(roster).CanSuspend(&can);
+    return can;
+}
+
+static void HdSuspend() {
+    BRoster roster;
+    BRoster::Private(roster).Suspend();
+}
+
+static void HdLockScreen() {
+    // janus checks for a password, locks app_server and starts the unlock program
+    const port_id janus = find_port("system:launch_daemon");
+    const char* problem = "V\\OS screen locking is unavailable (janus is not running).";
+    if (janus >= 0) {
+        BPrivate::KMessage request(BPrivate::B_JANUS_LOCK_SESSION);
+        BPrivate::KMessage reply;
+        const status_t error = request.SendTo(janus, -1, &reply, 2000000LL, 2000000LL, getpid());
+        if (error == B_OK && reply.What() == (uint32)B_OK) return;
+        problem = reply.What() == (uint32)B_NOT_ALLOWED
+            ? "The screen can only be locked by an account with a password. This account has none, or this is the live session."
+            : "Could not lock the screen.";
+    }
+    (new BAlert("Lock screen", problem, "OK"))->Go(nullptr);
 }
 
 // The volume is PipeWire's, through wpctl (there is no Media Kit): a thread of its own runs it, so that the dock never waits
@@ -6500,6 +6538,9 @@ public:
     std::map<uint64_t, BBitmap*> fPillCache;
     std::vector<BRect> fHitRects;    // the buttons and cells as the last drawing placed them (see MouseMoved())
     int32 fHoverIdx = -1;            // the one of them that drawing showed lit
+#ifdef HD_VITRUVIAN
+    const bool fCanSuspend = HdCanSuspend();
+#endif
 
     DrawerView(BRect frame) : BView(frame, "DrawerView", B_FOLLOW_ALL, B_WILL_DRAW), fSnake(NavUI::SnakeLookPreference()) {
         if (fSnake && DrawerIsTranslucent()) {
@@ -6522,6 +6563,17 @@ public:
 #else
     BRect LogoutRect() const { return BRect(); }      // (no such button here: an empty rectangle holds no point)
     BRect RebootRect() const { return fSnake ? BRect(152.0f, 14.0f, 292.0f, 46.0f) : BRect(120.0f, 45.0f, 215.0f, 76.0f); }
+#endif
+
+#ifdef HD_VITRUVIAN
+    // Suspend and Lock screen, at the right end of the header
+    BRect LockRect(float width) const { return fSnake ? BRect(width - 160.0f, 14.0f, width - 30.0f, 46.0f)
+        : BRect(width - 130.0f, 45.0f, width - 30.0f, 76.0f); }
+    BRect SuspendRect(float width) const { return !fCanSuspend ? BRect()
+        : LockRect(width).OffsetByCopy(-(LockRect(width).Width() + 12.0f), 0.0f); }
+#else
+    BRect LockRect(float) const { return BRect(); }
+    BRect SuspendRect(float) const { return BRect(); }
 #endif
 
     // A raised pill (or rounded square), lit from the top left, in `color`; made once for each size and colour.
@@ -6677,6 +6729,15 @@ public:
         }
         DrawRaisedPill(reboot, 16, reboot.Contains(cursorPoint) ? lit : raised);
         DrawShadowed("Restart system", reboot, rgb_color{28, 60, 200, 255});
+        const struct { BRect area; const char* label; } extra[] = { { SuspendRect(canvasWidth), "Suspend" },
+            { LockRect(canvasWidth), "Lock screen" } };
+        for (const auto& one : extra) {
+            if (!one.area.IsValid()) continue;
+            fHitRects.push_back(one.area);
+            noteLit(static_cast<int32>(fHitRects.size()) - 1, one.area, one.area.Contains(cursorPoint));
+            DrawRaisedPill(one.area, 16, one.area.Contains(cursorPoint) ? lit : raised);
+            DrawShadowed(one.label, one.area, rgb_color{40, 44, 70, 255});
+        }
 
         DrawGroove(20.0f, canvasWidth - 20.0f, 90.0f);
 
@@ -7061,6 +7122,24 @@ public:
         float rebootTextW = StringWidth(rebootText.String());
         DrawString(rebootText.String(), BPoint(rebootSysRect.left + (rebootSysRect.Width() - rebootTextW) / 2.0f, 64.0f));
 
+        // --- DRAW SUSPEND AND LOCK SCREEN BUTTONS ---
+        const struct { BRect area; const char* label; } extra[] = { { SuspendRect(canvasWidth), "Suspend" },
+            { LockRect(canvasWidth), "Lock screen" } };
+        for (const auto& one : extra) {
+            if (!one.area.IsValid()) continue;
+            if (one.area.Contains(cursorPoint)) {
+                SetHighColor(rgb_color{140, 150, 200, 45});
+                FillRect(one.area);
+                SetHighColor(rgb_color{170, 180, 230, 255});
+            } else {
+                SetHighColor(rgb_color{35, 36, 42, 255});
+                FillRect(one.area);
+                SetHighColor(rgb_color{140, 150, 190, 255});
+            }
+            StrokeRect(one.area);
+            DrawString(one.label, BPoint(one.area.left + (one.area.Width() - StringWidth(one.label)) / 2.0f, 64.0f));
+        }
+
         // 5. Draw Separator Line Accent
         SetHighColor(rgb_color{50, 52, 60, 255}); // Sleek dark baseline border
         StrokeLine(BPoint(20.0f, 90.0f), BPoint(canvasWidth - 20.0f, 90.0f));
@@ -7315,6 +7394,18 @@ public:
 
             return;
         }
+
+#ifdef HD_VITRUVIAN
+        // --- INTERCEPT SUSPEND AND LOCK SCREEN ---
+        const BRect suspendRect = SuspendRect(canvasWidth), lockRect = LockRect(canvasWidth);
+        const bool suspendHit = suspendRect.IsValid() && suspendRect.Contains(point);
+        if (suspendHit || lockRect.Contains(point)) {
+            if (suspendHit) HdSuspend();
+            else HdLockScreen();
+            if (Window()) Window()->Quit();
+            return;
+        }
+#endif
 
         // --- INTERCEPT REBOOT SYSTEM TRACKER ---
         if (rebootSysRect.Contains(point)) {
@@ -11303,6 +11394,29 @@ static void OpenSettingsWindow() {
 }
 
 #include "shell/shell_widgets.h"
+// The signs of Lock screen (a padlock), Log out (a door with an arrow) and Suspend (a moon), for the theme menus.
+static void SessionSign(BView* v, BPoint middle, uint32 command, float size, rgb_color colour) {
+    const float s = size / 7.0f;
+    v->SetDrawingMode(B_OP_OVER);
+    v->SetPenSize(size < 6.0f ? 1.6f : 1.8f);
+    v->SetHighColor(colour);
+    if (command == 'qxlk') {
+        v->StrokeArc(middle + BPoint(0, -2 * s), 3.5f * s, 4.5f * s, 0.0f, 180.0f);
+        v->FillRect(BRect(middle.x - 5.5f * s, middle.y - 1 * s, middle.x + 5.5f * s, middle.y + 7 * s));
+    } else if (command == 'qxlo') {
+        v->StrokeLine(middle + BPoint(-1 * s, -7 * s), middle + BPoint(-6 * s, -7 * s));
+        v->StrokeLine(middle + BPoint(-6 * s, -7 * s), middle + BPoint(-6 * s, 7 * s));
+        v->StrokeLine(middle + BPoint(-6 * s, 7 * s), middle + BPoint(-1 * s, 7 * s));
+        v->StrokeLine(middle + BPoint(-2 * s, 0), middle + BPoint(4 * s, 0));
+        v->FillTriangle(middle + BPoint(3 * s, -4 * s), middle + BPoint(8 * s, 0), middle + BPoint(3 * s, 4 * s));
+    } else {
+        v->StrokeArc(middle, 6 * s, 6 * s, 100.0f, 250.0f);
+        v->StrokeArc(middle + BPoint(3 * s, -2 * s), 4.6f * s, 4.6f * s, 140.0f, 160.0f);
+    }
+    v->SetPenSize(1.0f);
+    v->SetDrawingMode(B_OP_COPY);
+}
+
 #include "shell/qnx_theme.h"
 #include "shell/xp_theme.h"
 #include "shell/eleven_theme.h"
