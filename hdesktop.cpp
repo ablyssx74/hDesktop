@@ -19241,6 +19241,15 @@ int main(int argc, char* argv[]) {
 
     {   // asks app_server: only after SDL has made the application object
         bool (*isComposited)() = (bool (*)())dlsym(RTLD_DEFAULT, "is_composited_desktop");
+#ifdef HD_VITRUVIAN
+        // V\OS: the vos-compositor package ships the answer as a library (it says whether the app_server that is running
+        // composites), so nothing has to be preloaded: with no compositor package installed there is no file and the
+        // dock fakes transparency as before.
+        if (isComposited == nullptr) {
+            if (void* shim = dlopen("/usr/lib/vos-composite/vos_composite_shim.so", RTLD_NOW | RTLD_LOCAL))
+                isComposited = (bool (*)())dlsym(shim, "is_composited_desktop");
+        }
+#endif
         // (a Haiku with Looncraz's compositor has it as BPrivate::is_compositing_enabled())
         bool (*isCompositing)() = (bool (*)())dlsym(RTLD_DEFAULT, "_ZN8BPrivate22is_compositing_enabledEv");
         const bool renkuComposited = (isComposited != nullptr && isComposited());
