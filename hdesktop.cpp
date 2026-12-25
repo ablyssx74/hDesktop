@@ -18498,6 +18498,7 @@ private:
     struct DockSpan { std::string key; float left, right; };           // a part of the dock, as last drawn
     struct DockGap { std::string key; float left, right; };            // the space after it, and its separator's name
     std::vector<DockSpan> fDockSpans;
+    std::string fPublishedIconPlaces;
     std::vector<DockGap> fDockGaps;
     std::map<std::string, std::string> fSpanBefore;   // each part's neighbour on the left, as last drawn
     float fDockGapTop = 0.0f, fDockGapBottom = 0.0f;
@@ -18537,6 +18538,35 @@ public:
     bool fLeafMenuIsActive = false;
     // Any menu open (stock or pill): the dock then opens no hover popup, and closes the ones that are open.
     bool MenuPopupOpen() const { return fTrackerMenuIsActive || fLeafMenuIsActive || fCpuMenuIsActive || PillPopupOpen(); }
+
+    // Where each running program's icon rests, for the compositing app_server's magic lamp: a minimized window pours
+    // into its own icon. Lines of "x y signature team...", written to the settings folder when they change.
+    void PublishIconPlaces(float dockLeft) {
+        std::string text;
+        for (const TaskbarItem& item : fTaskbarWindows) {
+            if (item.notRunning) continue;
+            const std::string key = AppSpanKey(item);
+            for (const DockSpan& span : fDockSpans) {
+                if (span.key != key) continue;
+                char line[64];
+                snprintf(line, sizeof(line), "%d %d ", static_cast<int>(dockLeft + (span.left + span.right) / 2),
+                    static_cast<int>((fTrashRect.top + fTrashRect.bottom) / 2));
+                text += line;
+                text += item.signature.empty() ? "-" : item.signature.c_str();
+                for (team_id team : item.Teams()) text += " " + std::to_string(team);
+                text += "\n";
+                break;
+            }
+        }
+        if (text == fPublishedIconPlaces) return;
+        BPath path;
+        if (find_directory(B_USER_SETTINGS_DIRECTORY, &path) != B_OK || path.Append("hdesktop_icon_places") != B_OK) return;
+        const std::string next = std::string(path.Path()) + ".new";
+        FILE* file = fopen(next.c_str(), "w");
+        if (file == nullptr) return;
+        const bool written = fwrite(text.data(), 1, text.size(), file) == text.size();
+        if (fclose(file) == 0 && written && rename(next.c_str(), path.Path()) == 0) fPublishedIconPlaces = text;
+    }
 
     // The icons as last drawn, each with its name: the places a bird of the animated wallpaper may sit on.
     void IconPlaces(std::vector<std::pair<std::string, BRect>>& places) const {
@@ -20123,6 +20153,11 @@ int main(int argc, char* argv[]) {
             gBirdIcons.swap(places);
             gBirdDockWindow.Set(dockLeft, lastSetY, dockLeft + screenWidth - 1, lastSetY + lastSetH - 1);
         }
+
+        // (at rest only: under the pointer the icons are zoomed and pushed aside)
+        if (gCompositor && dockState == STATE_VISIBLE && !cursorIsInsideDock && !IsShellTheme(gTheme)
+                && !ThemeTaskbarThere() && lastSetH > 0)
+            desktopEngine.PublishIconPlaces(dockLeft);
 
         // the eyes look after the pointer wherever it goes, while the dock is on the screen
         gEyesMouseX = static_cast<float>(localMouseX);
