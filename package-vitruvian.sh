@@ -2,7 +2,7 @@
 # Builds hdesktop-vitruvian_<version>_amd64.deb from out-vitruvian (run make -f Makefile.vitruvian first).
 set -e
 cd "$(dirname "$0")"
-ver=$(tr -d 'v \r\n' < VERSION)-39
+ver=$(tr -d 'v \r\n' < VERSION)-40
 vos=$(dpkg-query -W -f='${Version}' vos)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -30,7 +30,7 @@ Package: hdesktop-vitruvian
 Version: $ver
 Architecture: amd64
 Maintainer: ablyssx74 <noreply@users.noreply.github.com>
-Depends: vos (>= 0.7.0+git250), vos (<< 0.8~), libsdl2-2.0-0, libgl1, libgl1-mesa-dri, libglu1-mesa, libcurl4t64, wireplumber, pkexec
+Depends: vos (>= 0.7.0+git250), vos (<< 0.8~), vos-abi-2, libsdl2-2.0-0, libgl1, libgl1-mesa-dri, libglu1-mesa, libcurl4t64, wireplumber, pkexec
 Section: x11
 Priority: optional
 Description: hDesktop, the dock, for Vitruvian
