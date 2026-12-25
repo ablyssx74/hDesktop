@@ -86,6 +86,10 @@ extern char** environ;
 #include <RosterPrivate.h>
 #ifdef HD_VITRUVIAN
 #include <LaunchDaemonDefs.h>
+#include <dirent.h>
+#include <poll.h>
+#include <sys/syscall.h>
+#include <thread>
 #include <kernel/util/KMessage.h>
 #endif
 #endif
@@ -19306,6 +19310,39 @@ static void CloseDockPopups() {
     }
 }
 
+#ifdef HD_VITRUVIAN
+// hDesktop cannot outlive the app_server it started with: after a log out or a crash of the server its windows are gone,
+// its threads wait for answers that never come (a request to quit is then never read), and the desktop that follows starts
+// an hDesktop of its own. So it ends when that process does.
+static void ExitWithAppServer() {
+    const auto cgroupOf = [](const std::string& pid) {
+        std::ifstream file("/proc/" + pid + "/cgroup");
+        std::string line;
+        std::getline(file, line);
+        return line;
+    };
+    const std::string own = cgroupOf("self");
+    DIR* proc = opendir("/proc");
+    if (proc == nullptr) return;
+    int server = -1;
+    while (dirent* entry = readdir(proc)) {
+        const std::string pid = entry->d_name;
+        std::ifstream file("/proc/" + pid + "/comm");
+        std::string name;
+        if (!std::getline(file, name) || name != "app_server" || cgroupOf(pid) != own) continue;   // (this login's)
+        server = static_cast<int>(syscall(SYS_pidfd_open, atoi(pid.c_str()), 0));
+        break;
+    }
+    closedir(proc);
+    if (server < 0) return;
+    std::thread([server]() {
+        pollfd gone{ server, POLLIN, 0 };
+        while (poll(&gone, 1, -1) < 0 && errno == EINTR) {}
+        _exit(0);
+    }).detach();
+}
+#endif
+
 int main(int argc, char* argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--debug") == 0) {
@@ -19346,6 +19383,7 @@ int main(int argc, char* argv[]) {
     }
     // SDL makes no application object here, and only has to give OpenGL a context
     if (!StartVitruvianApplication()) return -1;
+    ExitWithAppServer();
     setenv("SDL_VIDEODRIVER", "offscreen", 1);
 #endif
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
