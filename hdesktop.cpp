@@ -274,6 +274,7 @@ bool autoHideEnabled = false;
 bool showSystemTray = true;
 bool dockAlwaysOnTop = false;      // (a first start on a composited desktop turns it on, see main())
 #include "shell/shell_types.h"
+bool gRaiseIgnoresFullScreen = true;    // Config > Dock, under Auto-Raise: the dock stays behind a full-screen program
 bool gKeepMaximizedClear = true;   // Config > Dock: a maximized window stops at the dock, as at the Deskbar
 // Title overlays: Haiku mode (the popup window list -- see
 // TitleListPreviewWindow's own comment for what it replaced and why) is the
@@ -681,6 +682,7 @@ enum {
     MSG_DOCKLOCATION_TOP_TOGGLED = 'dltp',
     MSG_LAUNCH_CONFIG_WINDOW = 'lcfg',
     MSG_AUTORAISE_TOGGLED  = 'srdt',
+    MSG_RAISEFULLSCREEN_TOGGLED = 'srfs',
     MSG_EFFECT_SPEED_SLIDER_CHANGED = 'efsc',
     MSG_ALPHA_SLIDER_CHANGED = 'alsc',
     MSG_ICON_SIZE_CHANGED = 'isic',
@@ -969,6 +971,33 @@ bool OtherProgramWindowInFrontAt(BPoint where) {
     }
     free(tokens);
     return covered;
+}
+
+// Whether a program's full-screen window is what is on the dock's screen: the frontmost real window of another program
+// there covers all of it (a maximized window does not: it has its border and tab inside the screen).
+bool FullScreenProgramInFront(BRect screen) {
+    team_id ownTeam = (be_app != nullptr) ? be_app->Team() : -1;
+    const int32 workspace = current_workspace();
+    int32* tokens = nullptr;
+    int32 count = 0;
+    if (BPrivate::get_window_order(workspace, &tokens, &count) != B_OK || tokens == nullptr)
+        return false;
+    bool full = false;
+    for (int32 i = 0; i < count; ++i) { // frontmost first
+        client_window_info* info = get_window_info(tokens[i]);
+        if (info == nullptr) continue;
+        const bool real = info->team != ownTeam && (int32)info->feel < 1024 && info->show_hide_level <= 0
+            && !info->is_mini && (info->workspaces & (1 << workspace)) != 0;
+        const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
+        free(info);
+        if (real && frame.Intersects(screen)) {
+            full = frame.left <= screen.left && frame.top <= screen.top && frame.right >= screen.right
+                && frame.bottom >= screen.bottom;
+            break;
+        }
+    }
+    free(tokens);
+    return full;
 }
 
 bool IsThumbnailCandidateOccluded(int32* windowTokens, int32 candidateIndex, BRect candidateFrame,
@@ -3824,6 +3853,8 @@ private:
     int32 fHoverButton = -1;   // which of the three buttons the pointer is over (see MouseMoved())
     BCheckBox* fSystemTrayCheckbox;
     BCheckBox* fAutoRaiseCheckbox;
+    BCheckBox* fRaiseFullScreenCheckbox;
+    bool fRaiseFullScreenShown = true;
     BCheckBox* fTextOverlaysCheckbox;    // Haiku mode
     BCheckBox* fTextOverlaysSDLCheckbox; // SDL mode -- mutually exclusive with the above
     BCheckBox* fRoundedEdgesCheckbox;
@@ -4073,6 +4104,14 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAutoRaiseCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
         fAutoRaiseCheckbox->SetValue(dockAlwaysOnTop ? B_CONTROL_ON : B_CONTROL_OFF);
         AddChild(fAutoRaiseCheckbox);
+
+        // Under it, indented, while Auto-Raise is on (placed by ApplyRaiseLayout)
+        fRaiseFullScreenCheckbox = new BCheckBox(BRect(310.0f, 182.0f, 330.0f, 198.0f), "raise_fullscreen_cb", nullptr,
+            new BMessage(MSG_RAISEFULLSCREEN_TOGGLED));
+        fRaiseFullScreenCheckbox->SetViewColor(rgb_color{24, 24, 28, 255});
+        fRaiseFullScreenCheckbox->SetValue(gRaiseIgnoresFullScreen ? B_CONTROL_ON : B_CONTROL_OFF);
+        fRaiseFullScreenCheckbox->SetToolTip("Auto-Raise leaves the dock behind while a program is shown full screen.");
+        AddChild(fRaiseFullScreenCheckbox);
 
         {
             BPopUpMenu* menu = new BPopUpMenu("theme_menu");
@@ -4749,6 +4788,18 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         }
     }
 
+    // "Ignore full screen apps" is only there while Auto-Raise is on; what is below it makes room.
+    void ApplyRaiseLayout() {
+        const bool shown = dockAlwaysOnTop;
+        if (fRaiseFullScreenShown != shown) {
+            fRaiseFullScreenShown = shown;
+            if (shown) fRaiseFullScreenCheckbox->Show();
+            else fRaiseFullScreenCheckbox->Hide();
+        }
+        fMaxClearCheckbox->MoveTo(fMaxClearCheckbox->Frame().left, shown ? 62.0f : 38.0f);
+        fPane[0]->Invalidate();
+    }
+
     // Moves every control into the pane of its tab, at its place there (a pane starts under the tab bar). The labels are drawn
     // by Draw() at the same places (the constants there). The panes are what is hidden and shown when the tab changes, so the
     // controls keep their own Show()/Hide() for what the settings need (the thumbnail sliders).
@@ -4781,7 +4832,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         // Dock
         put(fAutoHideCheckbox, 0, 35.0f, 14.0f);
         put(fAutoRaiseCheckbox, 0, 290.0f, 14.0f);
+        put(fRaiseFullScreenCheckbox, 0, 310.0f, 38.0f);
         put(fMaxClearCheckbox, 0, 290.0f, 38.0f);
+        ApplyRaiseLayout();
         put(fTextOverlaysCheckbox, 0, 35.0f, 38.0f);
         put(fTextOverlaysSDLCheckbox, 0, 35.0f, 58.0f);
         put(fStartAutoCheckbox, 0, 35.0f, 62.0f);
@@ -4875,8 +4928,9 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
             case 0:
                 text("Enable Auto-Hide", 62.0f, 26.0f);
                 text("Enable Auto-Raise", 317.0f, 26.0f);
-                text("Title Overlays: Haiku Mode", 62.0f, 50.0f);
-                text("Maximize Up to the Dock", 317.0f, 50.0f);
+                text("Title Overlays", 62.0f, 50.0f);
+                if (dockAlwaysOnTop) text("Ignore full screen apps", 337.0f, 50.0f);
+                text("Maximize Up to the Dock", 317.0f, dockAlwaysOnTop ? 74.0f : 50.0f);
                 text("Start Automatically", 62.0f, 74.0f);
                 text("Dock Location:", 35.0f, 106.0f);
                 break;
@@ -5210,6 +5264,7 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
         fAutoHideCheckbox->SetTarget(this);
         fSystemTrayCheckbox->SetTarget(this);
         fAutoRaiseCheckbox->SetTarget(this);
+        fRaiseFullScreenCheckbox->SetTarget(this);
         fMaxClearCheckbox->SetTarget(this);
         fGetThemesButton->SetTarget(this);
         fStartAutoCheckbox->SetTarget(this);
@@ -5312,8 +5367,15 @@ ConfigView(BRect frame) : BView(frame, "ConfigView", B_FOLLOW_ALL, B_WILL_DRAW) 
 
             case MSG_AUTORAISE_TOGGLED: {
                 dockAlwaysOnTop = (fAutoRaiseCheckbox->Value() == B_CONTROL_ON);
+                ApplyRaiseLayout();
                 SaveConfiguration();
                 Invalidate();
+                break;
+            }
+
+            case MSG_RAISEFULLSCREEN_TOGGLED: {
+                gRaiseIgnoresFullScreen = (fRaiseFullScreenCheckbox->Value() == B_CONTROL_ON);
+                SaveConfiguration();
                 break;
             }
 
@@ -11260,6 +11322,17 @@ static void PlaceHostedTrayWindows(BRect workspaces, BRect processController, BW
     // in the widgets when it was done at intervals.
     if (dock == nullptr || (!reorder && !gHostedTrayReorder)) return;
     gHostedTrayReorder = false;
+    // Behind a full-screen program a window made or shown just now (the switcher gets a new one when the dock zooms under
+    // the pointer) would open over it: the dock and what stands on it go to the back, the dock last.
+    if (feel == B_NORMAL_WINDOW_FEEL && FullScreenProgramInFront(PrimaryFrame())) {
+        BWindow* const back[] = { gWorkspacesWindow, gProcessControllerWindow, dock };
+        for (BWindow* window : back) {
+            if (window == nullptr || !window->Lock()) continue;
+            window->SendBehind(nullptr);
+            window->Unlock();
+        }
+        return;
+    }
     BWindow* front = nullptr;     // each one goes behind the one before it, and the dock behind the last
     BWindow* const windows[] = { workspaces.IsValid() ? gWorkspacesWindow : nullptr,
         processController.IsValid() ? gProcessControllerWindow : nullptr };
@@ -18805,6 +18878,7 @@ void SaveConfiguration() {
             settingsMsg.AddBool("auto_hide", autoHideEnabled);
             settingsMsg.AddBool("system_tray", showSystemTray);
             settingsMsg.AddBool("auto_raise", dockAlwaysOnTop);
+            settingsMsg.AddBool("auto_raise_ignore_fullscreen", gRaiseIgnoresFullScreen);
             settingsMsg.AddBool("maximize_to_dock", gKeepMaximizedClear);
             ShellSaveThemes(settingsMsg);   // (shell/shell_settings.h: the theme, what each has, the favourites, the docked programs)
             settingsMsg.AddBool("text_overlays", fShowTitleOverlaysHaiku);
@@ -18912,6 +18986,7 @@ void LoadConfiguration() {
                 if (settingsMsg.FindBool("auto_hide", &valBool) == B_OK) autoHideEnabled = valBool;
                 if (settingsMsg.FindBool("system_tray", &valBool) == B_OK) showSystemTray = valBool;
                 if (settingsMsg.FindBool("auto_raise", &valBool) == B_OK) dockAlwaysOnTop = valBool;
+                if (settingsMsg.FindBool("auto_raise_ignore_fullscreen", &valBool) == B_OK) gRaiseIgnoresFullScreen = valBool;
                 if (settingsMsg.FindBool("maximize_to_dock", &valBool) == B_OK) gKeepMaximizedClear = valBool;
                 ShellLoadThemes(settingsMsg);
                 if (settingsMsg.FindBool("text_overlays", &valBool) == B_OK) fShowTitleOverlaysHaiku = valBool;
@@ -19937,7 +20012,8 @@ int main(int argc, char* argv[]) {
 
                             // FIX: Only float the window over other apps if the mouse is touching the
                             // physical plate AND the dock animation has successfully finished deploying (STATE_VISIBLE)
-                            if (cursorIsOverPhysicalPlate && dockState == STATE_VISIBLE) {
+                            if (cursorIsOverPhysicalPlate && dockState == STATE_VISIBLE
+                                && !(gRaiseIgnoresFullScreen && FullScreenProgramInFront(PrimaryFrame()))) {
                                 if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL) {
                                     app_info inFront;
                                     raisedOverTeam = (be_roster != nullptr && be_roster->GetActiveAppInfo(&inFront) == B_OK
