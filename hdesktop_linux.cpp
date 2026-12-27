@@ -64,6 +64,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -14700,6 +14701,32 @@ static bool StartUpdateWindow(const std::string& remote)
     return false;
 }
 
+// The newest version that has a package of this program for this machine, as "v1.2.3", from GitHub's list of releases;
+// empty when none has one. (The VERSION file also counts releases made only for other systems.)
+static std::string NewestLinuxRelease(const std::string& releases)
+{
+    struct utsname machine;
+    if (uname(&machine) != 0) return std::string();
+    const std::string start = "/hdesktop-git-", end = std::string("-") + machine.machine + ".pkg.tar.zst";
+    std::string newest;
+    int best = 0;
+    for (size_t at = releases.find(start); at != std::string::npos; at = releases.find(start, at + 1)) {
+        const size_t name = at + start.size(), quote = releases.find('"', name);
+        if (quote == std::string::npos) break;
+        // (the end of a download address: the name, then the closing quote)
+        const std::string rest = releases.substr(name, quote - name);
+        if (rest.size() < end.size() || rest.compare(rest.size() - end.size(), end.size(), end) != 0
+            || rest.find_first_of("/ \\") != std::string::npos) continue;
+        int a = 0, b = 0, c = 0;
+        if (sscanf(rest.c_str(), "%d.%d.%d", &a, &b, &c) != 3) continue;
+        const int number = a * 1000000 + b * 1000 + c;
+        if (number <= best) continue;
+        best = number;
+        newest = "v" + std::to_string(a) + "." + std::to_string(b) + "." + std::to_string(c);
+    }
+    return newest;
+}
+
 static void StartUpdateChecker() {
     if (!gSettings.checkForUpdates) return;
     std::thread([]() {
@@ -14708,7 +14735,9 @@ static void StartUpdateChecker() {
         CURL* curl = curl_easy_init();
         if (curl == nullptr) return;
         std::string buffer;
-        curl_easy_setopt(curl, CURLOPT_URL, "https://raw.githubusercontent.com/ablyssx74/hdesktop/refs/heads/main/VERSION");
+        const char* url = getenv("HDESKTOP_UPDATE_URL");       // (for testing)
+        curl_easy_setopt(curl, CURLOPT_URL, url != nullptr ? url
+            : "https://api.github.com/repos/ablyssx74/hdesktop/releases?per_page=100");
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, CurlWriteCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "hdesktop/1.0");
@@ -14718,11 +14747,11 @@ static void StartUpdateChecker() {
         long status = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
         curl_easy_cleanup(curl);
-        if (res != CURLE_OK || status != 200) {
+        if (res != CURLE_OK || (status != 200 && status != 0)) {     // (a file: URL has no HTTP status)
             DebugLog("update check failed: %s (HTTP %ld)\n", curl_easy_strerror(res), status);
             return;
         }
-        std::string remote = Trim(buffer);
+        std::string remote = NewestLinuxRelease(buffer);
         DebugLog("update check: local %s, remote %s\n", APP_LOCAL_VERSION, remote.c_str());
         if (!remote.empty() && FlattenVersion(remote.c_str()) > FlattenVersion(APP_LOCAL_VERSION)) {
             g_idle_add([](gpointer p) -> gboolean {
