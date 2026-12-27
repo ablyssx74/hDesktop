@@ -6274,11 +6274,19 @@ public:
     bool fSnake;
     BScrollBar* fOwnBar = nullptr;     // the scroll bar that WallScrollBar gives, when the view is not in a BScrollView
     BScrollBar* VBar() { return fOwnBar != nullptr ? fOwnBar : ScrollBar(B_VERTICAL); }
+    // The top of the drawer stays put while the rest scrolls: two views lay out the same picture, in the same coordinates.
+    // This one scrolls and shows what is from fSplit down; the other (fScroller set) shows what is above it.
+    DrawerView* fScroller = nullptr;   // (in the top view only) the view that scrolls
+    DrawerView* fTop = nullptr;        // (in the scrolling view only) the view above it
+    float fSplit = 0.0f;
+    float fAreaHeight = 0.0f;          // the height the two views share
     std::map<uint64_t, BBitmap*> fPillCache;
     std::vector<BRect> fHitRects;    // the buttons and cells as the last drawing placed them (see MouseMoved())
     int32 fHoverIdx = -1;            // the one of them that drawing showed lit
 
-    DrawerView(BRect frame) : BView(frame, "DrawerView", B_FOLLOW_ALL, B_WILL_DRAW), fSnake(NavUI::SnakeLookPreference()) {
+    DrawerView(BRect frame, DrawerView* scroller = nullptr)
+        : BView(frame, scroller != nullptr ? "DrawerTop" : "DrawerView", scroller != nullptr ? B_FOLLOW_NONE : B_FOLLOW_ALL,
+            B_WILL_DRAW), fScroller(scroller), fSnake(NavUI::SnakeLookPreference()) {
         if (fSnake && DrawerIsTranslucent()) {
             // a see-through panel: the background is the panel's own see-through colour (see DrawerPanelColor())
             SetViewColor(DrawerPanelColor());
@@ -6287,7 +6295,55 @@ public:
         else
             // Set a sleek matte background color that coordinates with your dark desktop setup
             SetViewColor(rgb_color{24, 24, 28, 255});
-        ScanSystemDirectories();
+        if (fScroller != nullptr)
+            fItemsList.AddList(&fScroller->fItemsList);
+        else
+            ScanSystemDirectories();
+    }
+
+    // Where the fixed part ends: under the Applications label, or only under the buttons when the favorites would take most
+    // of the drawer (they scroll with the rest then).
+    float SplitY(float width) const {
+        const float itemW = 100.0f, itemH = 110.0f, startX = 30.0f, spacingX = 24.0f, spacingY = 20.0f;
+        int32 cols = static_cast<int32>((width - (startX * 2.0f)) / (itemW + spacingX));
+        if (cols < 1) cols = 1;
+        int32 favorites = 0;
+        for (int32 i = 0; i < fItemsList.CountItems(); i++) {
+            BPath path(&((DrawerItem*)fItemsList.ItemAt(i))->ref);
+            if (path.Path() != nullptr && gFavoritePaths.count(path.Path()) != 0) favorites++;
+        }
+        if (favorites == 0) return 140.0f;
+        const float split = 115.0f + 25.0f + ((favorites + cols - 1) / cols) * (itemH + spacingY) + 15.0f + 25.0f;
+        return split <= fAreaHeight * 0.65f ? split : 93.0f;
+    }
+
+    // Gives each view its share of the height (called on the scrolling view, and again when the favorites change).
+    void Arrange() {
+        if (fTop == nullptr || Parent() == nullptr) return;
+        BView* clip = Parent();
+        const float split = SplitY(Bounds().Width());
+        const float areaTop = fTop->Frame().top;
+        fSplit = split;
+        fTop->ResizeTo(Bounds().Width(), split - 1.0f);
+        clip->MoveTo(clip->Frame().left, areaTop + split);
+        clip->ResizeTo(clip->Frame().Width(), fAreaHeight - split - 1.0f);
+        BScrollBar* bar = VBar();
+        if (bar != nullptr) {
+            bar->MoveTo(bar->Frame().left, areaTop + split);
+            bar->ResizeTo(bar->Frame().Width(), fAreaHeight - split - 1.0f);
+            bar->SetRange(split, split);
+            bar->SetValue(split);
+        }
+        ScrollTo(BPoint(0.0f, split));
+        // the range follows when the grid is drawn (UpdateScrollRange())
+        fTop->Invalidate();
+        Invalidate();
+    }
+
+    // Whether a point is in the part of the picture this view shows.
+    bool Shows(BPoint point) const {
+        if (Parent() == nullptr) return Bounds().Contains(point);
+        return fScroller != nullptr ? Bounds().Contains(point) : ConvertFromParent(Parent()->Bounds()).Contains(point);
     }
 
     // The header's two buttons (their places are the same for drawing and for clicks)
@@ -6315,7 +6371,7 @@ public:
         DrawBitmap(bitmap, rect.LeftTop());
     }
 
-    // Text with a dark shadow behind it, centred in `rect`, in `face`.
+    // Text with a white shadow around it, centred in `rect`, in `face`.
     void DrawShadowed(const char* text, BRect rect, rgb_color face) {
         font_height fh;
         GetFontHeight(&fh);
@@ -6324,7 +6380,13 @@ public:
         const float y = floorf(rect.top + (rect.Height() + fh.ascent - fh.descent) / 2.0f);
         SetDrawingMode(B_OP_ALPHA);
         SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-        SetHighColor(rgb_color{10, 8, 30, 190});
+        SetHighColor(rgb_color{255, 255, 255, 70});
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (dx != 0 || dy != 0) DrawString(text, BPoint(x + dx, y + dy));
+            }
+        }
+        SetHighColor(rgb_color{255, 255, 255, 200});
         DrawString(text, BPoint(x + 1.0f, y + 1.0f));
         SetHighColor(face);
         DrawString(text, BPoint(x, y));
@@ -6379,12 +6441,12 @@ public:
         if (bar == nullptr || Parent() == nullptr) return;
         const float visible = Parent()->Bounds().Height() + 1.0f;
         const float total = virtualHeight + 1.0f;
-        const float range = std::max(0.0f, total - visible);
+        const float range = std::max(0.0f, total - fSplit - visible);
         float oldMin, oldMax;
         bar->GetRange(&oldMin, &oldMax);
-        if (std::fabs(oldMax - range) < 0.5f) return;
-        bar->SetRange(0.0f, range);
-        bar->SetProportion(std::min(1.0f, visible / std::max(1.0f, total)));
+        if (std::fabs(oldMin - fSplit) < 0.5f && std::fabs(oldMax - (fSplit + range)) < 0.5f) return;
+        bar->SetRange(fSplit, fSplit + range);
+        bar->SetProportion(std::min(1.0f, visible / std::max(1.0f, total - fSplit)));
         bar->SetSteps(30.0f, std::max(30.0f, visible - 30.0f));
         bar->Invalidate();
     }
@@ -6505,9 +6567,11 @@ public:
                 DrawGroove(startX, canvasWidth - startX, currentY - 5.0f);
             } else {
                 const float targetVirtualHeight = currentY + (rows * (itemH + spacingY)) + 40.0f;
-                if (std::fabs(Bounds().Height() - targetVirtualHeight) > 0.5f)
-                    ResizeTo(Bounds().Width(), targetVirtualHeight);
-                UpdateScrollRange(targetVirtualHeight);
+                if (fScroller == nullptr) {
+                    if (std::fabs(Bounds().Height() - targetVirtualHeight) > 0.5f)
+                        ResizeTo(Bounds().Width(), targetVirtualHeight);
+                    UpdateScrollRange(targetVirtualHeight);
+                }
             }
         }
     }
@@ -6538,7 +6602,7 @@ public:
         delete fRestTimer;
         for (std::map<uint64_t, BBitmap*>::iterator it = fPillCache.begin(); it != fPillCache.end(); ++it)
             delete it->second;
-        for (int32 i = 0; i < fItemsList.CountItems(); i++) {
+        for (int32 i = 0; fScroller == nullptr && i < fItemsList.CountItems(); i++) {
             DrawerItem* item = (DrawerItem*)fItemsList.ItemAt(i);
             if (item) {
                 delete item->icon;
@@ -6549,6 +6613,7 @@ public:
 
     // The item whose cell a point is in, and that cell (the same grid as the drawing and the clicks).
     DrawerItem* ItemUnder(BPoint point, BRect* cell = nullptr) {
+        if (!Shows(point)) return nullptr;
         const float itemW = 100.0f, itemH = 110.0f, startX = 30.0f, spacingX = 24.0f, spacingY = 20.0f;
         float currentY = 115.0f;
         int32 cols = static_cast<int32>((Bounds().Width() - (startX * 2.0f)) / (itemW + spacingX));
@@ -6941,10 +7006,11 @@ public:
         int32 stdRows = (standardItems.size() + cols - 1) / cols;
         float targetVirtualHeight = currentY + (stdRows * (itemH + spacingY)) + 40.0f;
 
-        if (Bounds().Height() != targetVirtualHeight) {
-            ResizeTo(Bounds().Width(), targetVirtualHeight);
+        if (fScroller == nullptr) {
+            if (Bounds().Height() != targetVirtualHeight)
+                ResizeTo(Bounds().Width(), targetVirtualHeight);
+            UpdateScrollRange(targetVirtualHeight);
         }
-        UpdateScrollRange(targetVirtualHeight);
 
     }
 
@@ -6968,7 +7034,7 @@ public:
 		                SaveConfiguration();
 
 		                // Signal an internal redrawing pass
-		                Invalidate();
+		                (fScroller != nullptr ? fScroller : this)->Arrange();
 		            }
 		            break;
 		        }
@@ -6991,6 +7057,10 @@ public:
 		        }
 
 		        case B_MOUSE_WHEEL_CHANGED: {
+		            if (fScroller != nullptr) {
+		                fScroller->MessageReceived(message);
+		                break;
+		            }
 		            float deltaY = 0.0f;
 
 		            // Extract the vertical wheel movement delta
@@ -7392,36 +7462,40 @@ public:
         MoveTo(screenFrame.left + horizontalMarginGap, topY);
         ResizeTo(targetPanelWidth, targetPanelHeight);
 
-        if (NavUI::SnakeLookPreference()) {
-            // the Snake look: a lavender panel with round corners, and the scrolling grid set in from its edge
-            DrawerFrameView* panel = new DrawerFrameView(Bounds(), Frame());
-            AddChild(panel);
-            const float inset = 12.0f;
-            BRect inner = Bounds().InsetByCopy(inset, inset);
-            inner.right -= B_V_SCROLL_BAR_WIDTH;
-            // the view and its own scroll bar, which draws no dark trough. The view makes itself as tall as its contents, so it
-            // lies in a plain view of the visible size, which clips it (as a scroll view would).
-            BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_ALL, 0);
-            clip->SetViewColor(DrawerIsTranslucent() ? DrawerPanelColor()
-                : gDrawerWallBitmap != nullptr ? B_TRANSPARENT_COLOR : DrawerFill());
-            panel->AddChild(clip);
-            DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
-            clip->AddChild(drawerView);
-            WallScrollBar* bar = new WallScrollBar(BRect(inner.right + 1.0f, inner.top, inner.right + B_V_SCROLL_BAR_WIDTH,
-                inner.bottom), drawerView);
-            panel->AddChild(bar);
-            bar->SetTarget(drawerView);
-            drawerView->fOwnBar = bar;
-        } else {
-            BRect bounds = Bounds();
-            bounds.right -= B_V_SCROLL_BAR_WIDTH;
-
-            DrawerView* drawerView = new DrawerView(bounds);
-            BScrollView* scrollView = new BScrollView("DashboardScroll", drawerView,
-                B_FOLLOW_ALL, 0, false, true, B_NO_BORDER);
-
-            AddChild(scrollView);
+        // A view for the fixed top, and below it the scrolling view in a plain view of the visible size, which clips it.
+        const bool snake = NavUI::SnakeLookPreference();
+        BView* parent = nullptr;
+        BRect inner = Bounds();
+        if (snake) {
+            // the Snake look: a lavender panel with round corners, and the grid set in from its edge
+            parent = new DrawerFrameView(Bounds(), Frame());
+            AddChild(parent);
+            inner = Bounds().InsetByCopy(12.0f, 12.0f);
         }
+        inner.right -= B_V_SCROLL_BAR_WIDTH;
+        BView* clip = new BView(inner, "DrawerClip", B_FOLLOW_NONE, 0);
+        DrawerView* drawerView = new DrawerView(BRect(0, 0, inner.Width(), inner.Height()));
+        clip->SetViewColor(!snake ? rgb_color{24, 24, 28, 255} : DrawerIsTranslucent() ? DrawerPanelColor()
+            : gDrawerWallBitmap != nullptr ? B_TRANSPARENT_COLOR : DrawerFill());
+        DrawerView* topView = new DrawerView(inner, drawerView);
+        const BRect barFrame(inner.right + 1.0f, inner.top, inner.right + B_V_SCROLL_BAR_WIDTH, inner.bottom);
+        BScrollBar* bar = snake ? new WallScrollBar(barFrame, drawerView)
+            : new BScrollBar(barFrame, "DashboardScrollBar", drawerView, 0.0f, 0.0f, B_VERTICAL);
+        if (parent != nullptr) {
+            parent->AddChild(topView);
+            parent->AddChild(clip);
+            parent->AddChild(bar);
+        } else {
+            AddChild(topView);
+            AddChild(clip);
+            AddChild(bar);
+        }
+        clip->AddChild(drawerView);
+        bar->SetTarget(drawerView);
+        drawerView->fOwnBar = bar;
+        drawerView->fTop = topView;
+        drawerView->fAreaHeight = inner.Height() + 1.0f;
+        drawerView->Arrange();
 
         // Run the position checker 10 times a second
         BMessage tickMessage('tick');
@@ -7441,7 +7515,9 @@ public:
 
                 if (atomic_get(&gDrawerFolderMenuOpen) != 0) {     // (a folder's menu is up: the drawer stays)
                     fLeftTime = 0;
-                    if (DrawerView* view = dynamic_cast<DrawerView*>(FindView("DrawerView"))) view->CheckFolderMenu();
+                    for (const char* name : { "DrawerTop", "DrawerView" }) {
+                        if (DrawerView* view = dynamic_cast<DrawerView*>(FindView(name))) view->CheckFolderMenu();
+                    }
                     break;
                 }
 
