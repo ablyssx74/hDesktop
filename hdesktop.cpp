@@ -19192,7 +19192,13 @@ int main(int argc, char* argv[]) {
                             // FIX: Only float the window over other apps if the mouse is touching the
                             // physical plate AND the dock animation has successfully finished deploying (STATE_VISIBLE)
                             if (cursorIsOverPhysicalPlate && dockState == STATE_VISIBLE) {
-                                if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL) {
+                                if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL && gCompositor) {
+                                    // composited desktop: the window feel alone raises the dock. Nothing is activated, so
+                                    // no window changes focus or redraws (which showed as a flash)
+                                    restingFlags = flags;
+                                    flags |= B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK;
+                                    win->SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
+                                } else if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL) {
                                     app_info inFront;
                                     raisedOverTeam = (be_roster != nullptr && be_roster->GetActiveAppInfo(&inFront) == B_OK
                                         && inFront.team != be_app->Team()) ? inFront.team : -1;
@@ -19216,7 +19222,8 @@ int main(int argc, char* argv[]) {
                                     // window back over every other one, where it stayed, hidden by Auto-Hide but still
                                     // covering the windows below it.
                                     app_info currentActiveInfo;
-                                    if (be_roster && be_roster->GetActiveAppInfo(&currentActiveInfo) == B_OK) {
+                                    // (composited: nothing was activated on the way up, so there is nothing to give back)
+                                    if (!gCompositor && be_roster && be_roster->GetActiveAppInfo(&currentActiveInfo) == B_OK) {
                                         const team_id next = currentActiveInfo.team != be_app->Team()
                                             ? currentActiveInfo.team : raisedOverTeam;
                                         if (next >= 0) be_roster->ActivateApp(next);
