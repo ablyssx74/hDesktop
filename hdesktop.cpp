@@ -2805,6 +2805,8 @@ void SyncDynamicSystrayTextures() {
         const char* foundName = nullptr;
         if (system_time() < gDeskbarSlowUntil) break;
         if (TimedItemInfo(idProber, &foundName) == B_OK) {
+            // (the name is ours to free, however this pass ends)
+            const std::unique_ptr<char, void (*)(void*)> nameOwner(const_cast<char*>(foundName), free);
             if (foundName != nullptr && strlen(foundName) > 0) {
                 std::string itemNameStr(foundName);
 
@@ -20041,7 +20043,6 @@ int main(int argc, char* argv[]) {
         // EDGE-TRIGGERED NATIVE HOVER LAYERING SYSTEM
         // =========================================================================
         static bool lastHoverState = false;
-        static team_id raisedOverTeam = -1;     // the program in front when Auto-Raise brought the dock forward
         static uint32 restingFlags = 0;         // the dock window's own flags, as before Auto-Raise brought it forward
 
         // FIX: Drive the focus rules smoothly by tracking the physical plate status alongside visibility state
@@ -20091,34 +20092,21 @@ int main(int argc, char* argv[]) {
                             if (cursorIsOverPhysicalPlate && dockState == STATE_VISIBLE
                                 && !(gRaiseIgnoresFullScreen && FullScreenProgramInFront(PrimaryFrame()))) {
                                 if (win->Feel() != B_FLOATING_ALL_WINDOW_FEEL) {
-                                    app_info inFront;
-                                    raisedOverTeam = (be_roster != nullptr && be_roster->GetActiveAppInfo(&inFront) == B_OK
-                                        && inFront.team != be_app->Team()) ? inFront.team : -1;
+                                    // Forward by its feel only: the focus stays with the program in front, so nothing has
+                                    // to be handed back afterwards. (Activating the dock and then the program again made
+                                    // both be drawn anew each time, seen as a flash of the screen.) A click on the raised
+                                    // dock must not take the focus either.
                                     restingFlags = flags;
+                                    flags |= B_AVOID_FOCUS | B_WILL_ACCEPT_FIRST_CLICK;
                                     win->SetFeel(B_FLOATING_ALL_WINDOW_FEEL);
-                                    flags &= ~B_AVOID_FRONT;
-                                    flags &= ~B_AVOID_FOCUS;
-                                    win->Activate(true);
                                 }
                             } else {
                                 // Return to normal depth layering when hidden or in transparent space
                                 if (win->Feel() != B_NORMAL_WINDOW_FEEL) {
                                     win->SetFeel(B_NORMAL_WINDOW_FEEL);
-                                    // Exactly the flags it had. (A dock that kept B_AVOID_FOCUS from here was still brought
-                                    // forward by a click, got no focus, and so was never sent back: see the focus events above.)
+                                    // exactly the flags it had
                                     if (restingFlags != 0) flags = restingFlags;
                                     win->SendBehind(nullptr);
-
-                                    // The front goes back to whoever has it, and when that is hDesktop (coming forward made
-                                    // it so) to the program that had it before. Activating hDesktop here brought the dock's
-                                    // window back over every other one, where it stayed, hidden by Auto-Hide but still
-                                    // covering the windows below it.
-                                    app_info currentActiveInfo;
-                                    if (be_roster && be_roster->GetActiveAppInfo(&currentActiveInfo) == B_OK) {
-                                        const team_id next = currentActiveInfo.team != be_app->Team()
-                                            ? currentActiveInfo.team : raisedOverTeam;
-                                        if (next >= 0) be_roster->ActivateApp(next);
-                                    }
                                 }
                             }
 

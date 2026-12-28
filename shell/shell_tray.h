@@ -41,6 +41,7 @@ static std::vector<std::pair<int32, std::string> > QueryDeskbarItems() {
         const char* name = nullptr;
         if (deskbar.GetItemInfo(id, &name) == B_OK && name != nullptr && name[0] != '\0')
             items.push_back(std::make_pair(id, std::string(name)));
+        free(const_cast<char*>(name));   // (GetItemInfo gives a copy that is ours)
     }
     return items;   // in id order
 }
