@@ -8031,6 +8031,15 @@ ThumbnailPreviewWindow* gActiveThumbnailPreview = nullptr;
 class TitleListPreviewWindow;
 TitleListPreviewWindow* gActiveTitleListPreview = nullptr;
 
+// A popup with a window's picture opens only once the pointer has rested on the icon: passing over the dock must not
+// open one for every icon, each of which sets that program drawing for a picture nobody looks at. From a picture that
+// is up, the next icon's comes at once.
+static const bigtime_t kPictureDwell = 500000;
+static team_id gDwellTeam = -1;            // the icon the pointer is on (-1: none)
+static bigtime_t gDwellUntil = 0;          // when its picture may open
+static bigtime_t gDwellDue = 0;            // a frame has to be drawn then, the pointer may not move (0: none waited for)
+static bool gPicturesUp = false;           // the popup that is open has a picture
+
 // Last-known-good captured frame per app team, kept independent of any
 // single popup instance's own lifetime. Without this, the occluded
 // fallback almost never had anything to freeze on in practice: covering a
@@ -16092,7 +16101,22 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			            free(otherTokens);
 			        }
 			    }
-			    if (ThumbnailPreviewOn() && haveActiveTaskWinThumbnailFrame) {
+			    bool cardsWanted = false;
+			    if (ThumbnailCardsOn()) {
+			        for (size_t e = 0; e < fCurrentWindowsList.size(); ++e)
+			            if (fCurrentWindowsList[e].minimized) cardsWanted = true;
+			    }
+			    const bool picturesWanted = cardsWanted || (ThumbnailPreviewOn() && haveActiveTaskWinThumbnailFrame);
+			    const bigtime_t dwellNow = system_time();
+			    if (gDwellTeam != activeTaskWin.teamId) {
+			        const bool warm = gPicturesUp && (gActiveThumbnailPreview != nullptr || gActiveTitleListPreview != nullptr);
+			        gDwellTeam = activeTaskWin.teamId;
+			        gDwellUntil = warm ? dwellNow : dwellNow + kPictureDwell;
+			    }
+			    const bool pictureReady = dwellNow >= gDwellUntil;
+			    gDwellDue = (picturesWanted && !pictureReady) ? gDwellUntil : 0;
+			    if (pictureReady) gPicturesUp = picturesWanted;
+			    if (ThumbnailPreviewOn() && haveActiveTaskWinThumbnailFrame && pictureReady) {
 			        // Lazy, one-time: only the first thumbnail a session actually
 			        // shows pays for BDirectWindow setup/verification -- see
 			        // SetupDirectCaptureIfNeeded()'s own comment for why this isn't
@@ -16155,6 +16179,7 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			        popupEntries = fCurrentWindowsList;
 			    }
 			    if (system_time() < gTitleListHoldOffUntil) popupEntries.clear();      // a restore is going on
+			    if (cardsWanted && !pictureReady) popupEntries.clear();                 // the pointer has not rested yet
 			    if (!popupEntries.empty()) {
 			        bool sameApp = false;
 			        if (TitleListPreviewWindow* open = LockTitleListPreview()) {
@@ -16209,6 +16234,11 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 	    // NO-HOVER DETECTOR
 	    // =========================================================================
 	    // If the loop finished and the mouse wasn't over any icon, trigger the countdown
+	    if (!mouseIsOverAnyIcon) {
+	        gDwellTeam = -1;
+	        gDwellDue = 0;
+	    }
+
 	    if (!mouseIsOverAnyIcon && fShouldDrawList) {
 	        if (mouseLeftTime == 0) {
 	            mouseLeftTime = system_time(); // Mark the microsecond timestamp when the mouse left
@@ -20358,6 +20388,12 @@ int main(int argc, char* argv[]) {
 
         UpdateTrayTip(dockState == STATE_VISIBLE && cursorIsInsideDock && nativeButtons == 0
                 && !desktopEngine.MenuPopupOpen(), static_cast<float>(localMouseX), static_cast<float>(adjustedMouseY), 0.0f);
+
+        // (the pointer has rested long enough for a preview to open)
+        if (gDwellDue != 0 && system_time() >= gDwellDue) {
+            gDwellDue = 0;
+            needsRender = true;
+        }
 
         if (needsRender && !IsShellTheme(gTheme)) {
             // =========================================================================
