@@ -8956,6 +8956,7 @@ private:
         BBitmap* bitmap = nullptr;
         bool requested = false;
         bool failed = false;
+        BRect card;          // where Draw() last put it (for painting just this card again)
     };
     std::map<int32, CardPicture> fPictures;
 
@@ -8985,9 +8986,28 @@ public:
         return tokens;
     }
 
+    // Has every card's picture asked for once more (a composited desktop: the pictures are live). Window must be locked.
+    void WantPicturesAgain() {
+        for (std::map<int32, CardPicture>::iterator it = fPictures.begin(); it != fPictures.end(); ++it) it->second.requested = false;
+    }
+
     // `bits` are BGRA pixels; none (width 0): the window has no picture. Window must be locked.
     void SetPicture(int32 token, const uint8* bits, int32 width, int32 height) {
         CardPicture& picture = fPictures[token];
+        const bool usable = bits != nullptr && width > 0 && height > 0;
+        if (picture.bitmap != nullptr) {
+            if (!usable) return;      // a refresh that got nothing: the last picture stays
+            // the same picture again: nothing is painted (no flicker)
+            if (picture.bitmap->Bounds().IntegerWidth() + 1 == width && picture.bitmap->Bounds().IntegerHeight() + 1 == height) {
+                int32 y = 0;
+                while (y < height && memcmp(static_cast<uint8*>(picture.bitmap->Bits()) + (size_t)y * picture.bitmap->BytesPerRow(),
+                        bits + (size_t)y * width * 4, (size_t)width * 4) == 0)
+                    ++y;
+                if (y == height) return;
+            }
+        } else if (!usable && picture.failed) {
+            return;                   // still no picture
+        }
         delete picture.bitmap;
         picture.bitmap = nullptr;
         picture.failed = true;
@@ -9002,7 +9022,8 @@ public:
                 delete bitmap;
             }
         }
-        Invalidate();
+        if (picture.card.IsValid()) Invalidate(picture.card);
+        else Invalidate();
     }
 
     // Takes ownership. Window must be locked (or not yet shown).
@@ -9115,6 +9136,7 @@ public:
                 SetPenSize(1.0f);
                 SetDrawingMode(B_OP_COPY);
                 std::map<int32, CardPicture>::iterator picture = fPictures.find(fEntries[i].serverToken);
+                if (picture != fPictures.end()) picture->second.card = card;
                 if (picture != fPictures.end() && picture->second.bitmap != nullptr) {
                     BBitmap* bitmap = picture->second.bitmap;
                     const BRect inner = card.InsetByCopy(2.0f, 2.0f);
@@ -9205,6 +9227,7 @@ private:
     float fRequestedStackOffset = 0.0f; // render thread's own copy, to skip redundant posts
     std::vector<TrackedWindowInfo> fLastEntries;
     bool fFetchingPictures = false;   // the thread that reads the pictures of the cards is running
+    bigtime_t fLastPictureFetch = 0;
     std::vector<TrackedWindowInfo> fPostedEntries;   // what UpdateEntries() last posted (render thread only)
     bool fPostedEntriesValid = false;
     BRect fBackdropFrame; // where the view's backdrop was captured
@@ -9243,11 +9266,11 @@ public:
         RequestPictures();
 
         // Self-closing poll, same 100ms cadence and relevance check as
-        // WorkspacePreviewWindow's own 'tick' -- no reason for this one to
-        // run any faster, since nothing here needs to redraw on a timer,
-        // only to notice when the mouse has left.
+        // WorkspacePreviewWindow's own 'tick'; faster when the thumbnail FPS
+        // setting asks for it, for the live pictures of the cards.
         BMessage tickMessage('tltk');
-        fTicker = new BMessageRunner(BMessenger(this), &tickMessage, 100000);
+        const int32 fps = fThumbnailCaptureFps > 0 ? fThumbnailCaptureFps : 1;
+        fTicker = new BMessageRunner(BMessenger(this), &tickMessage, std::max<bigtime_t>(33000, std::min<bigtime_t>(100000, 1000000 / fps)));
     }
 
     virtual ~TitleListPreviewWindow() {
@@ -9457,6 +9480,16 @@ public:
         }
         if (message->what == 'tltk') {
             if (IsHidden()) return;
+
+            // On a composited desktop app_server has a live picture of a minimized window: the cards are asked for again, as often
+            // as the thumbnail FPS setting says.
+            const int32 fps = fThumbnailCaptureFps > 0 ? fThumbnailCaptureFps : 1;
+            if (gCompositor && ThumbnailCardsOn() && fView != nullptr && !fFetchingPictures
+                    && system_time() - fLastPictureFetch >= 1000000 / fps - 5000) {
+                fLastPictureFetch = system_time();
+                fView->WantPicturesAgain();
+                RequestPictures();
+            }
 
             BPoint screenMousePos;
             uint32 buttons;
@@ -16033,7 +16066,9 @@ void PlaceDockedApps(const std::vector<TaskbarItem>& oldItems) {
 			    // (The preview popup of a window that can be seen is there with Restored or Both in the settings; the cards for minimized
 			    // windows are in the title list below.)
 			    bool previewOffscreen = false;
-			    if (ThumbnailPreviewOn() && !haveActiveTaskWinThumbnailFrame) {
+			    // (not for a docked app that is not running: it has no team, and get_token_list() of a team below zero lists
+			    // every program's windows)
+			    if (ThumbnailPreviewOn() && !haveActiveTaskWinThumbnailFrame && !activeTaskWin.notRunning) {
 			        // An app whose windows are all on other workspaces: the first of them that is not minimized (its picture is the
 			        // one app_server or hdesktop kept of it, not a read of the screen)
 			        std::vector<team_id> previewTeams = activeTaskWin.Teams();
