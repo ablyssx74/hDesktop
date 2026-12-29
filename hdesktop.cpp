@@ -974,7 +974,8 @@ bool OtherProgramWindowInFrontAt(BPoint where) {
 }
 
 // Whether a program's full-screen window is what is on the dock's screen: the frontmost real window of another program
-// there covers all of it (a maximized window does not: it has its border and tab inside the screen).
+// there covers all of it (a maximized window does not: it has its border and tab inside the screen). Small windows that
+// float over others (a VNC server keeps one, so do some monitors) are looked past.
 bool FullScreenProgramInFront(BRect screen) {
     team_id ownTeam = (be_app != nullptr) ? be_app->Team() : -1;
     const int32 workspace = current_workspace();
@@ -989,11 +990,13 @@ bool FullScreenProgramInFront(BRect screen) {
         const bool real = info->team != ownTeam && (int32)info->feel < 1024 && info->show_hide_level <= 0
             && !info->is_mini && (info->workspaces & (1 << workspace)) != 0;
         const BRect frame(info->window_left, info->window_top, info->window_right, info->window_bottom);
+        const bool floating = info->feel == B_FLOATING_SUBSET_WINDOW_FEEL || info->feel == B_FLOATING_APP_WINDOW_FEEL
+            || info->feel == B_FLOATING_ALL_WINDOW_FEEL;
         free(info);
         if (real && frame.Intersects(screen)) {
             full = frame.left <= screen.left && frame.top <= screen.top && frame.right >= screen.right
                 && frame.bottom >= screen.bottom;
-            break;
+            if (full || !floating) break;
         }
     }
     free(tokens);
