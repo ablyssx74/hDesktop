@@ -14,6 +14,8 @@
 #include <NodeInfo.h>
 #include <PopUpMenu.h>
 #include <Alert.h>
+#include <Autolock.h>
+#include <Locker.h>
 #include <Region.h>
 #include <Window.h>
 #include <OS.h>
@@ -109,8 +111,16 @@ static void TeamRowName(const team_info& teamInfo, char* name, size_t size) {
 // would fill the lists before the first real program.
 static bool IsKernelThreadTeam(const team_info& teamInfo) {
     if (teamInfo.args[0] != '[') return false;
+    // (asked of the roster once for each: there are hundreds, and the menus look again several times a second)
+    static std::map<team_id, std::string> known;
+    static BLocker lock;
+    BAutolock locked(lock);
+    auto found = known.find(teamInfo.team);
+    if (found != known.end() && found->second == teamInfo.args) return true;
     app_info info;
-    return be_roster->GetRunningAppInfo(teamInfo.team, &info) != B_OK;
+    if (be_roster->GetRunningAppInfo(teamInfo.team, &info) == B_OK) return false;
+    known[teamInfo.team] = teamInfo.args;
+    return true;
 }
 
 // A Linux program has no areas to read: what it holds in memory is in /proc (statm: pages of all, in RAM, shared).
@@ -165,6 +175,15 @@ static void RedrawMenuRow(BMenu* menu, const BRect& frame, const std::function<v
     drawItem();
     menu->EndLayer();
     menu->PopState();
+}
+
+// true when a menu taller than the screen has moved since the last look. Looking at every program takes a while and holds the
+// menu's window, and scrolling waits for that: so a list that is moving is left as it is until it stops.
+static bool Scrolled(BMenu* menu, float& last) {
+    const float top = menu->Bounds().top;
+    const bool moved = top != last;
+    last = top;
+    return moved;
 }
 
 // A menu's first Draw() after its items changed only lays it out and asks to be drawn again, leaving what was cleared for this
@@ -502,19 +521,21 @@ public:
 
     virtual void AttachedToWindow() override {
         BMenu::AttachedToWindow();
-        Window()->SetPulseRate(500000);   // the numbers move twice a second
+        Window()->SetPulseRate(1000000);   // the numbers move once a second
         Refresh(false);   // (the menu is drawn as it opens)
         ShellCpuMenuLevel(this);
     }
 
     virtual void Pulse() override {
         BMenu::Pulse();
-        Refresh(true);
+        if (!Scrolled(this, fScrollTop)) Refresh(true);
     }
 
     HD_DRAW_MENU_AT_ONCE
 
 private:
+    float fScrollTop = 0.0f;
+
     void Refresh(bool attached) {
         system_info info;
         if (get_system_info(&info) != B_OK) return;
@@ -861,7 +882,7 @@ public:
 
     virtual void AttachedToWindow() override {
         BMenu::AttachedToWindow();
-        Window()->SetPulseRate(200000); // Pulse every 200ms
+        Window()->SetPulseRate(1000000); // once a second, as ProcessController: a look at every program is not free
         ShellCpuMenuLevel(this);
     }
 
@@ -871,6 +892,7 @@ public:
 private:
     int32 fCpuCount;
     bigtime_t fLastUpdateTime;
+    float fScrollTop = 0.0f;
 
     // Persistent cache structure to measure metrics across separate pulses
     struct CachedProcessState {
@@ -886,6 +908,7 @@ private:
 
 void BRealtimeCpuMenu::Pulse() {
     BMenu::Pulse();
+    if (Scrolled(this, fScrollTop)) return;
 
     // Compute global time differences since the absolute last frame slice
     bigtime_t currentTime = system_time();
