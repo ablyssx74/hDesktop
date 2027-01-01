@@ -152,6 +152,8 @@ struct CpuMenuArgs {
 // menu must not be drawn again by invalidating it: app_server clears what is invalidated and the compositor can put that on
 // the screen before the program has drawn it, so the menu flashes. So only the rows that changed are drawn, straight into the
 // menu and each in a layer: background and content reach the window in one piece. Without a compositor, as before.
+// Not in a layer on V\OS: in a list scrolled far down, its app_server then left the bars of every row out of the picture
+// (the numbers stayed) until they were drawn again.
 static void RedrawMenuRow(BMenu* menu, const BRect& frame, const std::function<void()>& drawItem) {
     if (menu->Window() == nullptr || menu->Window()->IsHidden()) return;   // not open yet: it is drawn as it opens
     BRect row(menu->Bounds().left, frame.top, menu->Bounds().right, frame.bottom);
@@ -169,11 +171,15 @@ static void RedrawMenuRow(BMenu* menu, const BRect& frame, const std::function<v
     clip.Exclude(BRect(all.right - side, all.bottom - side, all.right, all.bottom));
     menu->PushState();
     menu->ConstrainClippingRegion(&clip);
+#ifndef HD_VITRUVIAN
     menu->BeginLayer(255);
+#endif
     BRect background = all;
     be_control_look->DrawMenuBackground(menu, background, row, ui_color(B_MENU_BACKGROUND_COLOR));
     drawItem();
+#ifndef HD_VITRUVIAN
     menu->EndLayer();
+#endif
     menu->PopState();
 }
 
@@ -203,6 +209,18 @@ public:
 
 protected:
     static const int kBarWidth = 100;
+
+    // What a row shows of its numbers: the two texts and where the bar's two pieces end, to the pixel. A row is drawn again
+    // only when this differs: the memory in use changes all the time, and drawing every row for it flickers up the whole list.
+    static std::string Shown(int64 firstKiB, int64 secondKiB, int64 ofKiB) {
+        char first[32], second[32], all[96];
+        FormatKiB(firstKiB, first, sizeof(first));
+        FormatKiB(secondKiB, second, sizeof(second));
+        const double pixels = ofKiB > 0 ? static_cast<double>(kBarWidth - 2) / ofKiB : 0.0;
+        std::snprintf(all, sizeof(all), "%s|%s|%ld|%ld", first, second, std::lround(firstKiB * pixels),
+            std::lround(secondKiB * pixels));
+        return all;
+    }
 
     // Room for two numbers like "95.37 MiB" and a gap (ProcessController's gMemoryTextWidth)
     static float NumbersWidth(BMenu* menu) {
@@ -289,7 +307,7 @@ protected:
         if (fIcon != nullptr) {
             menu->SetDrawingMode(B_OP_ALPHA);
             menu->SetBlendingMode(B_PIXEL_ALPHA, B_ALPHA_OVERLAY);
-            menu->DrawBitmap(fIcon, BPoint(where.x, frame.top + (frame.Height() - 15.0f) / 2.0f));
+            menu->DrawBitmapAsync(fIcon, BPoint(where.x, frame.top + (frame.Height() - 15.0f) / 2.0f));
             menu->SetDrawingMode(B_OP_COPY);
         }
         DrawBar(menu, BarRect(frame, font), font);
@@ -318,7 +336,7 @@ public:
         int64 physical = static_cast<int64>(info.max_pages) * B_PAGE_SIZE / 1024;
         int64 committed = static_cast<int64>(info.used_pages) * B_PAGE_SIZE / 1024;
         int64 cached = static_cast<int64>(info.cached_pages) * B_PAGE_SIZE / 1024;
-        bool changed = physical != fPhysical || committed != fCommitted || cached != fCached;
+        bool changed = Shown(committed, cached, physical) != Shown(fCommitted, fCached, fPhysical);
         fPhysical = physical;
         fCommitted = committed;
         fCached = cached;
@@ -372,7 +390,7 @@ public:
             team_info teamInfo;
             if (get_team_info(fTeam, &teamInfo) != B_OK) return false;
         }
-        *changed = written / 1024 != fWritten || all / 1024 != fAll || committedKiB != fCommitted;
+        *changed = Shown(written / 1024, all / 1024, committedKiB) != Shown(fWritten, fAll, fCommitted);
         fWritten = written / 1024;
         fAll = all / 1024;
         fCommitted = committedKiB;
@@ -451,7 +469,7 @@ protected:
         if (fIcon) {
             float graphicTop = bounds.top + (itemHeight - 16.0f) / 2.0f;
             menu->SetDrawingMode(B_OP_ALPHA);
-            menu->DrawBitmap(fIcon, BPoint(iconColumnLeft, graphicTop));
+            menu->DrawBitmapAsync(fIcon, BPoint(iconColumnLeft, graphicTop));
             menu->SetDrawingMode(B_OP_COPY);
         }
 
